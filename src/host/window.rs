@@ -125,6 +125,7 @@ fn run_event_loop(
         import_map,
         session_token: Uuid::new_v4().simple().to_string(),
         reload_epoch: 1,
+        headless,
     }));
 
     let proto_state = shared.clone();
@@ -316,9 +317,7 @@ fn run_event_loop(
                     let id_json = serde_json::to_string(&req_id).unwrap();
                     let script = if action.get("op").and_then(Value::as_str) == Some("eval_js") {
                         let code = action.get("code").and_then(Value::as_str).unwrap_or("");
-                        format!(
-                            "(async () => {{ try {{ const __v = await (async () => {{ {code} }})(); window.__pottoInternal?.post({{ type: 'act_result', id: {id_json}, result: {{ ok: true, op: 'eval_js', value: __v === undefined ? null : __v }} }}); }} catch (e) {{ window.__pottoInternal?.post({{ type: 'act_result', id: {id_json}, result: {{ ok: false, error: String(e?.message || e) }} }}); }} }})();"
-                        )
+                        build_eval_js_script(&id_json, code)
                     } else {
                         format!(
                             "{INSPECT_JS}\nwindow.__pottoInspect.runAct({id_json}, {action});"
@@ -387,4 +386,45 @@ fn finish_inspect(item: PendingInspect) {
         }
     }
     let _ = item.reply.send(SessionReply::ok(report));
+}
+
+/// Wraps user JS for `potto act eval-js` so bare expressions (`document.title`,
+/// `await fn()`, `{ a: 1 }`), async Promises, and multi-statement blocks (`return ...`)
+/// all evaluate cleanly without CSP-blocked `new Function`.
+fn build_eval_js_script(id_json: &str, code: &str) -> String {
+    let trimmed = code.trim();
+    let body = if is_valid_js_expression(trimmed) {
+        format!("return (\n{trimmed}\n);")
+    } else {
+        trimmed.to_string()
+    };
+    format!(
+        "(async () => {{ try {{ const __raw = await (async () => {{\n{body}\n}})(); let __v = __raw === undefined ? null : __raw; try {{ JSON.stringify(__v); }} catch {{ __v = String(__v); }} window.__pottoInternal?.post({{ type: 'act_result', id: {id_json}, result: {{ ok: true, op: 'eval_js', value: __v }} }}); }} catch (e) {{ window.__pottoInternal?.post({{ type: 'act_result', id: {id_json}, result: {{ ok: false, error: String(e?.message || e) }} }}); }} }})();"
+    )
+}
+
+fn is_valid_js_expression(code: &str) -> bool {
+    if code.is_empty() {
+        return false;
+    }
+    let wrapped = format!("async () => (\n{code}\n);");
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&allocator, &wrapped, oxc_span::SourceType::mjs()).parse();
+    parsed.errors.is_empty()
+}
+
+#[cfg(test)]
+mod eval_js_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_expressions_vs_statement_blocks() {
+        assert!(is_valid_js_expression("document.title"));
+        assert!(is_valid_js_expression("1 + 2"));
+        assert!(is_valid_js_expression("{ a: 1, b: 2 }"));
+        assert!(is_valid_js_expression("await Promise.resolve(42)"));
+        assert!(!is_valid_js_expression("const x = 1; return x + 2;"));
+        assert!(!is_valid_js_expression("return document.title;"));
+        assert!(!is_valid_js_expression(""));
+    }
 }

@@ -3,7 +3,7 @@ use crate::core::html_inject::{inject_runtime_head, synthesize_js_entry_html};
 use crate::core::manifest::AppManifest;
 use crate::core::transpiler::{self, TranspileConfig};
 use crate::host::protocol::{BRIDGE_JS, SYS_JS};
-use crate::pack::{dir_size_bytes, sanitize_filename, PackOptions};
+use crate::pack::{dir_size_bytes, sanitize_bundle_name, PackOptions};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -11,7 +11,17 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-const IGNORED_DIRS: &[&str] = &[".potto", ".git", "target", "dist", "node_modules"];
+const IGNORED_DIRS: &[&str] = &[
+    ".potto",
+    ".git",
+    "target",
+    "dist",
+    "node_modules",
+    "screenshots",
+    "tests",
+    "__tests__",
+    "exports",
+];
 
 pub fn pack_web(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> Result<Value> {
     let started = Instant::now();
@@ -20,7 +30,7 @@ pub fn pack_web(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> R
         jsx_import_source: manifest.effective_jsx_import_source(),
     };
 
-    let folder = sanitize_filename(&manifest.name)
+    let folder = sanitize_bundle_name(&manifest.name)
         .replace(' ', "-")
         .to_ascii_lowercase();
     let out_dir = opts.out_dir.join(format!("{folder}-web"));

@@ -28,22 +28,62 @@ pub fn run_pack(opts: PackOptions) -> Result<Value> {
     }
 }
 
-pub fn sanitize_filename(name: &str) -> String {
+/// Preserves Unicode / CJK characters for user-facing bundle names (e.g. `WPS 表格.app`),
+/// stripping only filesystem-forbidden characters.
+pub fn sanitize_bundle_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ' {
-                c
-            } else {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
                 '-'
+            } else {
+                c
             }
         })
         .collect();
-    let trimmed = cleaned.trim();
+    let trimmed = cleaned.trim().trim_matches('.');
     if trimmed.is_empty() {
         "PottoApp".into()
     } else {
         trimmed.to_string()
+    }
+}
+
+/// Produces an ASCII-safe Mach-O `CFBundleExecutable` stem, falling back to the app ID's
+/// last segment when `name` contains no ASCII alphanumerics.
+pub fn sanitize_exec_name(name: &str, app_id: &str) -> String {
+    let ascii: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    if !ascii.is_empty() {
+        return ascii;
+    }
+    let from_id: String = app_id
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    if !from_id.is_empty() {
+        from_id
+    } else {
+        "PottoApp".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_unicode_bundle_names_and_clean_ascii_exec() {
+        assert_eq!(sanitize_bundle_name("WPS 表格"), "WPS 表格");
+        assert_eq!(sanitize_bundle_name("跑跑卡丁车 Classic"), "跑跑卡丁车 Classic");
+        assert_eq!(sanitize_bundle_name("Bad/Name:Test"), "Bad-Name-Test");
+        assert_eq!(sanitize_exec_name("WPS 表格", "dev.wps.excel"), "WPS");
+        assert_eq!(sanitize_exec_name("跑跑卡丁车", "dev.kart.classic"), "classic");
     }
 }
 

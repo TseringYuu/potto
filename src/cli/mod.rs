@@ -75,7 +75,7 @@ fn cmd_sync(args: &[String]) -> Result<()> {
             s => bail!("unexpected argument '{s}'"),
         }
     }
-    let manifest = AppManifest::load_from_dir(&dir)?;
+    let manifest = AppManifest::load_for_deps(&dir)?;
     let (_, report) = deps::ensure_synced(&dir, &manifest, force)?;
     emit(&json!({ "ok": true, "sync": report }), json_mode);
     Ok(())
@@ -156,10 +156,18 @@ fn cmd_inspect(args: &[String]) -> Result<()> {
 }
 
 fn cmd_act(args: &[String]) -> Result<()> {
-    let (mut dir, mut json_mode, mut pos, mut i) = (PathBuf::from("."), false, Vec::new(), 0);
+    let (mut dir, mut json_mode, mut hold_ms, mut pos, mut i) =
+        (PathBuf::from("."), false, 0u64, Vec::new(), 0);
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE:\n  potto act [--dir <dir>] click <@ref|css> [--json]\n  potto act [--dir <dir>] type <@ref|css> <text> [--json]\n  potto act [--dir <dir>] key <key> [target] [--hold-ms <ms>] [--json]\n  potto act [--dir <dir>] scroll <dx> <dy> [target] [--json]\n  potto act [--dir <dir>] resize <w> <h> [--json]\n  potto act [--dir <dir>] eval-js <expr-or-async-body> [--json]"
+                );
+                return Ok(());
+            }
             "--dir" => { i += 1; dir = PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--dir needs path"))?); }
+            "--hold-ms" => { i += 1; hold_ms = args.get(i).ok_or_else(|| anyhow!("--hold-ms needs integer"))?.parse()?; }
             "--json" => json_mode = true,
             s => pos.push(s.to_string()),
         }
@@ -169,7 +177,7 @@ fn cmd_act(args: &[String]) -> Result<()> {
     let action = match pos[0].as_str() {
         "click" => json!({ "op": "click", "target": pos.get(1).ok_or_else(|| anyhow!("click needs target"))? }),
         "type" => json!({ "op": "type", "target": pos.get(1).ok_or_else(|| anyhow!("type needs target"))?, "text": pos.get(2).ok_or_else(|| anyhow!("type needs text"))? }),
-        "key" => json!({ "op": "key", "key": pos.get(1).ok_or_else(|| anyhow!("key needs key"))?, "target": pos.get(2) }),
+        "key" => json!({ "op": "key", "key": pos.get(1).ok_or_else(|| anyhow!("key needs key"))?, "target": pos.get(2), "hold_ms": hold_ms }),
         "scroll" => json!({ "op": "scroll", "dx": pos.get(1).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0), "dy": pos.get(2).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0), "target": pos.get(3) }),
         "resize" => json!({ "op": "resize", "width": pos.get(1).ok_or_else(|| anyhow!("resize needs w"))?.parse::<u32>()?, "height": pos.get(2).ok_or_else(|| anyhow!("resize needs h"))?.parse::<u32>()? }),
         "eval-js" => json!({ "op": "eval_js", "code": pos.get(1).ok_or_else(|| anyhow!("eval-js needs code"))? }),

@@ -12,7 +12,17 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 pub const TRAILER_MAGIC: &[u8; 8] = b"POTTOPAK";
 pub const TRAILER_LEN: usize = 32;
-const IGNORED_DIRS: &[&str] = &[".potto", ".git", "target", "dist", "node_modules"];
+const IGNORED_DIRS: &[&str] = &[
+    ".potto",
+    ".git",
+    "target",
+    "dist",
+    "node_modules",
+    "screenshots",
+    "tests",
+    "__tests__",
+    "exports",
+];
 
 #[derive(Debug, Clone)]
 pub struct PakArchive {

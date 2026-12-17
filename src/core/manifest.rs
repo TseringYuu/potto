@@ -144,6 +144,16 @@ fn default_true() -> bool {
 
 impl AppManifest {
     pub fn load_from_dir(dir: &Path) -> Result<Self, ManifestError> {
+        Self::load_internal(dir, true)
+    }
+
+    /// Loads and validates `app.toml` without requiring the `entry` file to exist yet
+    /// (used by `potto add` / `potto sync` before initial scaffolding).
+    pub fn load_for_deps(dir: &Path) -> Result<Self, ManifestError> {
+        Self::load_internal(dir, false)
+    }
+
+    fn load_internal(dir: &Path, require_entry_exists: bool) -> Result<Self, ManifestError> {
         let path = dir.join("app.toml");
         if !path.exists() {
             return Err(ManifestError::NotFound(path));
@@ -153,11 +163,15 @@ impl AppManifest {
             source,
         })?;
         let manifest: Self = toml::from_str(&raw)?;
-        manifest.validate(dir)?;
+        manifest.validate_with_options(dir, require_entry_exists)?;
         Ok(manifest)
     }
 
-    pub fn validate(&self, app_dir: &Path) -> Result<(), ManifestError> {
+    fn validate_with_options(
+        &self,
+        app_dir: &Path,
+        require_entry_exists: bool,
+    ) -> Result<(), ManifestError> {
         if self.schema != CURRENT_SCHEMA {
             return Err(ManifestError::Validation(format!(
                 "unsupported schema {}, expected {}",
@@ -195,7 +209,7 @@ impl AppManifest {
                 self.entry
             )));
         }
-        if !app_dir.join(entry_path).exists() {
+        if require_entry_exists && !app_dir.join(entry_path).exists() {
             return Err(ManifestError::Validation(format!(
                 "entry file '{}' does not exist in {}",
                 self.entry,
@@ -338,6 +352,16 @@ exec = ["sh -c"]
 
         let err = AppManifest::load_from_dir(&dir).unwrap_err();
         assert!(err.to_string().contains("bare program name"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn load_for_deps_allows_missing_entry_before_scaffolding() {
+        let dir = make_temp_dir("deps-only");
+        fs::write(dir.join("app.toml"), "id = \"dev.potto.new\"\nname = \"新应用\"\n").unwrap();
+        assert!(AppManifest::load_from_dir(&dir).is_err());
+        let m = AppManifest::load_for_deps(&dir).unwrap();
+        assert_eq!(m.name, "新应用");
         let _ = fs::remove_dir_all(dir);
     }
 }

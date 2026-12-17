@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use tokio::sync::oneshot;
 use wry::{WebView, WebViewExtMacOS};
 
-/// Keeps the headless session window invisible and click-through while letting
-/// WebKit's compositor stay active for `WKWebView.takeSnapshotWithConfiguration:`.
+/// Keeps the headless session window completely invisible, non-focusable, and click-through
+/// while letting WebKit's compositor render frames for `WKWebView.takeSnapshotWithConfiguration:`.
 pub fn apply_headless_window_style(webview: &WebView) {
     let ns_window = webview.ns_window();
     ns_window.setAlphaValue(0.0);

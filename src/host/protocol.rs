@@ -37,7 +37,15 @@ fn build_response(
     query: &str,
 ) -> Response<Cow<'static, [u8]>> {
     match path {
-        "/__potto__/bridge.js" => ok_bytes(BRIDGE_JS.as_bytes().to_vec(), "application/javascript; charset=utf-8", false),
+        "/__potto__/bridge.js" => {
+            let is_headless = state.read().map(|g| g.headless).unwrap_or(false);
+            let mut bytes = Vec::with_capacity(BRIDGE_JS.len() + 32);
+            if is_headless {
+                bytes.extend_from_slice(b"window.__pottoHeadless=true;\n");
+            }
+            bytes.extend_from_slice(BRIDGE_JS.as_bytes());
+            ok_bytes(bytes, "application/javascript; charset=utf-8", false)
+        }
         "/__potto__/sys.js" => ok_bytes(SYS_JS.as_bytes().to_vec(), "application/javascript; charset=utf-8", false),
         "/__potto__/inspect.js" => ok_bytes(INSPECT_JS.as_bytes().to_vec(), "application/javascript; charset=utf-8", false),
         "/__potto__/css" => serve_css_module(state, query),

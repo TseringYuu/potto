@@ -107,7 +107,7 @@ fn tool_add(args: &Value) -> Result<Value> {
 fn tool_sync(args: &Value) -> Result<Value> {
     let dir = dir_arg(args);
     let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-    let m = AppManifest::load_from_dir(&dir)?;
+    let m = AppManifest::load_for_deps(&dir)?;
     let (_, report) = deps::ensure_synced(&dir, &m, force)?;
     Ok(json!({ "ok": true, "sync": report }))
 }

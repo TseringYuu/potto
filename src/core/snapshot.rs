@@ -6,8 +6,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 const SNAPSHOT_DIR: &str = ".potto/snapshots";
-const MAX_SNAPSHOTS: usize = 30;
-const IGNORED_DIRS: &[&str] = &[".potto", ".git", "target", "dist", "node_modules"];
+const MAX_SNAPSHOTS: usize = 10;
+const IGNORED_DIRS: &[&str] = &[
+    ".potto",
+    ".git",
+    "target",
+    "dist",
+    "node_modules",
+    "screenshots",
+    "tests",
+    "__tests__",
+    "exports",
+];
 
 #[derive(Debug, Error)]
 pub enum SnapshotError {
@@ -169,6 +179,9 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), S
             }
             collect_files(root, &path, out)?;
         } else if path.is_file() {
+            if name_str == ".DS_Store" {
+                continue;
+            }
             if let Ok(rel) = path.strip_prefix(root) {
                 out.push(rel.to_string_lossy().replace('\\', "/"));
             }

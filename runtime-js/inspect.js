@@ -255,6 +255,17 @@
     });
   }
 
+  function keyCodeFor(k) {
+    if (k === " " || k === "Space") return "Space";
+    if (k === "Shift") return "ShiftLeft";
+    if (k === "Control" || k === "Ctrl") return "ControlLeft";
+    if (k === "Alt") return "AltLeft";
+    if (k === "Meta") return "MetaLeft";
+    if (k.length === 1 && /[a-zA-Z]/.test(k)) return `Key${k.toUpperCase()}`;
+    if (k.length === 1 && /[0-9]/.test(k)) return `Digit${k}`;
+    return k;
+  }
+
   function resolveTarget(target) {
     if (!target) return null;
     if (target.startsWith("@e")) return refMap.get(target) || null;
@@ -300,9 +311,26 @@
         }
       } else if (op === "key") {
         const el = action.target ? resolveTarget(action.target) : (document.activeElement || document.body);
-        const key = String(action.key || "Enter");
-        el.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, composed: true }));
-        el.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true, composed: true }));
+        const rawKey = String(action.key || "Enter");
+        const key = rawKey === "Space" ? " " : rawKey;
+        const code = keyCodeFor(rawKey);
+        const init = {
+          key,
+          code,
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          shiftKey: rawKey === "Shift" || Boolean(action.shift),
+          ctrlKey: rawKey === "Control" || Boolean(action.ctrl),
+          altKey: rawKey === "Alt" || Boolean(action.alt),
+          metaKey: rawKey === "Meta" || Boolean(action.meta),
+        };
+        el.dispatchEvent(new KeyboardEvent("keydown", init));
+        const holdMs = Math.max(0, Math.min(10000, Number(action.hold_ms || 0)));
+        if (holdMs > 0) {
+          await new Promise((r) => setTimeout(r, holdMs));
+        }
+        el.dispatchEvent(new KeyboardEvent("keyup", init));
       } else if (op === "scroll") {
         const el = action.target ? resolveTarget(action.target) : window;
         if (!el) throw new Error(`Target not found: ${action.target}`);

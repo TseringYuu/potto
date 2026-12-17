@@ -1,6 +1,6 @@
 use crate::core::manifest::AppManifest;
 use crate::core::pak::pack_directory;
-use crate::pack::{dir_size_bytes, sanitize_filename, PackOptions};
+use crate::pack::{dir_size_bytes, sanitize_bundle_name, sanitize_exec_name, PackOptions};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::fs;
@@ -19,8 +19,8 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
     }
 
     let (pak_bytes, pak_sha256, file_count) = pack_directory(app_dir)?;
-    let app_name = sanitize_filename(&manifest.name);
-    let exec_name = app_name.replace(' ', "");
+    let app_name = sanitize_bundle_name(&manifest.name);
+    let exec_name = sanitize_exec_name(&manifest.name, &manifest.id);
     let bundle_dir = opts.out_dir.join(format!("{app_name}.app"));
     let contents_dir = bundle_dir.join("Contents");
     let macos_dir = contents_dir.join("MacOS");

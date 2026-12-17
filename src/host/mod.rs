@@ -105,4 +105,5 @@ pub struct SharedAppState {
     pub import_map: BTreeMap<String, String>,
     pub session_token: String,
     pub reload_epoch: u64,
+    pub headless: bool,
 }

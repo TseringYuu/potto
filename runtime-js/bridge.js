@@ -2,6 +2,59 @@
 (() => {
   if (window.__pottoInternal) return;
 
+  // In headless eval mode ONLY (never in visible dev or packaged apps), bridge occluded
+  // WKWebView limitations so 60 FPS requestAnimationFrame loops and WebGL snapshots work
+  // identically to a visible window without stealing desktop focus.
+  if (window.__pottoHeadless === true) {
+    try {
+      const hiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, "hidden");
+      const nativeHidden = () => (hiddenDesc?.get ? hiddenDesc.get.call(document) : false);
+      Object.defineProperty(Document.prototype, "hidden", {
+        configurable: true,
+        get: () => false,
+      });
+      Object.defineProperty(Document.prototype, "visibilityState", {
+        configurable: true,
+        get: () => "visible",
+      });
+
+      const nativeRaf = window.requestAnimationFrame.bind(window);
+      const nativeCancel = window.cancelAnimationFrame.bind(window);
+      const timers = new Map();
+      let nextId = 100000;
+      let lastTick = 0;
+      window.requestAnimationFrame = (cb) => {
+        if (!nativeHidden()) return nativeRaf(cb);
+        const id = nextId++;
+        const now = performance.now();
+        const delay = Math.max(0, 16 - (now - lastTick));
+        const t = setTimeout(() => {
+          timers.delete(id);
+          lastTick = performance.now();
+          cb(lastTick);
+        }, delay);
+        timers.set(id, t);
+        return id;
+      };
+      window.cancelAnimationFrame = (id) => {
+        if (timers.has(id)) {
+          clearTimeout(timers.get(id));
+          timers.delete(id);
+        } else {
+          nativeCancel(id);
+        }
+      };
+
+      const origGetContext = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+        if (type === "webgl" || type === "webgl2" || type === "experimental-webgl") {
+          return origGetContext.call(this, type, { ...(attrs || {}), preserveDrawingBuffer: true });
+        }
+        return origGetContext.call(this, type, attrs);
+      };
+    } catch (_) {}
+  }
+
   const MAX_ERRORS = 50;
   const errors = [];
   const pendingRpc = new Map();

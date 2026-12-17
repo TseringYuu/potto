@@ -136,7 +136,7 @@ pub fn add_deps_to_manifest(app_dir: &Path, specs: &[String]) -> Result<(Vec<(St
     let raw = fs::read_to_string(&manifest_path)
         .with_context(|| format!("failed to read {}", manifest_path.display()))?;
     let mut doc: toml::Value = toml::from_str(&raw)?;
-    let manifest_before = AppManifest::load_from_dir(app_dir)?;
+    let manifest_before = AppManifest::load_for_deps(app_dir)?;
     let registry = manifest_before.effective_registry();
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -168,7 +168,7 @@ pub fn add_deps_to_manifest(app_dir: &Path, specs: &[String]) -> Result<(Vec<(St
     }
 
     fs::write(&manifest_path, toml::to_string_pretty(&doc)?)?;
-    let manifest_after = AppManifest::load_from_dir(app_dir)?;
+    let manifest_after = AppManifest::load_for_deps(app_dir)?;
     let (_, report) = ensure_synced(app_dir, &manifest_after, true)?;
     Ok((added, report))
 }
@@ -349,8 +349,15 @@ async fn fetch_cached(
         "final_url": final_url.as_str(),
         "content_type": content_type,
     });
-    let _ = fs::write(&meta_path, serde_json::to_vec(&meta).unwrap_or_default());
-    let _ = fs::write(&body_path, &bytes);
+    let nonce = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
+    let tmp_body = cache_dir.join(format!("{key}.{nonce}.body.tmp"));
+    let tmp_meta = cache_dir.join(format!("{key}.{nonce}.meta.tmp"));
+    if fs::write(&tmp_body, &bytes).is_ok() {
+        let _ = fs::rename(&tmp_body, &body_path);
+    }
+    if fs::write(&tmp_meta, serde_json::to_vec(&meta).unwrap_or_default()).is_ok() {
+        let _ = fs::rename(&tmp_meta, &meta_path);
+    }
     Ok((final_url, bytes, content_type))
 }
 
