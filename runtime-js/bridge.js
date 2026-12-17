@@ -97,11 +97,10 @@
   function notifyBoot() {
     if (bootNotified) return;
     bootNotified = true;
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        post({ type: "boot_ready", errorCount: errors.length });
-      });
-    });
+    // Use setTimeout instead of requestAnimationFrame because occluded/alpha=0 WKWebView pauses rAF.
+    setTimeout(() => {
+      post({ type: "boot_ready", errorCount: errors.length });
+    }, 32);
   }
 
   if (document.readyState === "complete") {
@@ -111,6 +110,7 @@
     document.addEventListener("DOMContentLoaded", () => {
       setTimeout(notifyBoot, 120);
     }, { once: true });
+    setTimeout(notifyBoot, 1500);
   }
 
   const sysApi = Object.freeze({

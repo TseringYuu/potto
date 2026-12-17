@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -34,7 +35,19 @@ pub struct AppManifest {
     #[serde(default)]
     pub window: WindowConfig,
     #[serde(default)]
+    pub build: BuildConfig,
+    #[serde(default)]
+    pub deps: BTreeMap<String, String>,
+    #[serde(default)]
     pub permissions: PermissionsConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BuildConfig {
+    #[serde(default)]
+    pub jsx_import_source: Option<String>,
+    #[serde(default)]
+    pub registry: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -212,9 +225,32 @@ impl AppManifest {
         let lower = self.entry.to_ascii_lowercase();
         lower.ends_with(".js")
             || lower.ends_with(".mjs")
+            || lower.ends_with(".jsx")
             || lower.ends_with(".ts")
             || lower.ends_with(".mts")
             || lower.ends_with(".tsx")
+    }
+
+    pub fn effective_jsx_import_source(&self) -> Option<String> {
+        if let Some(ref src) = self.build.jsx_import_source {
+            if !src.trim().is_empty() {
+                return Some(src.clone());
+            }
+        }
+        if self.deps.contains_key("preact") && !self.deps.contains_key("react") {
+            Some("preact".to_string())
+        } else {
+            Some("react".to_string())
+        }
+    }
+
+    pub fn effective_registry(&self) -> String {
+        self.build
+            .registry
+            .as_deref()
+            .unwrap_or("https://esm.sh")
+            .trim_end_matches('/')
+            .to_string()
     }
 }
 

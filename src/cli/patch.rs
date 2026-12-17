@@ -1,8 +1,9 @@
 use crate::cli::client;
+use crate::core::deps;
 use crate::core::manifest::AppManifest;
 use crate::core::policy::PermissionPolicy;
 use crate::core::snapshot::SnapshotStore;
-use crate::core::transpiler;
+use crate::core::transpiler::{self, TranspileConfig};
 use crate::host::SessionCommand;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -63,22 +64,29 @@ pub fn apply_patch(req: PatchRequest) -> Result<Value> {
             .map_err(|e| crate::core::manifest::ManifestError::Validation(e.to_string()))?;
         Ok(m)
     });
-    if let Err(err) = stage1 {
-        if req.atomic {
-            let _ = store.restore(&pre_snap.id);
-            let _ = client::send_if_running(&app_dir, SessionCommand::Eval);
-            return Ok(json!({
-                "ok": false,
-                "rolled_back": true,
-                "restored": pre_snap.id,
-                "stage": "manifest",
-                "error": err.to_string(),
-            }));
+    let manifest = match stage1 {
+        Ok(m) => m,
+        Err(err) => {
+            if req.atomic {
+                let _ = store.restore(&pre_snap.id);
+                let _ = client::send_if_running(&app_dir, SessionCommand::Eval);
+                return Ok(json!({
+                    "ok": false,
+                    "rolled_back": true,
+                    "restored": pre_snap.id,
+                    "stage": "manifest",
+                    "error": err.to_string(),
+                }));
+            }
+            bail!("post-patch validation failed: {err}");
         }
-        bail!("post-patch validation failed: {err}");
-    }
+    };
 
-    let syntax_errors = transpiler::check_app_scripts(&app_dir)?;
+    let _ = deps::ensure_synced(&app_dir, &manifest, false)?;
+    let cfg = TranspileConfig {
+        jsx_import_source: manifest.effective_jsx_import_source(),
+    };
+    let syntax_errors = transpiler::check_app_scripts(&app_dir, &cfg)?;
     if !syntax_errors.is_empty() {
         if req.atomic {
             let _ = store.restore(&pre_snap.id);

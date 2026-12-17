@@ -10,6 +10,7 @@ use crate::sys::events::EventBus;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -101,6 +102,7 @@ pub struct SharedAppState {
     pub policy: PermissionPolicy,
     pub events: Arc<EventBus>,
     pub pak: Option<Arc<PakArchive>>,
+    pub import_map: BTreeMap<String, String>,
     pub session_token: String,
     pub reload_epoch: u64,
 }

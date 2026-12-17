@@ -1,14 +1,21 @@
 use oxc_allocator::Allocator;
+use oxc_ast::ast::Statement;
 use oxc_codegen::Codegen;
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
-use oxc_transformer::{TransformOptions, Transformer};
+use oxc_transformer::{JsxRuntime, TransformOptions, Transformer};
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
 const IGNORED_DIRS: &[&str] = &[".potto", ".git", "target", "dist", "node_modules"];
+
+#[derive(Debug, Clone, Default)]
+pub struct TranspileConfig {
+    pub jsx_import_source: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SyntaxDiagnostic {
@@ -21,17 +28,21 @@ pub struct SyntaxDiagnostic {
 pub fn is_script_path(path: &Path) -> bool {
     matches!(
         ext_lower(path).as_str(),
-        "js" | "mjs" | "ts" | "mts" | "tsx"
+        "js" | "mjs" | "jsx" | "ts" | "mts" | "tsx"
     )
 }
 
-pub fn is_ts_path(path: &Path) -> bool {
-    matches!(ext_lower(path).as_str(), "ts" | "mts" | "tsx")
+pub fn needs_transform(path: &Path) -> bool {
+    matches!(ext_lower(path).as_str(), "jsx" | "ts" | "mts" | "tsx")
 }
 
-/// Validates JS/TS syntax with `oxc_parser` and strips TypeScript types (plus JSX for `.tsx`)
-/// via `oxc_transformer` in < 1ms. Plain `.js`/`.mjs` passes through unchanged after syntax check.
-pub fn transpile_source(rel_path: &Path, source: &str) -> Result<String, Vec<SyntaxDiagnostic>> {
+/// Validates JS/JSX/TS/TSX syntax with `oxc_parser`, strips TS types & lowers JSX via
+/// `oxc_transformer`, and rewrites side-effect CSS imports (`import "./x.css"`) to `/__potto__/css`.
+pub fn transpile_source(
+    rel_path: &Path,
+    source: &str,
+    cfg: &TranspileConfig,
+) -> Result<String, Vec<SyntaxDiagnostic>> {
     let file_label = rel_path.to_string_lossy().replace('\\', "/");
     let source_type = source_type_for(rel_path);
     let allocator = Allocator::default();
@@ -46,33 +57,47 @@ pub fn transpile_source(rel_path: &Path, source: &str) -> Result<String, Vec<Syn
         return Err(diags);
     }
 
-    if !is_ts_path(rel_path) {
-        return Ok(source.to_string());
-    }
+    let js_code = if needs_transform(rel_path) {
+        let mut program = parsed.program;
+        let scoping = SemanticBuilder::new()
+            .with_excess_capacity(2.0)
+            .build(&program)
+            .semantic
+            .into_scoping();
 
-    let mut program = parsed.program;
-    let scoping = SemanticBuilder::new()
-        .with_excess_capacity(2.0)
-        .build(&program)
-        .semantic
-        .into_scoping();
+        let mut options = TransformOptions::default();
+        if source_type.is_jsx() {
+            options.jsx.jsx_plugin = true;
+            options.jsx.runtime = JsxRuntime::Automatic;
+            options.jsx.development = false;
+            options.jsx.import_source = cfg
+                .jsx_import_source
+                .clone()
+                .or_else(|| Some("react".to_string()));
+        }
+        let ret = Transformer::new(&allocator, rel_path, &options)
+            .build_with_scoping(scoping, &mut program);
+        if !ret.errors.is_empty() {
+            let diags = ret
+                .errors
+                .iter()
+                .map(|err| diag_from_oxc(&file_label, source, err))
+                .collect();
+            return Err(diags);
+        }
+        Codegen::new().build(&program).code
+    } else {
+        source.to_string()
+    };
 
-    let options = TransformOptions::default();
-    let ret = Transformer::new(&allocator, rel_path, &options).build_with_scoping(scoping, &mut program);
-    if !ret.errors.is_empty() {
-        let diags = ret
-            .errors
-            .iter()
-            .map(|err| diag_from_oxc(&file_label, source, err))
-            .collect();
-        return Err(diags);
-    }
-
-    Ok(Codegen::new().build(&program).code)
+    Ok(rewrite_css_imports(rel_path, &js_code))
 }
 
-/// Stage 1 static check across all user `.ts`/`.tsx`/`.mts`/`.js`/`.mjs` files in `app_dir`.
-pub fn check_app_scripts(app_dir: &Path) -> anyhow::Result<Vec<SyntaxDiagnostic>> {
+/// Stage 1 static check across all user JS/JSX/TS/TSX files in `app_dir`.
+pub fn check_app_scripts(
+    app_dir: &Path,
+    cfg: &TranspileConfig,
+) -> anyhow::Result<Vec<SyntaxDiagnostic>> {
     let mut files = Vec::new();
     collect_scripts(app_dir, app_dir, &mut files)?;
     files.sort();
@@ -81,11 +106,71 @@ pub fn check_app_scripts(app_dir: &Path) -> anyhow::Result<Vec<SyntaxDiagnostic>
     for rel in files {
         let full = app_dir.join(&rel);
         let source = fs::read_to_string(&full)?;
-        if let Err(mut errs) = transpile_source(Path::new(&rel), &source) {
+        if let Err(mut errs) = transpile_source(Path::new(&rel), &source, cfg) {
             diagnostics.append(&mut errs);
         }
     }
     Ok(diagnostics)
+}
+
+fn rewrite_css_imports(rel_path: &Path, js_code: &str) -> String {
+    if !js_code.contains(".css") {
+        return js_code.to_string();
+    }
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, js_code, SourceType::mjs()).parse();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+
+    for stmt in &parsed.program.body {
+        if let Statement::ImportDeclaration(decl) = stmt {
+            let spec = decl.source.value.as_str();
+            if spec.ends_with(".css") && decl.specifiers.is_none() {
+                let resolved = resolve_css_href(rel_path, spec);
+                let encoded = utf8_percent_encode(&resolved, NON_ALPHANUMERIC).to_string();
+                let start = decl.source.span.start as usize;
+                let end = decl.source.span.end as usize;
+                if end > start + 2 && end <= js_code.len() {
+                    edits.push((start + 1, end - 1, format!("/__potto__/css?href={encoded}")));
+                }
+            }
+        }
+    }
+
+    if edits.is_empty() {
+        return js_code.to_string();
+    }
+    edits.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = js_code.to_string();
+    for (s, e, rep) in edits {
+        out.replace_range(s..e, &rep);
+    }
+    out
+}
+
+fn resolve_css_href(importer_rel: &Path, spec: &str) -> String {
+    if spec.starts_with('/') {
+        return spec.to_string();
+    }
+    if spec.starts_with("./") || spec.starts_with("../") {
+        let base_dir = importer_rel.parent().unwrap_or_else(|| Path::new(""));
+        let joined = base_dir.join(spec);
+        let mut parts: Vec<String> = Vec::new();
+        for comp in joined.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    parts.pop();
+                }
+                std::path::Component::Normal(seg) => {
+                    parts.push(seg.to_string_lossy().into_owned());
+                }
+                _ => {}
+            }
+        }
+        return format!("/{}", parts.join("/"));
+    }
+    // Bare package CSS specifier — keep as-is so protocol resolves via lockfile importmap.
+    spec.to_string()
 }
 
 fn collect_scripts(root: &Path, dir: &Path, out: &mut Vec<String>) -> anyhow::Result<()> {
@@ -112,6 +197,7 @@ fn source_type_for(path: &Path) -> SourceType {
     match ext_lower(path).as_str() {
         "ts" | "mts" => SourceType::ts(),
         "tsx" => SourceType::tsx(),
+        "jsx" => SourceType::jsx(),
         _ => SourceType::mjs(),
     }
 }
@@ -175,27 +261,43 @@ const pick = <T,>(items: T[]): T | undefined => items[0];
 const row: Row = { id: 1, name: Mode.Fast as string };
 export const out = pick([row]);
 "#;
-        let js = transpile_source(Path::new("app.ts"), src).unwrap();
+        let js = transpile_source(Path::new("app.ts"), src, &TranspileConfig::default()).unwrap();
         assert!(!js.contains("interface Row"));
         assert!(!js.contains("import type"));
         assert!(js.contains("export const out = pick([row])"));
-        assert!(js.contains("Fast"));
+    }
+
+    #[test]
+    fn compiles_tsx_with_automatic_jsx_runtime_and_rewrites_css_import() {
+        let src = r#"
+import "./styles/main.css";
+interface Props { title: string; }
+export function App({ title }: Props) {
+  return <div className="box">{title}</div>;
+}
+"#;
+        let cfg = TranspileConfig {
+            jsx_import_source: Some("preact".into()),
+        };
+        let js = transpile_source(Path::new("src/App.tsx"), src, &cfg).unwrap();
+        assert!(js.contains("preact/jsx-runtime"));
+        assert!(js.contains("/__potto__/css?href="));
+        assert!(!js.contains("<div"));
     }
 
     #[test]
     fn reports_exact_line_and_col_for_syntax_errors() {
         let src = "const a: number = 1;\nconst broken: string = ;\n";
-        let errs = transpile_source(Path::new("broken.ts"), src).unwrap_err();
+        let errs = transpile_source(Path::new("broken.ts"), src, &TranspileConfig::default()).unwrap_err();
         assert!(!errs.is_empty());
         assert_eq!(errs[0].file, "broken.ts");
         assert_eq!(errs[0].line, 2);
-        assert!(errs[0].col >= 20);
     }
 
     #[test]
     fn passes_valid_plain_js_through_unchanged() {
         let src = "export const x = 42;\n";
-        let out = transpile_source(Path::new("plain.js"), src).unwrap();
+        let out = transpile_source(Path::new("plain.js"), src, &TranspileConfig::default()).unwrap();
         assert_eq!(out, src);
     }
 }

@@ -315,7 +315,7 @@
         throw new Error(`Unsupported act op: ${op}`);
       }
 
-      await new Promise((r) => requestAnimationFrame(() => r()));
+      await new Promise((r) => setTimeout(r, 16));
       window.__pottoInternal?.post({ type: "act_result", id: reqId, result });
     } catch (err) {
       window.__pottoInternal?.post({

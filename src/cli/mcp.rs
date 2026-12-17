@@ -1,9 +1,10 @@
 use crate::cli::client;
 use crate::cli::patch::{apply_patch, PatchRequest};
+use crate::core::deps;
 use crate::core::manifest::AppManifest;
 use crate::core::policy::PermissionPolicy;
 use crate::core::snapshot::SnapshotStore;
-use crate::core::transpiler;
+use crate::core::transpiler::{self, TranspileConfig};
 use crate::host::SessionCommand;
 use crate::pack::{run_pack, PackOptions};
 use anyhow::Result;
@@ -70,6 +71,8 @@ pub fn handle_jsonrpc(req: &Value) -> Option<Value> {
 
 fn call_tool(name: &str, args: &Value) -> Value {
     let outcome = match name {
+        "potto_add" => tool_add(args),
+        "potto_sync" => tool_sync(args),
         "potto_check" => tool_check(args),
         "potto_eval" => tool_eval(args),
         "potto_inspect" => return tool_inspect(args),
@@ -90,11 +93,31 @@ fn dir_arg(args: &Value) -> PathBuf {
     PathBuf::from(args.get("dir").and_then(Value::as_str).unwrap_or("."))
 }
 
+fn tool_add(args: &Value) -> Result<Value> {
+    let dir = dir_arg(args);
+    let specs: Vec<String> = args
+        .get("packages")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+        .unwrap_or_default();
+    let (added, report) = deps::add_deps_to_manifest(&dir, &specs)?;
+    Ok(json!({ "ok": true, "added": added, "sync": report }))
+}
+
+fn tool_sync(args: &Value) -> Result<Value> {
+    let dir = dir_arg(args);
+    let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let m = AppManifest::load_from_dir(&dir)?;
+    let (_, report) = deps::ensure_synced(&dir, &m, force)?;
+    Ok(json!({ "ok": true, "sync": report }))
+}
+
 fn tool_check(args: &Value) -> Result<Value> {
     let dir = dir_arg(args);
     let m = AppManifest::load_from_dir(&dir)?;
     let _p = PermissionPolicy::from_config(&dir, &m.permissions)?;
-    let diagnostics = transpiler::check_app_scripts(&dir)?;
+    let cfg = TranspileConfig { jsx_import_source: m.effective_jsx_import_source() };
+    let diagnostics = transpiler::check_app_scripts(&dir, &cfg)?;
     Ok(json!({ "ok": diagnostics.is_empty(), "manifest": m, "diagnostics": diagnostics }))
 }
 
@@ -103,7 +126,9 @@ fn tool_eval(args: &Value) -> Result<Value> {
     let headless = args.get("headless").and_then(Value::as_bool).unwrap_or(true);
     let m = AppManifest::load_from_dir(&dir)?;
     let _p = PermissionPolicy::from_config(&dir, &m.permissions)?;
-    let diagnostics = transpiler::check_app_scripts(&dir)?;
+    let (_, sync_report) = deps::ensure_synced(&dir, &m, false)?;
+    let cfg = TranspileConfig { jsx_import_source: m.effective_jsx_import_source() };
+    let diagnostics = transpiler::check_app_scripts(&dir, &cfg)?;
     if !diagnostics.is_empty() {
         return Ok(json!({ "ok": false, "stage": "syntax", "diagnostics": diagnostics }));
     }
@@ -111,7 +136,7 @@ fn tool_eval(args: &Value) -> Result<Value> {
     let (rep, cold) = client::ensure_session_and_send(&dir, headless, SessionCommand::Eval)?;
     Ok(json!({
         "ok": rep.ok, "app_id": m.id, "snapshot_id": snap.id, "cold_start": cold,
-        "error": rep.error, "data": rep.data,
+        "error": rep.error, "data": rep.data, "sync": sync_report,
     }))
 }
 
@@ -223,7 +248,9 @@ fn text_result(val: &Value, is_error: bool) -> Value {
 
 fn tool_definitions() -> Value {
     json!([
-        { "name": "potto_check", "description": "Validate app.toml schema and permissions.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" } } } },
+        { "name": "potto_add", "description": "Add npm ESM packages to app.toml [deps] and mirror them offline to .potto/pkg + potto.lock (zero Node.js).", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "packages": { "type": "array", "items": { "type": "string" } } }, "required": ["packages"] } },
+        { "name": "potto_sync", "description": "Sync app.toml [deps] into offline .potto/pkg + potto.lock.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "force": { "type": "boolean" } } } },
+        { "name": "potto_check", "description": "Validate app.toml schema, permissions, and JS/JSX/TS/TSX syntax.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" } } } },
         { "name": "potto_eval", "description": "Snapshot and hot-reload app in a persistent non-focus-stealing native WebView session.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "headless": { "type": "boolean" } } } },
         { "name": "potto_inspect", "description": "Run content-agnostic Shadow-piercing DOM/ARIA/geometry inspection and optional native GPU PNG screenshot.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "screenshot": { "type": "string" }, "include_image": { "type": "boolean" } } } },
         { "name": "potto_act", "description": "Drive UI interaction (click, type, key, scroll, resize, eval_js) using @e refs or CSS selectors.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "action": { "type": "object" } }, "required": ["action"] } },
@@ -244,6 +271,6 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "potto");
 
         let list = handle_jsonrpc(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
     }
 }

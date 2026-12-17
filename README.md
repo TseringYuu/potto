@@ -4,7 +4,7 @@
 
 Like Electron and Tauri, `potto` turns web code into cross-platform native desktop applications — without `Node.js`, without `node_modules`, without build pipelines, and without imposing any UI framework, CSS, or component library.
 
-- **100% UI Freedom**: Bring plain HTML/CSS/ESM, zero-config TypeScript (`.ts`/`.tsx` stripped in `< 1 ms` via embedded `oxc`), native Web Components, Canvas, WebGL/Three.js, or any vendored JS library. `potto` injects zero CSS and zero DOM nodes into your document body.
+- **Zero-Node Open-Source Ecosystem (`[deps]` + `potto add` / `potto sync`)**: Use npm packages (`three`, `react`, `react-dom`, `lucide-react`, `xlsx`, `echarts`, etc.) without `Node.js` or `node_modules`. `potto` mirrors the full ESM dependency graph offline into `.potto/pkg/` + SHA-256 `potto.lock`, auto-injects `<script type="importmap">`, lowers `.jsx`/`.tsx` via embedded `oxc`, supports `import "./style.css"`, and bakes everything offline into `app.pak`.
 - **Single Rust Binary (`wry` + `tao` + `oxc` + bundled `rusqlite`)**: Drives native system WebViews (`WKWebView` on macOS, `WebView2` on Windows) with Stage 1 AST syntax diagnostics before code ever hits the window.
 - **Declarative Capability Sandbox (`app.toml` + `potto:sys`)**: Deny-by-default OS bridges (`fs`, `db` SQLite, `exec`, `net`, `dialog`, `clipboard`, `win`, `drop`, `events`) enforced strictly in Rust — zero Rust IPC glue required.
 - **Agent-Native Deterministic Loop (CLI + MCP)**: `eval → inspect → act → patch → rollback → pack` over a persistent non-focus-stealing session host, native GPU compositor screenshots, and content-agnostic Shadow-piercing DOM/layout diagnostics.
@@ -16,7 +16,11 @@ Like Electron and Tauri, `potto` turns web code into cross-platform native deskt
 # Build potto
 cargo build --release
 
-# Launch interactive native window with auto hot-reload (HTML or pure .ts entry!)
+# Add npm ESM dependencies (offline mirror + potto.lock, zero Node.js)
+./target/release/potto add --dir my-app react@19.0.0 react-dom@19.0.0 lucide-react@0.468.0
+./target/release/potto sync my-app --json
+
+# Launch interactive native window with auto hot-reload (HTML or pure .ts/.tsx entry!)
 ./target/release/potto dev examples/data-studio
 ./target/release/potto dev examples/ts-starter
 
@@ -53,6 +57,13 @@ width = 960
 height = 640
 titlebar = "native"   # "native" | "overlay"
 
+[build]
+jsx_import_source = "react"  # auto-detected from [deps] ("react" or "preact")
+
+[deps]
+three = "0.172.0"
+xlsx = "0.18.5"
+
 [permissions]
 fs_read = ["./data", "$DROPPED", "$DIALOG"]
 fs_write = ["./out", "$DIALOG"]
@@ -73,7 +84,9 @@ import { fs, db, exec, dialog, clipboard, net, win, drop, events } from "potto:s
 
 | CLI Command | MCP Tool | Description |
 |---|---|---|
-| `potto check [dir]` | `potto_check` | Validate `app.toml` schema and permission rules |
+| `potto add --dir <d> <pkg[@ver]>` | `potto_add` | Add npm ESM package(s) to `[deps]` and mirror offline to `.potto/pkg/` + `potto.lock` |
+| `potto sync [dir]` | `potto_sync` | Sync `[deps]` into offline cache and lockfile |
+| `potto check [dir]` | `potto_check` | Validate `app.toml` schema, permissions, and JS/JSX/TS/TSX syntax |
 | `potto eval [dir]` | `potto_eval` | Snapshot + hot-reload in persistent non-focus-stealing session |
 | `potto inspect [dir]` | `potto_inspect` | Shadow-piercing DOM/ARIA/geometry audit + native GPU PNG screenshot |
 | `potto act [dir] ...` | `potto_act` | Drive `click`, `type`, `key`, `scroll`, `resize`, `eval-js` |

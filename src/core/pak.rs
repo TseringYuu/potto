@@ -1,4 +1,6 @@
-use crate::core::transpiler;
+use crate::core::deps::{self, PKG_SUBDIR};
+use crate::core::manifest::AppManifest;
+use crate::core::transpiler::{self, TranspileConfig};
 use anyhow::{anyhow, bail, Result};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -9,7 +11,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 pub const TRAILER_MAGIC: &[u8; 8] = b"POTTOPAK";
-pub const TRAILER_LEN: usize = 32; // 8B magic + 8B offset + 8B len + 8B sha256 prefix
+pub const TRAILER_LEN: usize = 32;
 const IGNORED_DIRS: &[&str] = &[".potto", ".git", "target", "dist", "node_modules"];
 
 #[derive(Debug, Clone)]
@@ -51,16 +53,23 @@ impl PakArchive {
     }
 }
 
-/// Packs an app directory deterministically into compressed `app.pak` bytes and returns (bytes, sha256_hex, file_count).
+/// Packs an app directory deterministically into `app.pak`, pre-transpiling TS/JSX/TSX
+/// and embedding mirrored offline `.potto/pkg/*` dependencies under `__pkg__/`.
 pub fn pack_directory(app_dir: &Path) -> Result<(Vec<u8>, String, usize)> {
+    let manifest = AppManifest::load_from_dir(app_dir)?;
+    let (lock_opt, _) = deps::ensure_synced(app_dir, &manifest, false)?;
+    let cfg = TranspileConfig {
+        jsx_import_source: manifest.effective_jsx_import_source(),
+    };
+
     let mut rel_files = Vec::new();
     collect_files(app_dir, app_dir, &mut rel_files)?;
     rel_files.sort();
-
     if !rel_files.iter().any(|f| f == "app.toml") {
         bail!("app.toml missing in {}", app_dir.display());
     }
 
+    let mut count = 0usize;
     let mut cursor = Cursor::new(Vec::new());
     {
         let mut writer = ZipWriter::new(&mut cursor);
@@ -68,20 +77,33 @@ pub fn pack_directory(app_dir: &Path) -> Result<(Vec<u8>, String, usize)> {
         for rel in &rel_files {
             writer.start_file(rel, opts)?;
             let src_path = app_dir.join(rel);
-            if transpiler::is_ts_path(&src_path) {
+            if transpiler::is_script_path(&src_path) {
                 let raw = fs::read_to_string(&src_path)?;
-                let js = transpiler::transpile_source(Path::new(rel), &raw).map_err(|diags| {
+                let js = transpiler::transpile_source(Path::new(rel), &raw, &cfg).map_err(|diags| {
                     let msg = diags
                         .iter()
                         .map(|d| format!("{}:{}:{}: {}", d.file, d.line, d.col, d.message))
                         .collect::<Vec<_>>()
                         .join("; ");
-                    anyhow!("TypeScript syntax error while packing: {msg}")
+                    anyhow!("script syntax error while packing: {msg}")
                 })?;
                 writer.write_all(js.as_bytes())?;
             } else {
-                let data = fs::read(&src_path)?;
-                writer.write_all(&data)?;
+                writer.write_all(&fs::read(&src_path)?)?;
+            }
+            count += 1;
+        }
+
+        // Embed mirrored offline npm ESM packages under `__pkg__/`
+        if let Some(ref lock) = lock_opt {
+            let pkg_dir = app_dir.join(PKG_SUBDIR);
+            for fname in lock.files.keys() {
+                let src = pkg_dir.join(fname);
+                if src.is_file() {
+                    writer.start_file(format!("__pkg__/{fname}"), opts)?;
+                    writer.write_all(&fs::read(&src)?)?;
+                    count += 1;
+                }
             }
         }
         writer.finish()?;
@@ -89,10 +111,9 @@ pub fn pack_directory(app_dir: &Path) -> Result<(Vec<u8>, String, usize)> {
 
     let bytes = cursor.into_inner();
     let digest = hex::encode(Sha256::digest(&bytes));
-    Ok((bytes, digest, rel_files.len()))
+    Ok((bytes, digest, count))
 }
 
-/// Builds a 32-byte trailer `[magic: 8B][offset: u64 LE][len: u64 LE][sha256_prefix: 8B]`.
 pub fn build_trailer(offset: u64, pak_bytes: &[u8]) -> [u8; TRAILER_LEN] {
     let hash = Sha256::digest(pak_bytes);
     let mut trailer = [0u8; TRAILER_LEN];
@@ -103,7 +124,6 @@ pub fn build_trailer(offset: u64, pak_bytes: &[u8]) -> [u8; TRAILER_LEN] {
     trailer
 }
 
-/// Appends `app.pak` + 32-byte trailer onto an executable stub (used for Windows PE single-exe packing).
 pub fn append_pak_trailer(stub_bytes: &[u8], pak_bytes: &[u8]) -> Vec<u8> {
     let offset = stub_bytes.len() as u64;
     let trailer = build_trailer(offset, pak_bytes);
@@ -114,7 +134,6 @@ pub fn append_pak_trailer(stub_bytes: &[u8], pak_bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Extracts an embedded `app.pak` from a binary containing a valid `POTTOPAK` trailer.
 pub fn read_pak_trailer_from_file(exe_path: &Path) -> Result<Option<PakArchive>> {
     let mut f = fs::File::open(exe_path)?;
     let total_len = f.metadata()?.len();
@@ -142,9 +161,6 @@ pub fn read_pak_trailer_from_file(exe_path: &Path) -> Result<Option<PakArchive>>
     Ok(Some(PakArchive::from_bytes(&pak_bytes)?))
 }
 
-/// Detects standalone packaged app mode:
-/// 1. macOS `.app` bundle: `<exe>/../Resources/app.pak`
-/// 2. Windows/single-binary PE trailer appended to `current_exe()`
 pub fn detect_embedded_pak() -> Result<Option<PakArchive>> {
     let exe = std::env::current_exe()?;
     if let Some(macos_dir) = exe.parent() {

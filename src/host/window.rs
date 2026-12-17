@@ -1,6 +1,8 @@
+use crate::core::deps::{self, PottoLock, LOCK_FILE};
 use crate::core::manifest::{AppManifest, TitlebarStyle};
 use crate::core::pak::PakArchive;
 use crate::core::policy::PermissionPolicy;
+use std::collections::BTreeMap;
 use crate::host::protocol::{handle_protocol_request, INSPECT_JS};
 use crate::host::session::spawn_socket_server;
 use crate::host::watcher::spawn_dev_watcher;
@@ -39,13 +41,18 @@ pub fn run_standalone(pak: PakArchive) -> anyhow::Result<()> {
         .get_text("app.toml")
         .ok_or_else(|| anyhow!("embedded app.pak is missing app.toml"))?;
     let manifest: AppManifest = toml::from_str(&raw_toml)?;
+    let import_map = pak
+        .get_text(LOCK_FILE)
+        .and_then(|s| serde_json::from_str::<PottoLock>(&s).ok())
+        .map(|l| l.imports)
+        .unwrap_or_default();
     let app_dir = dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("potto")
         .join(&manifest.id);
     std::fs::create_dir_all(&app_dir)?;
     let policy = PermissionPolicy::from_config(&app_dir, &manifest.permissions)?;
-    run_event_loop(app_dir, manifest, policy, Some(Arc::new(pak)), None, false, false)
+    run_event_loop(app_dir, manifest, policy, import_map, Some(Arc::new(pak)), None, false, false)
 }
 
 pub fn run_host(
@@ -56,14 +63,17 @@ pub fn run_host(
 ) -> anyhow::Result<()> {
     let app_dir = app_dir.canonicalize()?;
     let manifest = AppManifest::load_from_dir(&app_dir)?;
+    let (lock, _) = deps::ensure_synced(&app_dir, &manifest, false)?;
+    let import_map = lock.map(|l| l.imports).unwrap_or_default();
     let policy = PermissionPolicy::from_config(&app_dir, &manifest.permissions)?;
-    run_event_loop(app_dir, manifest, policy, None, socket_path, headless, watch_dev)
+    run_event_loop(app_dir, manifest, policy, import_map, None, socket_path, headless, watch_dev)
 }
 
 fn run_event_loop(
     app_dir: PathBuf,
     manifest: AppManifest,
     policy: PermissionPolicy,
+    import_map: BTreeMap<String, String>,
     pak: Option<Arc<PakArchive>>,
     socket_path: Option<PathBuf>,
     headless: bool,
@@ -112,6 +122,7 @@ fn run_event_loop(
         policy,
         events: events.clone(),
         pak,
+        import_map,
         session_token: Uuid::new_v4().simple().to_string(),
         reload_epoch: 1,
     }));
@@ -179,8 +190,8 @@ fn run_event_loop(
                 window.set_inner_size(LogicalSize::new(width, height));
             }
             Event::UserEvent(HostEvent::DevReload) => {
-                if let Ok((m, p)) = reload_manifest_and_policy(&app_dir) {
-                    let epoch = update_shared(&shared, m.clone(), p);
+                if let Ok((m, p, imap)) = reload_manifest_and_policy(&app_dir) {
+                    let epoch = update_shared(&shared, m.clone(), p, imap);
                     window.set_title(&m.name);
                     let _ = webview.load_url(&format!("{}/?__potto_reload={epoch}", app_origin()));
                 }
@@ -244,8 +255,8 @@ fn run_event_loop(
                     let _ = reply.send(SessionReply::ok(info.unwrap_or(Value::Null)));
                 }
                 SessionCommand::Eval => match reload_manifest_and_policy(&app_dir) {
-                    Ok((m, p)) => {
-                        let epoch = update_shared(&shared, m.clone(), p);
+                    Ok((m, p, imap)) => {
+                        let epoch = update_shared(&shared, m.clone(), p, imap);
                         window.set_title(&m.name);
                         window.set_inner_size(LogicalSize::new(m.window.width, m.window.height));
                         pending_eval = Some((Instant::now(), reply));
@@ -340,16 +351,25 @@ fn run_event_loop(
     });
 }
 
-fn reload_manifest_and_policy(app_dir: &PathBuf) -> Result<(AppManifest, PermissionPolicy), String> {
+fn reload_manifest_and_policy(
+    app_dir: &PathBuf,
+) -> Result<(AppManifest, PermissionPolicy, BTreeMap<String, String>), String> {
     let m = AppManifest::load_from_dir(app_dir).map_err(|e| e.to_string())?;
     let p = PermissionPolicy::from_config(app_dir, &m.permissions).map_err(|e| e.to_string())?;
-    Ok((m, p))
+    let imap = deps::load_lock(app_dir).map(|l| l.imports).unwrap_or_default();
+    Ok((m, p, imap))
 }
 
-fn update_shared(shared: &Arc<RwLock<SharedAppState>>, m: AppManifest, p: PermissionPolicy) -> u64 {
+fn update_shared(
+    shared: &Arc<RwLock<SharedAppState>>,
+    m: AppManifest,
+    p: PermissionPolicy,
+    imap: BTreeMap<String, String>,
+) -> u64 {
     let mut g = shared.write().unwrap();
     g.manifest = m;
     g.policy = p;
+    g.import_map = imap;
     g.reload_epoch += 1;
     g.reload_epoch
 }

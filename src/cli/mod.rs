@@ -3,10 +3,11 @@ pub mod mcp;
 pub mod patch;
 
 use crate::cli::patch::{apply_patch, PatchRequest};
+use crate::core::deps;
 use crate::core::manifest::AppManifest;
 use crate::core::policy::PermissionPolicy;
 use crate::core::snapshot::SnapshotStore;
-use crate::core::transpiler;
+use crate::core::transpiler::{self, TranspileConfig};
 use crate::host::{socket_path_for_dir, window, SessionCommand};
 use crate::pack::{run_pack, PackOptions};
 use anyhow::{anyhow, bail, Result};
@@ -26,6 +27,8 @@ pub fn run(args: Vec<String>) -> Result<()> {
     let sub = args[0].as_str();
     let rest = &args[1..];
     match sub {
+        "add" => cmd_add(rest),
+        "sync" => cmd_sync(rest),
         "check" => cmd_check(rest),
         "eval" => cmd_eval(rest),
         "inspect" => cmd_inspect(rest),
@@ -42,11 +45,48 @@ pub fn run(args: Vec<String>) -> Result<()> {
     }
 }
 
+fn cmd_add(args: &[String]) -> Result<()> {
+    let mut dir = PathBuf::from(".");
+    let mut json_mode = false;
+    let mut specs = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => { i += 1; dir = PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--dir needs path"))?); }
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => bail!("unknown flag '{s}' for add"),
+            s => specs.push(s.to_string()),
+        }
+        i += 1;
+    }
+    let (added, report) = deps::add_deps_to_manifest(&dir, &specs)?;
+    emit(&json!({ "ok": true, "added": added, "sync": report }), json_mode);
+    Ok(())
+}
+
+fn cmd_sync(args: &[String]) -> Result<()> {
+    let (mut dir, mut force, mut json_mode, mut dir_set) = (PathBuf::from("."), false, false, false);
+    for arg in args {
+        match arg.as_str() {
+            "--force" => force = true,
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => bail!("unknown flag '{s}' for sync"),
+            s if !dir_set => { dir = PathBuf::from(s); dir_set = true; }
+            s => bail!("unexpected argument '{s}'"),
+        }
+    }
+    let manifest = AppManifest::load_from_dir(&dir)?;
+    let (_, report) = deps::ensure_synced(&dir, &manifest, force)?;
+    emit(&json!({ "ok": true, "sync": report }), json_mode);
+    Ok(())
+}
+
 fn cmd_check(args: &[String]) -> Result<()> {
     let (dir, json_mode) = parse_dir_and_json(args)?;
     let manifest = AppManifest::load_from_dir(&dir)?;
     let _policy = PermissionPolicy::from_config(&dir, &manifest.permissions)?;
-    let syntax_errors = transpiler::check_app_scripts(&dir)?;
+    let cfg = TranspileConfig { jsx_import_source: manifest.effective_jsx_import_source() };
+    let syntax_errors = transpiler::check_app_scripts(&dir, &cfg)?;
     let ok = syntax_errors.is_empty();
     emit(&json!({
         "ok": ok,
@@ -74,7 +114,9 @@ fn cmd_eval(args: &[String]) -> Result<()> {
     }
     let manifest = AppManifest::load_from_dir(&dir)?;
     let _policy = PermissionPolicy::from_config(&dir, &manifest.permissions)?;
-    let syntax_errors = transpiler::check_app_scripts(&dir)?;
+    let (_, sync_report) = deps::ensure_synced(&dir, &manifest, false)?;
+    let cfg = TranspileConfig { jsx_import_source: manifest.effective_jsx_import_source() };
+    let syntax_errors = transpiler::check_app_scripts(&dir, &cfg)?;
     if !syntax_errors.is_empty() {
         emit(&json!({ "ok": false, "stage": "syntax", "diagnostics": syntax_errors }), json_mode);
         bail!("{} syntax error(s) blocked eval", syntax_errors.len());
@@ -89,6 +131,7 @@ fn cmd_eval(args: &[String]) -> Result<()> {
         "ok": true, "app_id": manifest.id, "snapshot_id": snap.id, "cold_start": cold_start,
         "duration_ms": reply.data["duration_ms"], "reload_epoch": reply.data["reload_epoch"],
         "runtime_error_count": reply.data["runtime_error_count"],
+        "sync": sync_report,
     }), json_mode);
     Ok(())
 }
@@ -274,6 +317,8 @@ fn print_help() {
         "potto {} — Zero-Node, content-agnostic Agent-Native desktop runtime
 
 USAGE:
+  potto add      [--dir <dir>] <pkg[@ver]> ... [--json]
+  potto sync     [dir] [--force] [--json]
   potto check    [dir] [--json]
   potto eval     [dir] [--headless|--visible] [--json]
   potto inspect  [dir] [--screenshot <png>] [--json]
