@@ -29,6 +29,16 @@
     ];
   }
 
+  function insideScrollableX(el) {
+    let p = el.parentElement;
+    while (p && p !== document.body && p !== document.documentElement) {
+      const ox = window.getComputedStyle(p).overflowX;
+      if (ox === "auto" || ox === "scroll") return true;
+      p = p.parentElement;
+    }
+    return false;
+  }
+
   function isVisibleStyle(style) {
     return style.display !== "none" && style.visibility !== "hidden" && parseFloat(style.opacity || "1") > 0;
   }
@@ -106,8 +116,8 @@
 
       if (w <= 0 || h <= 0) return;
 
-      // 2. Horizontal viewport overflow
-      if (rect.right > vw + 2 && style.position !== "fixed" && el !== document.body) {
+      // 2. Horizontal viewport overflow (skip elements inside horizontally scrollable containers)
+      if (rect.right > vw + 2 && style.position !== "fixed" && el !== document.body && !insideScrollableX(el)) {
         if (layoutIssues.length < 30) {
           layoutIssues.push({
             severity: "warn",
@@ -266,6 +276,53 @@
     return k;
   }
 
+  function parseChordKeys(rawSpec) {
+    const spec = String(rawSpec || "Enter");
+    if (spec === "+" || spec === " ") return [spec];
+    return spec.split("+").map((part) => part.trim()).filter(Boolean);
+  }
+
+  function buildKeyInit(rawKey, chordKeys, action) {
+    const key = rawKey === "Space" ? " " : rawKey === "Ctrl" ? "Control" : rawKey;
+    const code = keyCodeFor(rawKey);
+    const has = (name) => chordKeys.some((k) => k.toLowerCase() === name);
+    return {
+      key,
+      code,
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      shiftKey: has("shift") || Boolean(action.shift),
+      ctrlKey: has("control") || has("ctrl") || Boolean(action.ctrl),
+      altKey: has("alt") || Boolean(action.alt),
+      metaKey: has("meta") || Boolean(action.meta),
+    };
+  }
+
+  function keyPhase(reqId, action, phase) {
+    try {
+      const el = action.target ? resolveTarget(action.target) : (document.activeElement || document.body);
+      if (!el) throw new Error(`Target not found: ${action.target}`);
+      const keys = parseChordKeys(action.key);
+      if (phase === "down") {
+        for (const k of keys) {
+          el.dispatchEvent(new KeyboardEvent("keydown", buildKeyInit(k, keys, action)));
+        }
+      } else {
+        for (const k of keys.slice().reverse()) {
+          el.dispatchEvent(new KeyboardEvent("keyup", buildKeyInit(k, keys, action)));
+        }
+        window.__pottoInternal?.post({ type: "act_result", id: reqId, result: { ok: true, op: "key", keys } });
+      }
+    } catch (err) {
+      window.__pottoInternal?.post({
+        type: "act_result",
+        id: reqId,
+        result: { ok: false, error: String(err?.message || err) },
+      });
+    }
+  }
+
   function resolveTarget(target) {
     if (!target) return null;
     if (target.startsWith("@e")) return refMap.get(target) || null;
@@ -311,26 +368,14 @@
         }
       } else if (op === "key") {
         const el = action.target ? resolveTarget(action.target) : (document.activeElement || document.body);
-        const rawKey = String(action.key || "Enter");
-        const key = rawKey === "Space" ? " " : rawKey;
-        const code = keyCodeFor(rawKey);
-        const init = {
-          key,
-          code,
-          bubbles: true,
-          cancelable: true,
-          composed: true,
-          shiftKey: rawKey === "Shift" || Boolean(action.shift),
-          ctrlKey: rawKey === "Control" || Boolean(action.ctrl),
-          altKey: rawKey === "Alt" || Boolean(action.alt),
-          metaKey: rawKey === "Meta" || Boolean(action.meta),
-        };
-        el.dispatchEvent(new KeyboardEvent("keydown", init));
-        const holdMs = Math.max(0, Math.min(10000, Number(action.hold_ms || 0)));
-        if (holdMs > 0) {
-          await new Promise((r) => setTimeout(r, holdMs));
+        const keys = parseChordKeys(action.key);
+        for (const k of keys) {
+          el.dispatchEvent(new KeyboardEvent("keydown", buildKeyInit(k, keys, action)));
         }
-        el.dispatchEvent(new KeyboardEvent("keyup", init));
+        for (const k of keys.slice().reverse()) {
+          el.dispatchEvent(new KeyboardEvent("keyup", buildKeyInit(k, keys, action)));
+        }
+        result.keys = keys;
       } else if (op === "scroll") {
         const el = action.target ? resolveTarget(action.target) : window;
         if (!el) throw new Error(`Target not found: ${action.target}`);
@@ -354,5 +399,5 @@
     }
   }
 
-  window.__pottoInspect = { runInspect, runAct };
+  window.__pottoInspect = { runInspect, runAct, keyPhase };
 })();

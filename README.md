@@ -82,9 +82,9 @@ import { fs, db, exec, dialog, clipboard, net, win, drop, events } from "potto:s
 
 | Module | Methods (permission gated by `app.toml [permissions]`) |
 |---|---|
-| `fs` | `readText(path)`, `readBytes(path)` *(returns base64 string)*, `writeText(path, content)`, `writeBytes(path, base64)`, `list(path?)`, `glob(pattern)`, `stat(path)`, `mkdir(path)`, `remove(path)`, `url(path)` |
-| `db` | `exec(sql, params?)`, `query(sql, params?)` *(returns row objects)*, `queryOne(sql, params?)`, `queryExternal(path, sql, params?)` |
-| `dialog` | `openFile(opts?)`, `openDir(opts?)`, `saveFile(opts?)` *(opts: `{ title?, defaultName?, extensions?: ["xlsx"] }`; returns selected path or `null` and grants `$DIALOG` access)* |
+| `fs` | `readText(path)` *(returns `string`)*, `readBytes(path)` *(returns `{ base64, bytes }`)*, `writeText(path, content)`, `writeBytes(path, base64)`, `list(path?)`, `glob(pattern)`, `stat(path)`, `mkdir(path)`, `remove(path)`, `url(path)` |
+| `db` | `exec(sql, params?)` *(returns `{ ok, changes }`)*, `query(sql, params?)` *(returns row objects)*, `queryOne(sql, params?)`, `queryExternal(path, sql, params?)` |
+| `dialog` | `openFile(opts?)`, `openDir(opts?)`, `saveFile(opts?)` *(opts: `{ title?, defaultName?, filters?: [{ name, extensions }] }`; returns `{ path: string \| null }` and grants `$DIALOG` access)* |
 | `clipboard` | `readText()`, `writeText(text)` |
 | `exec` | `run(program, args?, opts?)` |
 | `net` | `fetch(url, opts?)` |
@@ -99,9 +99,9 @@ import { fs, db, exec, dialog, clipboard, net, win, drop, events } from "potto:s
 | `potto add --dir <d> <pkg[@ver]>` | `potto_add` | Add npm ESM package(s) to `[deps]` and mirror offline to `.potto/pkg/` + `potto.lock` (works before `index.html` exists) |
 | `potto sync [dir]` | `potto_sync` | Sync `[deps]` into offline cache and lockfile |
 | `potto check [dir]` | `potto_check` | Validate `app.toml` schema, permissions, and JS/JSX/TS/TSX syntax |
-| `potto eval [dir]` | `potto_eval` | Snapshot + hot-reload in persistent non-focus-stealing session (60 FPS `rAF` + WebGL active in headless mode) |
+| `potto eval [dir]` | `potto_eval` | Snapshot + hot-reload in persistent non-focus-stealing session (native-clock 60 FPS `rAF` + WebGL active in headless mode) |
 | `potto inspect [dir]` | `potto_inspect` | Shadow-piercing DOM/ARIA/geometry audit + native GPU PNG screenshot |
-| `potto act --dir <d> ...` | `potto_act` | `click <sel>`, `type <sel> <txt>`, `key <key> [--hold-ms <ms>]`, `scroll <dx> <dy>`, `resize <w> <h>`, `eval-js <expr-or-async-block>` (auto-returns expressions & awaits Promises under `{ ok, value }`) |
+| `potto act --dir <d> ...` | `potto_act` | `click <sel>`, `type <sel> <txt>`, `key <key\|chord> [--hold-ms <ms>]` *(e.g. `key "w+Shift+a" --hold-ms 800`)*, `scroll <dx> <dy>`, `resize <w> <h>`, `eval-js <expr-or-async-block>` (auto-returns expressions & awaits Promises under `{ ok, value }`) |
 | `potto patch [dir] ...` | `potto_patch` | Atomic file edit + eval/inspect + auto-rollback on error |
 | `potto rollback [dir]` | `potto_rollback` | Restore a previous snapshot and reload |
 | `potto events [dir]` | `potto_events` | Drain GUI → Agent events or push Agent → GUI events |

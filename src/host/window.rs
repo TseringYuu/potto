@@ -236,6 +236,15 @@ fn run_event_loop(
                         let params = msg.get("params").cloned().unwrap_or(Value::Null);
                         dispatch_sys_rpc(&rt, shared.clone(), proxy.clone(), id, method, params);
                     }
+                    "headless_raf" if headless => {
+                        let tick_proxy = proxy.clone();
+                        rt.spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                            let _ = tick_proxy.send_event(HostEvent::EvalScript {
+                                script: "window.__pottoFlushRaf && window.__pottoFlushRaf();".into(),
+                            });
+                        });
+                    }
                     "png_captured" => {
                         let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                         if let Some(mut item) = pending_inspect.remove(&id) {
@@ -315,7 +324,24 @@ fn run_event_loop(
                     next_req += 1;
                     pending_act.insert(req_id.clone(), reply);
                     let id_json = serde_json::to_string(&req_id).unwrap();
-                    let script = if action.get("op").and_then(Value::as_str) == Some("eval_js") {
+                    let op = action.get("op").and_then(Value::as_str).unwrap_or("");
+                    let hold_ms = action.get("hold_ms").and_then(Value::as_u64).unwrap_or(0).min(10_000);
+                    if op == "key" && hold_ms > 0 {
+                        let down_script = format!(
+                            "{INSPECT_JS}\nwindow.__pottoInspect.keyPhase({id_json}, {action}, 'down');"
+                        );
+                        let _ = webview.evaluate_script(&down_script);
+                        let up_script = format!(
+                            "window.__pottoInspect && window.__pottoInspect.keyPhase({id_json}, {action}, 'up');"
+                        );
+                        let key_proxy = proxy.clone();
+                        rt.spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
+                            let _ = key_proxy.send_event(HostEvent::EvalScript { script: up_script });
+                        });
+                        return;
+                    }
+                    let script = if op == "eval_js" {
                         let code = action.get("code").and_then(Value::as_str).unwrap_or("");
                         build_eval_js_script(&id_json, code)
                     } else {

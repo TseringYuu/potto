@@ -20,26 +20,39 @@
 
       const nativeRaf = window.requestAnimationFrame.bind(window);
       const nativeCancel = window.cancelAnimationFrame.bind(window);
-      const timers = new Map();
+      const rafQueue = new Map();
       let nextId = 100000;
-      let lastTick = 0;
+      let rafScheduled = false;
+      window.__pottoFlushRaf = () => {
+        rafScheduled = false;
+        const batch = Array.from(rafQueue.entries());
+        rafQueue.clear();
+        const ts = performance.now();
+        for (const [, cb] of batch) {
+          try {
+            cb(ts);
+          } catch (e) {
+            console.error(e);
+          }
+        }
+      };
       window.requestAnimationFrame = (cb) => {
         if (!nativeHidden()) return nativeRaf(cb);
         const id = nextId++;
-        const now = performance.now();
-        const delay = Math.max(0, 16 - (now - lastTick));
-        const t = setTimeout(() => {
-          timers.delete(id);
-          lastTick = performance.now();
-          cb(lastTick);
-        }, delay);
-        timers.set(id, t);
+        rafQueue.set(id, cb);
+        if (!rafScheduled) {
+          rafScheduled = true;
+          if (window.ipc && typeof window.ipc.postMessage === "function") {
+            window.ipc.postMessage(JSON.stringify({ type: "headless_raf" }));
+          } else {
+            setTimeout(window.__pottoFlushRaf, 16);
+          }
+        }
         return id;
       };
       window.cancelAnimationFrame = (id) => {
-        if (timers.has(id)) {
-          clearTimeout(timers.get(id));
-          timers.delete(id);
+        if (rafQueue.has(id)) {
+          rafQueue.delete(id);
         } else {
           nativeCancel(id);
         }
