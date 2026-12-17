@@ -1,0 +1,22 @@
+schema = 1
+id = "dev.potto.minimal"
+name = "Potto Minimal Example"
+version = "0.1.0"
+entry = "index.html"
+
+[window]
+width = 880
+height = 560
+min_width = 480
+min_height = 360
+titlebar = "native"
+resizable = true
+
+[permissions]
+fs_read = ["./data"]
+fs_write = []
+db = false
+exec = []
+net = []
+clipboard = "none"
+events = false

@@ -1,0 +1,330 @@
+// Content-agnostic Shadow-piercing DOM/ARIA/geometry inspector and interaction driver.
+// Works on ANY HTML, CSS, SVG, Canvas, or custom Web Components without UI framework assumptions.
+(() => {
+  if (window.__pottoInspect) return;
+
+  const INTERACTIVE_TAGS = new Set([
+    "a", "button", "input", "select", "textarea", "summary", "details",
+  ]);
+  const INTERACTIVE_ROLES = new Set([
+    "button", "link", "textbox", "checkbox", "radio", "switch", "tab",
+    "menuitem", "option", "combobox", "slider", "spinbutton", "searchbox",
+  ]);
+  const MEDIA_OR_DATA_TAGS = new Set(["canvas", "svg", "table", "iframe", "video", "img"]);
+  const SEMANTIC_TAGS = new Set([
+    "main", "header", "footer", "nav", "aside", "section", "article", "form",
+    "h1", "h2", "h3", "h4", "h5", "h6", "table", "canvas", "svg", "dialog",
+    "a", "button", "input", "select", "textarea", "ul", "ol",
+  ]);
+  const SKIP_TAGS = new Set(["script", "style", "meta", "link", "noscript", "template"]);
+
+  const refMap = new Map();
+
+  function roundRect(r) {
+    return [
+      Math.round(r.left),
+      Math.round(r.top),
+      Math.round(r.width),
+      Math.round(r.height),
+    ];
+  }
+
+  function isVisibleStyle(style) {
+    return style.display !== "none" && style.visibility !== "hidden" && parseFloat(style.opacity || "1") > 0;
+  }
+
+  function ownText(el) {
+    let text = "";
+    for (const node of el.childNodes) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        text += node.textContent || "";
+      }
+    }
+    return text.replace(/\s+/g, " ").trim();
+  }
+
+  function labelFor(el) {
+    const aria = el.getAttribute?.("aria-label");
+    if (aria) return aria.trim().slice(0, 80);
+    const placeholder = el.getAttribute?.("placeholder");
+    if (placeholder) return placeholder.trim().slice(0, 80);
+    const txt = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+    return txt.slice(0, 80);
+  }
+
+  function isInteractive(el) {
+    const tag = el.tagName.toLowerCase();
+    if (INTERACTIVE_TAGS.has(tag)) {
+      if (tag === "a" && !el.hasAttribute("href")) return false;
+      return !el.disabled;
+    }
+    const role = (el.getAttribute("role") || "").toLowerCase();
+    if (INTERACTIVE_ROLES.has(role)) return true;
+    const tabindex = el.getAttribute("tabindex");
+    return tabindex !== null && tabindex !== "-1";
+  }
+
+  function isSemantic(el, interactive) {
+    const tag = el.tagName.toLowerCase();
+    if (interactive || SEMANTIC_TAGS.has(tag) || tag.includes("-")) return true;
+    return Boolean(
+      el.id || el.getAttribute("role") || el.getAttribute("data-testid") || el.getAttribute("aria-label")
+    );
+  }
+
+  function runInspect(reqId) {
+    refMap.clear();
+    const layoutIssues = [];
+    const interactiveTargets = [];
+    const interactiveBoxes = [];
+    let refCounter = 1;
+    let nodeBudget = 160;
+    let visibleBoxCount = 0;
+
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+
+    function checkGeometry(el, tag, style, rect, ref, interactive) {
+      const w = rect.width;
+      const h = rect.height;
+      if (w > 0 && h > 0) visibleBoxCount++;
+
+      // 1. Collapsed visible element
+      if ((w === 0 || h === 0) && (interactive || MEDIA_OR_DATA_TAGS.has(tag) || tag.includes("-"))) {
+        if (layoutIssues.length < 30) {
+          layoutIssues.push({
+            severity: "error",
+            code: "ZERO_SIZE_VISIBLE",
+            ref: ref || null,
+            tag,
+            id: el.id || null,
+            rect: roundRect(rect),
+          });
+        }
+        return;
+      }
+
+      if (w <= 0 || h <= 0) return;
+
+      // 2. Horizontal viewport overflow
+      if (rect.right > vw + 2 && style.position !== "fixed" && el !== document.body) {
+        if (layoutIssues.length < 30) {
+          layoutIssues.push({
+            severity: "warn",
+            code: "VIEWPORT_OVERFLOW",
+            ref: ref || null,
+            tag,
+            id: el.id || null,
+            overflow_px: Math.round(rect.right - vw),
+            rect: roundRect(rect),
+          });
+        }
+      }
+
+      // 3. Clipped/truncated text (only when overflow is hidden/clip, not scroll/auto)
+      const ox = style.overflowX;
+      const oy = style.overflowY;
+      const clipX = (ox === "hidden" || ox === "clip") && el.scrollWidth > el.clientWidth + 2;
+      const clipY = (oy === "hidden" || oy === "clip") && el.scrollHeight > el.clientHeight + 2;
+      if ((clipX || clipY) && ownText(el).length > 0 && !el.hasAttribute("data-potto-ellipsis-ok")) {
+        if (layoutIssues.length < 30) {
+          layoutIssues.push({
+            severity: "warn",
+            code: "TEXT_TRUNCATION",
+            ref: ref || null,
+            tag,
+            text: ownText(el).slice(0, 60),
+            overflow_px: {
+              x: clipX ? Math.round(el.scrollWidth - el.clientWidth) : 0,
+              y: clipY ? Math.round(el.scrollHeight - el.clientHeight) : 0,
+            },
+          });
+        }
+      }
+    }
+
+    function walk(el, depth) {
+      if (!el || el.nodeType !== Node.ELEMENT_NODE || depth > 14 || nodeBudget <= 0) return [];
+      const tag = el.tagName.toLowerCase();
+      if (SKIP_TAGS.has(tag)) return [];
+
+      const style = window.getComputedStyle(el);
+      if (!isVisibleStyle(style)) return [];
+
+      const rect = el.getBoundingClientRect();
+      const interactive = isInteractive(el);
+      let ref = null;
+      if (interactive && rect.width > 0 && rect.height > 0 && interactiveTargets.length < 80) {
+        ref = `@e${refCounter++}`;
+        refMap.set(ref, el);
+        const label = labelFor(el);
+        interactiveTargets.push({
+          ref,
+          tag,
+          role: el.getAttribute("role") || tag,
+          label,
+          rect: roundRect(rect),
+        });
+        interactiveBoxes.push({ ref, el, rect });
+      }
+
+      checkGeometry(el, tag, style, rect, ref, interactive);
+
+      const childNodes = [];
+      if (el.shadowRoot) {
+        for (const sc of el.shadowRoot.children) {
+          childNodes.push(...walk(sc, depth + 1));
+        }
+      }
+      for (const ch of el.children) {
+        childNodes.push(...walk(ch, depth + 1));
+      }
+
+      const text = ownText(el);
+      const keep = isSemantic(el, interactive) || (text.length > 0 && childNodes.length === 0);
+      if (!keep) return childNodes;
+
+      nodeBudget--;
+      const node = { tag, rect: roundRect(rect) };
+      if (ref) node.ref = ref;
+      if (el.id) node.id = el.id;
+      const role = el.getAttribute("role");
+      if (role) node.role = role;
+      const testid = el.getAttribute("data-testid");
+      if (testid) node.testid = testid;
+      if (el.shadowRoot) node.shadow = true;
+      if (text) node.text = text.slice(0, 80);
+      if ("value" in el && (tag === "input" || tag === "textarea" || tag === "select")) {
+        node.value = String(el.value ?? "").slice(0, 80);
+      }
+      if (childNodes.length > 0) node.children = childNodes;
+      return [node];
+    }
+
+    const tree = document.body ? walk(document.body, 0) : [];
+
+    // 4. Overlap check between non-ancestor interactive targets
+    for (let i = 0; i < interactiveBoxes.length; i++) {
+      for (let j = i + 1; j < interactiveBoxes.length; j++) {
+        const a = interactiveBoxes[i];
+        const b = interactiveBoxes[j];
+        if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
+        const ox = Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left);
+        const oy = Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top);
+        if (ox > 4 && oy > 4 && layoutIssues.length < 30) {
+          layoutIssues.push({
+            severity: "error",
+            code: "ELEMENT_OVERLAP",
+            refs: [a.ref, b.ref],
+            overlap_area_px: Math.round(ox * oy),
+          });
+        }
+      }
+    }
+
+    // 5. Empty root check
+    const bodyText = (document.body?.innerText || "").trim();
+    if (visibleBoxCount === 0 && bodyText.length === 0) {
+      layoutIssues.unshift({
+        severity: "error",
+        code: "EMPTY_ROOT",
+        message: "Document body rendered no visible elements or text",
+      });
+    }
+
+    const errors = window.__pottoInternal?.getErrors() || [];
+    const hasFatalLayout = layoutIssues.some((i) => i.severity === "error");
+    const report = {
+      ok: errors.length === 0 && !hasFatalLayout,
+      window: {
+        width: vw,
+        height: vh,
+        dpr: window.devicePixelRatio || 1,
+        title: document.title || "",
+      },
+      errors,
+      layout_issues: layoutIssues,
+      dom_tree: tree,
+      interactive_targets: interactiveTargets,
+    };
+
+    window.__pottoInternal?.post({
+      type: "inspect_result",
+      id: reqId,
+      report,
+    });
+  }
+
+  function resolveTarget(target) {
+    if (!target) return null;
+    if (target.startsWith("@e")) return refMap.get(target) || null;
+    // Pierce shadow roots for CSS selector fallback
+    function queryDeep(root, sel) {
+      const hit = root.querySelector(sel);
+      if (hit) return hit;
+      for (const el of root.querySelectorAll("*")) {
+        if (el.shadowRoot) {
+          const nested = queryDeep(el.shadowRoot, sel);
+          if (nested) return nested;
+        }
+      }
+      return null;
+    }
+    return queryDeep(document, target);
+  }
+
+  async function runAct(reqId, action) {
+    try {
+      const op = action.op;
+      let result = { ok: true, op };
+      if (op === "click") {
+        const el = resolveTarget(action.target);
+        if (!el) throw new Error(`Target not found: ${action.target}`);
+        el.scrollIntoView({ block: "nearest", inline: "nearest" });
+        el.focus?.();
+        el.click();
+      } else if (op === "type") {
+        const el = resolveTarget(action.target);
+        if (!el) throw new Error(`Target not found: ${action.target}`);
+        el.focus?.();
+        const text = String(action.text ?? "");
+        if ("value" in el) {
+          el.value = action.append ? `${el.value}${text}` : text;
+          el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+        } else if (el.isContentEditable) {
+          el.textContent = action.append ? `${el.textContent}${text}` : text;
+          el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+        } else {
+          throw new Error(`Target ${action.target} is not editable`);
+        }
+      } else if (op === "key") {
+        const el = action.target ? resolveTarget(action.target) : (document.activeElement || document.body);
+        const key = String(action.key || "Enter");
+        el.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, composed: true }));
+        el.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true, composed: true }));
+      } else if (op === "scroll") {
+        const el = action.target ? resolveTarget(action.target) : window;
+        if (!el) throw new Error(`Target not found: ${action.target}`);
+        el.scrollBy({ left: Number(action.dx || 0), top: Number(action.dy || 0) });
+      } else if (op === "eval_js") {
+        const fn = new Function(`return (async () => { ${String(action.code || "")} })()`);
+        const val = await fn();
+        result.value = val === undefined ? null : val;
+      } else {
+        throw new Error(`Unsupported act op: ${op}`);
+      }
+
+      await new Promise((r) => requestAnimationFrame(() => r()));
+      window.__pottoInternal?.post({ type: "act_result", id: reqId, result });
+    } catch (err) {
+      window.__pottoInternal?.post({
+        type: "act_result",
+        id: reqId,
+        result: { ok: false, error: String(err?.message || err) },
+      });
+    }
+  }
+
+  window.__pottoInspect = { runInspect, runAct };
+})();

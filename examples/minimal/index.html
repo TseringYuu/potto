@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Potto Minimal Example</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="hero">
+        <span class="pill">Zero-Node · 100% User-Owned UI</span>
+        <h1>Potto M1 Kernel Alive</h1>
+        <p id="fs-status" class="subtitle">Loading local file via potto:sys...</p>
+      </header>
+
+      <section class="card">
+        <label class="field">
+          <span>Echo Input (IME-friendly native WebView)</span>
+          <input id="note-input" type="text" placeholder="Type anything here..." />
+        </label>
+        <div class="actions">
+          <button id="increment-btn" type="button">Count: 0</button>
+          <button id="deny-btn" type="button" class="secondary">Test Sandbox Guard</button>
+        </div>
+        <p id="guard-result" class="mono">Sandbox idle</p>
+      </section>
+
+      <potto-shadow-demo label="Shadow DOM Verified"></potto-shadow-demo>
+    </main>
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>

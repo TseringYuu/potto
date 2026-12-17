@@ -1,0 +1,34 @@
+[package]
+name = "potto"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-Node, content-agnostic Agent-Native desktop app runtime and builder"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+hex = "0.4"
+http = "1"
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tao = "0.38"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "process", "io-util", "sync", "time", "fs"] }
+toml = "1"
+uuid = { version = "1", features = ["v4"] }
+wry = "0.58"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSBitmapImageRep", "NSImage", "NSImageRep", "NSWindow", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSString", "objc2-core-foundation"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKSnapshotConfiguration", "WKWebView", "block2", "objc2-app-kit", "objc2-core-foundation"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "z"

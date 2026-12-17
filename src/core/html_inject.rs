@@ -1,0 +1,157 @@
+use serde_json::{Map, Value};
+
+const POTTO_SYS_SPECIFIER: &str = "potto:sys";
+const POTTO_SYS_URL: &str = "/__potto__/sys.js";
+
+/// Injects only minimal head hooks (`CSP`, `"potto:sys"` importmap, `/__potto__/bridge.js`)
+/// without adding any CSS rules, classes, or DOM elements to the user's page body.
+pub fn inject_runtime_head(raw_html: &str, app_origin: &str) -> String {
+    let sys_target = format!("{}{}", app_origin.trim_end_matches('/'), POTTO_SYS_URL);
+    let csp = format!(
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' data: blob:;\">"
+    );
+    let bridge = "<script src=\"/__potto__/bridge.js\"></script>";
+
+    let (html_after_map, had_importmap) = merge_existing_importmap(raw_html, &sys_target);
+    let mut head_snippet = String::new();
+    head_snippet.push_str(&csp);
+    head_snippet.push('\n');
+    if !had_importmap {
+        let mut imports = Map::new();
+        imports.insert(POTTO_SYS_SPECIFIER.into(), Value::String(sys_target));
+        let mut root = Map::new();
+        root.insert("imports".into(), Value::Object(imports));
+        let map_json = serde_json::to_string(&Value::Object(root)).unwrap_or_default();
+        head_snippet.push_str(&format!("<script type=\"importmap\">{map_json}</script>\n"));
+    }
+    head_snippet.push_str(bridge);
+    head_snippet.push('\n');
+
+    if let Some(pos) = find_tag_end_case_insensitive(&html_after_map, "<head") {
+        let mut out = String::with_capacity(html_after_map.len() + head_snippet.len() + 2);
+        out.push_str(&html_after_map[..pos]);
+        out.push('\n');
+        out.push_str(&head_snippet);
+        out.push_str(&html_after_map[pos..]);
+        out
+    } else if let Some(pos) = find_tag_end_case_insensitive(&html_after_map, "<html") {
+        let mut out = String::with_capacity(html_after_map.len() + head_snippet.len() + 20);
+        out.push_str(&html_after_map[..pos]);
+        out.push_str("\n<head>\n");
+        out.push_str(&head_snippet);
+        out.push_str("</head>\n");
+        out.push_str(&html_after_map[pos..]);
+        out
+    } else {
+        format!(
+            "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n{head_snippet}</head>\n<body>\n{html_after_map}\n</body>\n</html>"
+        )
+    }
+}
+
+/// Generates a minimal, unstyled HTML5 shell when `app.toml` points directly to a `.js`/`.mjs` entry.
+pub fn synthesize_js_entry_html(title: &str, entry_rel_path: &str, app_origin: &str) -> String {
+    let escaped_title = escape_html(title);
+    let clean_entry = entry_rel_path.trim_start_matches("./").trim_start_matches('/');
+    let raw = format!(
+        "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>{escaped_title}</title>\n</head>\n<body>\n<script type=\"module\" src=\"/{clean_entry}\"></script>\n</body>\n</html>"
+    );
+    inject_runtime_head(&raw, app_origin)
+}
+
+fn merge_existing_importmap(html: &str, sys_target: &str) -> (String, bool) {
+    let lower = html.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel_start) = lower[search_from..].find("<script") {
+        let start = search_from + rel_start;
+        let Some(rel_open_end) = lower[start..].find('>') else {
+            break;
+        };
+        let open_end = start + rel_open_end + 1;
+        let open_tag = &lower[start..open_end];
+        if open_tag.contains("importmap") {
+            let Some(rel_close) = lower[open_end..].find("</script>") else {
+                break;
+            };
+            let close_start = open_end + rel_close;
+            let body = html[open_end..close_start].trim();
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(body) {
+                if let Some(obj) = parsed.as_object_mut() {
+                    let imports = obj
+                        .entry("imports")
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(map) = imports.as_object_mut() {
+                        map.entry(POTTO_SYS_SPECIFIER.to_string())
+                            .or_insert_with(|| Value::String(sys_target.to_string()));
+                        if let Ok(serialized) = serde_json::to_string(&parsed) {
+                            let mut out = String::with_capacity(html.len() + 64);
+                            out.push_str(&html[..open_end]);
+                            out.push_str(&serialized);
+                            out.push_str(&html[close_start..]);
+                            return (out, true);
+                        }
+                    }
+                }
+            }
+        }
+        search_from = open_end;
+    }
+    (html.to_string(), false)
+}
+
+fn find_tag_end_case_insensitive(html: &str, tag_prefix: &str) -> Option<usize> {
+    let lower = html.to_ascii_lowercase();
+    let mut offset = 0usize;
+    while let Some(idx) = lower[offset..].find(tag_prefix) {
+        let start = offset + idx;
+        let after = start + tag_prefix.len();
+        let next = lower.as_bytes().get(after).copied();
+        if matches!(next, Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')) {
+            if let Some(end_rel) = lower[after..].find('>') {
+                return Some(after + end_rel + 1);
+            }
+        }
+        offset = after;
+    }
+    None
+}
+
+fn escape_html(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn injects_importmap_and_bridge_into_head_without_touching_body() {
+        let raw = "<!doctype html><html><head><title>X</title></head><body><div id=\"root\">hi</div></body></html>";
+        let out = inject_runtime_head(raw, "potto://localhost");
+        assert!(out.contains("\"potto:sys\":\"potto://localhost/__potto__/sys.js\""));
+        assert!(out.contains("/__potto__/bridge.js"));
+        assert!(out.contains("<body><div id=\"root\">hi</div></body>"));
+        assert!(!out.contains("<style"));
+    }
+
+    #[test]
+    fn merges_existing_user_importmap() {
+        let raw = r#"<html><head><script type="importmap">{"imports":{"foo":"./lib/foo.js"}}</script></head><body></body></html>"#;
+        let out = inject_runtime_head(raw, "https://potto.localhost");
+        assert_eq!(out.matches("importmap").count(), 1);
+        assert!(out.contains("\"foo\":\"./lib/foo.js\""));
+        assert!(out.contains("\"potto:sys\":\"https://potto.localhost/__potto__/sys.js\""));
+    }
+
+    #[test]
+    fn synthesizes_minimal_shell_for_js_entry() {
+        let out = synthesize_js_entry_html("My <App>", "./app.js", "potto://localhost");
+        assert!(out.contains("<title>My &lt;App&gt;</title>"));
+        assert!(out.contains("<script type=\"module\" src=\"/app.js\"></script>"));
+        assert!(out.contains("potto:sys"));
+    }
+}

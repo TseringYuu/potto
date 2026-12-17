@@ -1,0 +1,351 @@
+use crate::core::manifest::{AppManifest, TitlebarStyle};
+use crate::core::policy::PermissionPolicy;
+use crate::host::protocol::{handle_protocol_request, INSPECT_JS};
+use crate::host::rpc::handle_sys_rpc;
+use crate::host::session::spawn_socket_server;
+use crate::host::{app_origin, HostEvent, SessionCommand, SessionReply, SharedAppState, PROTOCOL_SCHEME};
+use crate::platform;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+use tao::dpi::LogicalSize;
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::window::WindowBuilder;
+use tokio::sync::oneshot;
+use uuid::Uuid;
+use wry::WebViewBuilder;
+
+#[cfg(target_os = "macos")]
+use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS, WindowBuilderExtMacOS};
+
+struct PendingInspect {
+    report: Option<Value>,
+    screenshot_path: Option<String>,
+    png_ready: bool,
+    png_error: Option<String>,
+    started: Instant,
+    reply: oneshot::Sender<SessionReply>,
+}
+
+pub fn run_host(app_dir: PathBuf, socket_path: Option<PathBuf>, headless: bool) -> anyhow::Result<()> {
+    let app_dir = app_dir.canonicalize()?;
+    let manifest = AppManifest::load_from_dir(&app_dir)?;
+    let policy = PermissionPolicy::from_config(&app_dir, &manifest.permissions)?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+
+    let mut event_loop = EventLoopBuilder::<HostEvent>::with_user_event().build();
+    #[cfg(target_os = "macos")]
+    if headless {
+        event_loop.set_activation_policy(ActivationPolicy::Accessory);
+    }
+
+    let proxy = event_loop.create_proxy();
+    if let Some(ref sock) = socket_path {
+        spawn_socket_server(&rt, sock.clone(), proxy.clone())?;
+    }
+
+    let mut wb = WindowBuilder::new()
+        .with_title(&manifest.name)
+        .with_inner_size(LogicalSize::new(manifest.window.width, manifest.window.height))
+        .with_min_inner_size(LogicalSize::new(
+            manifest.window.min_width,
+            manifest.window.min_height,
+        ))
+        .with_resizable(manifest.window.resizable)
+        .with_focused(!headless);
+
+    #[cfg(target_os = "macos")]
+    if manifest.window.titlebar == TitlebarStyle::Overlay {
+        wb = wb
+            .with_titlebar_transparent(true)
+            .with_fullsize_content_view(true)
+            .with_title_hidden(true);
+    }
+
+    let window = wb.build(&event_loop)?;
+    let shared = Arc::new(RwLock::new(SharedAppState {
+        app_dir: app_dir.clone(),
+        manifest: manifest.clone(),
+        policy,
+        session_token: Uuid::new_v4().simple().to_string(),
+        reload_epoch: 1,
+    }));
+
+    let proto_state = shared.clone();
+    let ipc_proxy = proxy.clone();
+    let drop_state = shared.clone();
+    let drop_proxy = proxy.clone();
+
+    #[allow(unused_mut)]
+    let mut builder = WebViewBuilder::new()
+        .with_asynchronous_custom_protocol(PROTOCOL_SCHEME.into(), move |_id, req, resp| {
+            handle_protocol_request(proto_state.clone(), req, resp);
+        })
+        .with_ipc_handler(move |req| {
+            let _ = ipc_proxy.send_event(HostEvent::WebViewIpc {
+                raw: req.into_body(),
+            });
+        })
+        .with_drag_drop_handler(move |ev| {
+            if let wry::DragDropEvent::Drop { paths, position } = ev {
+                if let Ok(mut guard) = drop_state.write() {
+                    guard.policy.grant_dropped_paths(&paths);
+                }
+                let path_strs: Vec<String> = paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                let payload = json!({ "paths": path_strs, "pos": [position.0, position.1] });
+                let script = format!(
+                    "window.__pottoInternal && window.__pottoInternal.dispatchDrop({}.paths, {}.pos);",
+                    payload, payload
+                );
+                let _ = drop_proxy.send_event(HostEvent::EvalScript { script });
+            }
+            false
+        })
+        .with_url(format!("{}/?__potto_reload=1", app_origin()));
+
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.with_https_scheme(true);
+    }
+
+    let webview = builder.build(&window)?;
+    if headless {
+        platform::apply_headless_window_style(&webview);
+    }
+
+    let mut pending_eval: Option<(Instant, oneshot::Sender<SessionReply>)> = None;
+    let mut pending_inspect: HashMap<String, PendingInspect> = HashMap::new();
+    let mut pending_act: HashMap<String, oneshot::Sender<SessionReply>> = HashMap::new();
+    let mut next_req: u64 = 1;
+    let cleanup_sock = socket_path.clone();
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                if let Some(ref p) = cleanup_sock {
+                    let _ = std::fs::remove_file(p);
+                }
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(HostEvent::EvalScript { script }) => {
+                let _ = webview.evaluate_script(&script);
+            }
+            Event::UserEvent(HostEvent::SetTitle { title }) => {
+                window.set_title(&title);
+            }
+            Event::UserEvent(HostEvent::Resize { width, height }) => {
+                window.set_inner_size(LogicalSize::new(width, height));
+            }
+            Event::UserEvent(HostEvent::WebViewIpc { raw }) => {
+                let Ok(msg) = serde_json::from_str::<Value>(&raw) else {
+                    return;
+                };
+                match msg.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "boot_ready" => {
+                        if let Some((started, tx)) = pending_eval.take() {
+                            let epoch = shared.read().map(|g| g.reload_epoch).unwrap_or(0);
+                            let err_count = msg.get("errorCount").and_then(Value::as_u64).unwrap_or(0);
+                            let _ = tx.send(SessionReply::ok(json!({
+                                "duration_ms": started.elapsed().as_millis(),
+                                "reload_epoch": epoch,
+                                "runtime_error_count": err_count,
+                            })));
+                        }
+                    }
+                    "inspect_result" => {
+                        let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                        if let Some(mut item) = pending_inspect.remove(&id) {
+                            item.report = msg.get("report").cloned();
+                            if item.png_ready {
+                                finish_inspect(item);
+                            } else {
+                                pending_inspect.insert(id, item);
+                            }
+                        }
+                    }
+                    "act_result" => {
+                        let id = msg.get("id").and_then(Value::as_str).unwrap_or("");
+                        if let Some(tx) = pending_act.remove(id) {
+                            let res = msg.get("result").cloned().unwrap_or(Value::Null);
+                            let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                            if ok {
+                                let _ = tx.send(SessionReply::ok(res));
+                            } else {
+                                let err = res
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("act failed");
+                                let _ = tx.send(SessionReply::err(err));
+                            }
+                        }
+                    }
+                    "sys_rpc" => {
+                        let id = msg.get("id").and_then(Value::as_str).unwrap_or("");
+                        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                        handle_sys_rpc(&shared, &proxy, id, method, &params);
+                    }
+                    "png_captured" => {
+                        let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                        if let Some(mut item) = pending_inspect.remove(&id) {
+                            item.png_ready = true;
+                            item.png_error = msg.get("error").and_then(Value::as_str).map(String::from);
+                            if item.report.is_some() {
+                                finish_inspect(item);
+                            } else {
+                                pending_inspect.insert(id, item);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::UserEvent(HostEvent::SessionCall { command, reply }) => match command {
+                SessionCommand::Ping => {
+                    let info = shared.read().map(|g| {
+                        json!({
+                            "pid": std::process::id(),
+                            "app_id": g.manifest.id,
+                            "name": g.manifest.name,
+                            "reload_epoch": g.reload_epoch,
+                            "headless": headless,
+                        })
+                    });
+                    let _ = reply.send(SessionReply::ok(info.unwrap_or(Value::Null)));
+                }
+                SessionCommand::Eval => {
+                    match AppManifest::load_from_dir(&app_dir).and_then(|m| {
+                        let p = PermissionPolicy::from_config(&app_dir, &m.permissions)
+                            .map_err(|e| crate::core::manifest::ManifestError::Validation(e.to_string()))?;
+                        Ok((m, p))
+                    }) {
+                        Ok((new_manifest, new_policy)) => {
+                            let epoch = {
+                                let mut guard = shared.write().unwrap();
+                                guard.manifest = new_manifest.clone();
+                                guard.policy = new_policy;
+                                guard.reload_epoch += 1;
+                                guard.reload_epoch
+                            };
+                            window.set_title(&new_manifest.name);
+                            window.set_inner_size(LogicalSize::new(
+                                new_manifest.window.width,
+                                new_manifest.window.height,
+                            ));
+                            pending_eval = Some((Instant::now(), reply));
+                            let url = format!("{}/?__potto_reload={epoch}", app_origin());
+                            if let Err(e) = webview.load_url(&url) {
+                                if let Some((_, tx)) = pending_eval.take() {
+                                    let _ = tx.send(SessionReply::err(format!("load_url failed: {e}")));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = reply.send(SessionReply::err(e.to_string()));
+                        }
+                    }
+                }
+                SessionCommand::Inspect { screenshot } => {
+                    let req_id = format!("ins_{next_req}");
+                    next_req += 1;
+                    let want_png = screenshot.is_some();
+                    pending_inspect.insert(
+                        req_id.clone(),
+                        PendingInspect {
+                            report: None,
+                            screenshot_path: screenshot.clone(),
+                            png_ready: !want_png,
+                            png_error: None,
+                            started: Instant::now(),
+                            reply,
+                        },
+                    );
+
+                    let script = format!(
+                        "{INSPECT_JS}\nwindow.__pottoInspect.runInspect({});",
+                        serde_json::to_string(&req_id).unwrap()
+                    );
+                    let _ = webview.evaluate_script(&script);
+
+                    if let Some(out_path) = screenshot {
+                        let (png_tx, png_rx) = oneshot::channel();
+                        platform::capture_png(&webview, png_tx);
+                        let done_proxy = proxy.clone();
+                        let done_id = req_id.clone();
+                        rt.spawn(async move {
+                            let err = match png_rx.await {
+                                Ok(Ok(bytes)) => {
+                                    if let Some(parent) = PathBuf::from(&out_path).parent() {
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                    std::fs::write(&out_path, bytes).err().map(|e| e.to_string())
+                                }
+                                Ok(Err(e)) => Some(e),
+                                Err(_) => Some("snapshot channel dropped".into()),
+                            };
+                            let msg = json!({ "type": "png_captured", "id": done_id, "error": err });
+                            let _ = done_proxy.send_event(HostEvent::WebViewIpc {
+                                raw: msg.to_string(),
+                            });
+                        });
+                    }
+                }
+                SessionCommand::Act { action } => {
+                    if action.get("op").and_then(Value::as_str) == Some("resize") {
+                        let w = action.get("width").and_then(Value::as_u64).unwrap_or(1100) as u32;
+                        let h = action.get("height").and_then(Value::as_u64).unwrap_or(720) as u32;
+                        window.set_inner_size(LogicalSize::new(w, h));
+                        let _ = reply.send(SessionReply::ok(json!({ "ok": true, "op": "resize", "width": w, "height": h })));
+                        return;
+                    }
+                    let req_id = format!("act_{next_req}");
+                    next_req += 1;
+                    pending_act.insert(req_id.clone(), reply);
+                    let script = format!(
+                        "{INSPECT_JS}\nwindow.__pottoInspect.runAct({}, {});",
+                        serde_json::to_string(&req_id).unwrap(),
+                        action
+                    );
+                    let _ = webview.evaluate_script(&script);
+                }
+                SessionCommand::Stop => {
+                    let _ = reply.send(SessionReply::ok(json!({ "stopped": true })));
+                    if let Some(ref p) = cleanup_sock {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    *control_flow = ControlFlow::Exit;
+                }
+            },
+            _ => {}
+        }
+    });
+}
+
+fn finish_inspect(item: PendingInspect) {
+    let mut report = item.report.unwrap_or_else(|| json!({}));
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert("duration_ms".into(), json!(item.started.elapsed().as_millis()));
+        if let Some(path) = item.screenshot_path {
+            if let Some(err) = item.png_error {
+                obj.insert("screenshot_error".into(), json!(err));
+            } else {
+                obj.insert("screenshot_path".into(), json!(path));
+            }
+        }
+    }
+    let _ = item.reply.send(SessionReply::ok(report));
+}

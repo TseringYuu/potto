@@ -1,0 +1,6 @@
+/target
+/.potto
+*.log
+.DS_Store
+/tmp
+/dist

@@ -1,0 +1,186 @@
+// potto minimal runtime bridge — injects zero CSS and zero DOM into user content.
+(() => {
+  if (window.__pottoInternal) return;
+
+  const MAX_ERRORS = 50;
+  const errors = [];
+  const pendingRpc = new Map();
+  const dropListeners = new Set();
+  const eventListeners = new Set();
+  let nextRpcId = 1;
+  let bootNotified = false;
+
+  function post(msg) {
+    if (window.ipc && typeof window.ipc.postMessage === "function") {
+      window.ipc.postMessage(JSON.stringify(msg));
+    }
+  }
+
+  function recordError(entry) {
+    if (errors.length >= MAX_ERRORS) errors.shift();
+    errors.push({ ts: Date.now(), ...entry });
+  }
+
+  window.addEventListener("error", (ev) => {
+    if (ev.error || ev.message) {
+      recordError({
+        stage: "runtime",
+        kind: ev.error?.name || "Error",
+        message: String(ev.message || ev.error?.message || "Unknown error"),
+        file: ev.filename || "",
+        line: ev.lineno || 0,
+        col: ev.colno || 0,
+      });
+    } else if (ev.target && ev.target !== window) {
+      const el = ev.target;
+      const src = el.src || el.href || "";
+      recordError({
+        stage: "resource",
+        kind: "ResourceLoadError",
+        message: `Failed to load <${String(el.tagName || "resource").toLowerCase()}>: ${src}`,
+        file: src,
+        line: 0,
+        col: 0,
+      });
+    }
+  }, true);
+
+  window.addEventListener("unhandledrejection", (ev) => {
+    const reason = ev.reason;
+    recordError({
+      stage: "runtime",
+      kind: reason?.name || "UnhandledRejection",
+      message: String(reason?.message || reason || "Unhandled promise rejection"),
+      file: "",
+      line: 0,
+      col: 0,
+    });
+  });
+
+  const origConsoleError = console.error.bind(console);
+  console.error = (...args) => {
+    recordError({
+      stage: "console",
+      kind: "ConsoleError",
+      message: args.map((a) => {
+        if (typeof a === "string") return a;
+        try { return JSON.stringify(a); } catch { return String(a); }
+      }).join(" "),
+      file: "",
+      line: 0,
+      col: 0,
+    });
+    origConsoleError(...args);
+  };
+
+  function rpc(method, params = {}) {
+    return new Promise((resolve, reject) => {
+      const id = `r_${nextRpcId++}`;
+      pendingRpc.set(id, { resolve, reject });
+      post({ type: "sys_rpc", id, method, params });
+    });
+  }
+
+  function resolveRpc(id, ok, payload) {
+    const entry = pendingRpc.get(id);
+    if (!entry) return;
+    pendingRpc.delete(id);
+    if (ok) {
+      entry.resolve(payload);
+    } else {
+      const err = new Error(payload?.message || String(payload || "RPC failed"));
+      if (payload?.code) err.code = payload.code;
+      entry.reject(err);
+    }
+  }
+
+  function notifyBoot() {
+    if (bootNotified) return;
+    bootNotified = true;
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        post({ type: "boot_ready", errorCount: errors.length });
+      });
+    });
+  }
+
+  if (document.readyState === "complete") {
+    notifyBoot();
+  } else {
+    window.addEventListener("load", notifyBoot, { once: true });
+    document.addEventListener("DOMContentLoaded", () => {
+      setTimeout(notifyBoot, 120);
+    }, { once: true });
+  }
+
+  const sysApi = Object.freeze({
+    fs: Object.freeze({
+      readText: (path) => rpc("fs.readText", { path }),
+      writeText: (path, content) => rpc("fs.writeText", { path, content }),
+      list: (path = ".") => rpc("fs.list", { path }),
+      stat: (path) => rpc("fs.stat", { path }),
+      url: (path) => rpc("fs.url", { path }),
+    }),
+    win: Object.freeze({
+      setTitle: (title) => rpc("win.setTitle", { title }),
+      resize: (width, height) => rpc("win.resize", { width, height }),
+    }),
+    drop: Object.freeze({
+      onFileDrop: (cb) => {
+        dropListeners.add(cb);
+        return () => dropListeners.delete(cb);
+      },
+    }),
+    events: Object.freeze({
+      emit: (action, payload = null) => rpc("events.emit", { action, payload }),
+      on: (cb) => {
+        eventListeners.add(cb);
+        return () => eventListeners.delete(cb);
+      },
+    }),
+    exec: Object.freeze({
+      run: (program, args = [], opts = {}) => rpc("exec.run", { program, args, ...opts }),
+    }),
+    db: Object.freeze({
+      exec: (sql, params = []) => rpc("db.exec", { sql, params }),
+      query: (sql, params = []) => rpc("db.query", { sql, params }),
+    }),
+    dialog: Object.freeze({
+      openFile: (opts = {}) => rpc("dialog.openFile", opts),
+      openDir: (opts = {}) => rpc("dialog.openDir", opts),
+      saveFile: (opts = {}) => rpc("dialog.saveFile", opts),
+    }),
+    clipboard: Object.freeze({
+      readText: () => rpc("clipboard.readText", {}),
+      writeText: (text) => rpc("clipboard.writeText", { text }),
+    }),
+    net: Object.freeze({
+      fetch: (url, opts = {}) => rpc("net.fetch", { url, ...opts }),
+    }),
+  });
+
+  window.__pottoInternal = {
+    post,
+    rpc,
+    resolveRpc,
+    getErrors: () => errors.slice(),
+    clearErrors: () => { errors.length = 0; },
+    dispatchDrop: (paths, pos) => {
+      for (const cb of dropListeners) {
+        try { cb(paths, pos); } catch (e) { console.error(e); }
+      }
+    },
+    dispatchEvent: (evt) => {
+      for (const cb of eventListeners) {
+        try { cb(evt); } catch (e) { console.error(e); }
+      }
+    },
+    sysApi,
+  };
+
+  Object.defineProperty(window, "potto", {
+    value: sysApi,
+    writable: false,
+    configurable: false,
+  });
+})();
