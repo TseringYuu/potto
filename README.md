@@ -1,0 +1,88 @@
+# potto
+
+**Zero-Node, content-agnostic Agent-Native desktop app runtime & builder.**
+
+Like Electron and Tauri, `potto` turns web code into cross-platform native desktop applications — without `Node.js`, without `node_modules`, without build pipelines, and without imposing any UI framework, CSS, or component library.
+
+- **100% UI Freedom**: Bring plain HTML/CSS/ESM, native Web Components, Canvas, WebGL/Three.js, or any vendored JS library. `potto` injects zero CSS and zero DOM nodes into your document body.
+- **Single Rust Binary (`wry` + `tao`)**: Drives native system WebViews (`WKWebView` on macOS, `WebView2` on Windows).
+- **Declarative Capability Sandbox (`app.toml` + `potto:sys`)**: Deny-by-default OS bridges (`fs`, `db` SQLite, `exec`, `net`, `dialog`, `clipboard`, `win`, `drop`, `events`) enforced strictly in Rust — zero Rust IPC glue required.
+- **Agent-Native Deterministic Loop (CLI + MCP)**: `eval → inspect → act → patch → rollback → pack` over a persistent non-focus-stealing session host, native GPU compositor screenshots, and content-agnostic Shadow-piercing DOM/layout diagnostics.
+- **Zero-Compiler Packaging (`potto pack`)**: Assemble native macOS `.app` bundles (with `codesign`), Windows `.exe` binaries (PE overlay), or static Web bundles in under 1 second.
+
+## Quickstart
+
+```bash
+# Build potto
+cargo build --release
+
+# Launch interactive native window with auto hot-reload
+./target/release/potto dev examples/data-studio
+
+# Headless Agent-Native loop (zero focus theft on macOS)
+./target/release/potto eval examples/data-studio --headless --json
+./target/release/potto inspect examples/data-studio --screenshot /tmp/out.png --json
+./target/release/potto act --dir examples/data-studio click "#export-btn" --json
+
+# Atomic self-healing patch (auto-rolls back on crash or inspect error)
+./target/release/potto patch examples/minimal --file index.html \
+  --target "Potto M1 Kernel Alive" --replace "Potto v0.1 Ready" --atomic --inspect --json
+
+# Zero-compiler packaging
+./target/release/potto pack examples/data-studio --target macos -o dist --json
+./target/release/potto pack examples/minimal --target web -o dist --json
+
+# Start stdio MCP server for Claude Code / Codex / Pi / Antigravity
+./target/release/potto mcp
+```
+
+## Minimal App Structure
+
+An app only needs `app.toml` + `index.html` (or a single `app.js` entry):
+
+```toml
+schema = 1
+id = "dev.example.notes"
+name = "Quick Notes"
+version = "0.1.0"
+entry = "index.html"
+
+[window]
+width = 960
+height = 640
+titlebar = "native"   # "native" | "overlay"
+
+[permissions]
+fs_read = ["./data", "$DROPPED", "$DIALOG"]
+fs_write = ["./out", "$DIALOG"]
+db = true
+exec = []             # bare binary names only; shells are blocked
+net = []              # exact hostnames or *.domain.com
+clipboard = "write"   # none | read | write | readwrite
+events = true         # bidirectional GUI <-> Agent event bus
+```
+
+Inside your JS/ESM, import `potto:sys` (or read `window.potto`):
+
+```js
+import { fs, db, exec, dialog, clipboard, net, win, drop, events } from "potto:sys";
+```
+
+## CLI & MCP Reference
+
+| CLI Command | MCP Tool | Description |
+|---|---|---|
+| `potto check [dir]` | `potto_check` | Validate `app.toml` schema and permission rules |
+| `potto eval [dir]` | `potto_eval` | Snapshot + hot-reload in persistent non-focus-stealing session |
+| `potto inspect [dir]` | `potto_inspect` | Shadow-piercing DOM/ARIA/geometry audit + native GPU PNG screenshot |
+| `potto act [dir] ...` | `potto_act` | Drive `click`, `type`, `key`, `scroll`, `resize`, `eval-js` |
+| `potto patch [dir] ...` | `potto_patch` | Atomic file edit + eval/inspect + auto-rollback on error |
+| `potto rollback [dir]` | `potto_rollback` | Restore a previous snapshot and reload |
+| `potto events [dir]` | `potto_events` | Drain GUI → Agent events or push Agent → GUI events |
+| `potto pack [dir]` | `potto_pack` | Zero-compiler bundle to `macos` `.app`, `windows` `.exe`, or `web` |
+| `potto dev [dir]` | — | Visible native window with automatic file-change hot-reload |
+| `potto mcp` | — | JSON-RPC 2.0 MCP server over stdio |
+
+## License
+
+MIT

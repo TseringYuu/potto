@@ -3,7 +3,6 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
-#[allow(dead_code)] // Enforced by M2 exec/net/db/clipboard/events providers
 const SHELL_DENYLIST: &[&str] = &[
     "sh", "bash", "zsh", "dash", "fish", "cmd", "cmd.exe", "powershell", "pwsh",
 ];
@@ -16,7 +15,6 @@ pub enum PolicyError {
     InvalidPath(String),
 }
 
-#[allow(dead_code)] // M2 providers wire these policy fields & checks
 #[derive(Debug, Clone)]
 pub struct PermissionPolicy {
     app_root: PathBuf,
@@ -34,7 +32,6 @@ pub struct PermissionPolicy {
     events_allowed: bool,
 }
 
-#[allow(dead_code)]
 impl PermissionPolicy {
     pub fn from_config(app_dir: &Path, cfg: &PermissionsConfig) -> Result<Self, PolicyError> {
         let app_root = app_dir
@@ -224,10 +221,6 @@ impl PermissionPolicy {
         } else {
             Err(PolicyError::Denied("events permission is false".into()))
         }
-    }
-
-    pub fn has_net_permissions(&self) -> bool {
-        !self.net_allowlist.is_empty()
     }
 }
 

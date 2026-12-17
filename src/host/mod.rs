@@ -1,14 +1,17 @@
 pub mod protocol;
-pub mod rpc;
 pub mod session;
+pub mod watcher;
 pub mod window;
 
 use crate::core::manifest::AppManifest;
+use crate::core::pak::PakArchive;
 use crate::core::policy::PermissionPolicy;
+use crate::sys::events::EventBus;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::sync::oneshot;
 
 pub const PROTOCOL_SCHEME: &str = "potto";
@@ -39,6 +42,8 @@ pub enum SessionCommand {
     Eval,
     Inspect { screenshot: Option<String> },
     Act { action: Value },
+    Events { wait_ms: u64 },
+    PushEvent { event: Value },
     Stop,
 }
 
@@ -87,12 +92,15 @@ pub enum HostEvent {
         width: u32,
         height: u32,
     },
+    DevReload,
 }
 
 pub struct SharedAppState {
     pub app_dir: PathBuf,
     pub manifest: AppManifest,
     pub policy: PermissionPolicy,
+    pub events: Arc<EventBus>,
+    pub pak: Option<Arc<PakArchive>>,
     pub session_token: String,
     pub reload_epoch: u64,
 }

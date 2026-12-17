@@ -1,4 +1,5 @@
 use crate::core::html_inject::{inject_runtime_head, synthesize_js_entry_html};
+use crate::core::pak::PakArchive;
 use crate::host::{app_origin, SharedAppState};
 use http::{Response, StatusCode};
 use percent_encoding::percent_decode_str;
@@ -18,21 +19,15 @@ pub fn handle_protocol_request(
     request: Request<Vec<u8>>,
     responder: RequestAsyncResponder,
 ) {
-    let uri = request.uri().to_string();
     let path_raw = request.uri().path().to_string();
     let decoded = percent_decode_str(&path_raw)
         .decode_utf8_lossy()
         .into_owned();
-
-    let resp = build_response(&state, &decoded, &uri);
+    let resp = build_response(&state, &decoded);
     responder.respond(resp);
 }
 
-fn build_response(
-    state: &Arc<RwLock<SharedAppState>>,
-    path: &str,
-    _uri: &str,
-) -> Response<Cow<'static, [u8]>> {
+fn build_response(state: &Arc<RwLock<SharedAppState>>, path: &str) -> Response<Cow<'static, [u8]>> {
     match path {
         "/__potto__/bridge.js" => ok_bytes(BRIDGE_JS.as_bytes().to_vec(), "application/javascript; charset=utf-8"),
         "/__potto__/sys.js" => ok_bytes(SYS_JS.as_bytes().to_vec(), "application/javascript; charset=utf-8"),
@@ -55,7 +50,6 @@ fn serve_scoped_fs(state: &Arc<RwLock<SharedAppState>>, path: &str) -> Response<
         return err_resp(StatusCode::FORBIDDEN, "invalid session token");
     }
     let target = if cfg!(unix) && !rel_or_abs.starts_with('/') && !rel_or_abs.starts_with('.') {
-        // Allow both relative app paths and absolute Unix paths encoded without leading slash.
         let as_rel = Path::new(rel_or_abs);
         if guard.policy.check_fs_read(as_rel).is_ok() {
             as_rel.to_path_buf()
@@ -83,7 +77,11 @@ fn serve_app_asset(state: &Arc<RwLock<SharedAppState>>, req_path: &str) -> Respo
     let entry_norm = guard.manifest.entry.trim_start_matches("./").trim_start_matches('/');
     let req_norm = req_path.trim_start_matches('/');
 
-    // Root document or direct entry HTML request
+    // Embedded standalone app.pak mode (serves directly from RAM)
+    if let Some(ref pak) = guard.pak {
+        return serve_from_pak(pak, &guard.manifest.name, entry_norm, guard.manifest.is_js_entry(), req_norm, origin);
+    }
+
     if req_norm.is_empty() || req_norm == entry_norm {
         if guard.manifest.is_js_entry() && req_norm.is_empty() {
             let html = synthesize_js_entry_html(&guard.manifest.name, entry_norm, origin);
@@ -100,7 +98,6 @@ fn serve_app_asset(state: &Arc<RwLock<SharedAppState>>, req_path: &str) -> Respo
         };
     }
 
-    // Regular app asset inside app_dir (strictly prevent path traversal)
     let rel = Path::new(req_norm);
     if rel.is_absolute() || rel.components().any(|c| matches!(c, Component::ParentDir)) {
         return err_resp(StatusCode::FORBIDDEN, "path traversal denied");
@@ -115,6 +112,34 @@ fn serve_app_asset(state: &Arc<RwLock<SharedAppState>>, req_path: &str) -> Respo
     match fs::read(&canon) {
         Ok(bytes) => ok_bytes(bytes, mime_for_path(&canon)),
         Err(e) => err_resp(StatusCode::NOT_FOUND, &format!("read error: {e}")),
+    }
+}
+
+fn serve_from_pak(
+    pak: &PakArchive,
+    app_name: &str,
+    entry_norm: &str,
+    is_js_entry: bool,
+    req_norm: &str,
+    origin: &str,
+) -> Response<Cow<'static, [u8]>> {
+    if req_norm.is_empty() || req_norm == entry_norm {
+        if is_js_entry && req_norm.is_empty() {
+            let html = synthesize_js_entry_html(app_name, entry_norm, origin);
+            return ok_bytes(html.into_bytes(), "text/html; charset=utf-8");
+        }
+        let Some(raw) = pak.get_text(entry_norm) else {
+            return err_resp(StatusCode::NOT_FOUND, "packaged entry missing");
+        };
+        if !is_js_entry {
+            let html = inject_runtime_head(&raw, origin);
+            return ok_bytes(html.into_bytes(), "text/html; charset=utf-8");
+        }
+        return ok_bytes(raw.into_bytes(), "application/javascript; charset=utf-8");
+    }
+    match pak.get(req_norm) {
+        Some(bytes) => ok_bytes(bytes.to_vec(), mime_for_path(Path::new(req_norm))),
+        None => err_resp(StatusCode::NOT_FOUND, "not found in app.pak"),
     }
 }
 

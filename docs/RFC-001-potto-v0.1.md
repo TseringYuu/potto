@@ -12,8 +12,8 @@ Like Electron and Tauri, `potto` provides the native window, WebView runtime, sa
 4. **Content-Agnostic Agent Loop (CLI + MCP)**: `eval → inspect → act → patch → rollback → pack` via a persistent non-focus-stealing session host, native GPU compositor screenshots (`WKWebView.takeSnapshot` / `ICoreWebView2::CapturePreview`), and Shadow-piercing DOM/ARIA/layout inspection.
 5. **Zero-Compiler Packaging (`potto pack`)**: Assembles platform-native outputs without Node, Rust, Xcode, or MSVC on the user's machine (macOS `.app` bundle + ad-hoc/Developer ID signing, Windows PE overlay `.exe`, Static Web).
 
-## Milestones
+## Milestones (v0.1 Complete)
 
-- **M1 (Irreducible Kernel)**: `manifest`, `policy`, `snapshot`, `html_inject`, persistent non-focus-stealing `tao`/`wry` session host, async custom protocol (`/__potto__`, `/__fs__`, user files), native macOS `WKWebView.takeSnapshot`, content-agnostic `inspect.js` probe, `potto eval / inspect / check / stop / dev`.
-- **M2 (System Providers & Full Agent Loop)**: `potto:sys` providers (`fs`, `db`, `exec`, `dialog`, `clipboard`, `net`, `win`, `drop`, `events`), universal `potto act`, atomic `potto patch` / `rollback`, `potto mcp` (stdio JSON-RPC 2.0), optional zero-config TypeScript stripping.
-- **M3 (Zero-Compiler Pack & Launch)**: `potto pack` (`macos` / `web` / `windows`), CI matrix, end-to-end showcases, docs.
+- **M1 (Irreducible Kernel) — Done**: `manifest`, `policy`, `snapshot`, `html_inject`, persistent non-focus-stealing `tao`/`wry` session host, async custom protocol (`/__potto__`, `/__fs__`, user files), native macOS `WKWebView.takeSnapshot`, content-agnostic `inspect.js` probe, `potto eval / inspect / check / stop / dev`.
+- **M2 (System Providers & Full Agent Loop) — Done**: `potto:sys` providers (`fs`, native `sqlite3` `db`, `exec`, `dialog`, `clipboard`, `net` with redirect host re-validation, `win`, `drop`, `events`), universal `potto act`, atomic `potto patch` / `rollback`, `potto dev` hot-watcher, `potto mcp` (zero-dep stdio JSON-RPC 2.0 with multimodal PNG inspect).
+- **M3 (Zero-Compiler Pack & Launch) — Done**: `app.pak` in-RAM standalone boot, `potto pack` (`macos` `.app` + strict `codesign` / `web` static export / `windows` PE trailer), `examples/data-studio` SQLite workbench showcase, dual-platform CI, `README.md`.

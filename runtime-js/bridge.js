@@ -116,9 +116,14 @@
   const sysApi = Object.freeze({
     fs: Object.freeze({
       readText: (path) => rpc("fs.readText", { path }),
+      readBytes: (path) => rpc("fs.readBytes", { path }),
       writeText: (path, content) => rpc("fs.writeText", { path, content }),
+      writeBytes: (path, base64) => rpc("fs.writeBytes", { path, base64 }),
       list: (path = ".") => rpc("fs.list", { path }),
+      glob: (pattern) => rpc("fs.glob", { pattern }),
       stat: (path) => rpc("fs.stat", { path }),
+      mkdir: (path) => rpc("fs.mkdir", { path }),
+      remove: (path) => rpc("fs.remove", { path }),
       url: (path) => rpc("fs.url", { path }),
     }),
     win: Object.freeze({
@@ -144,6 +149,8 @@
     db: Object.freeze({
       exec: (sql, params = []) => rpc("db.exec", { sql, params }),
       query: (sql, params = []) => rpc("db.query", { sql, params }),
+      queryOne: (sql, params = []) => rpc("db.queryOne", { sql, params }),
+      queryExternal: (path, sql, params = []) => rpc("db.queryExternal", { path, sql, params }),
     }),
     dialog: Object.freeze({
       openFile: (opts = {}) => rpc("dialog.openFile", opts),

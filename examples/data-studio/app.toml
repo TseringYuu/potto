@@ -1,0 +1,22 @@
+schema = 1
+id = "dev.potto.data-studio"
+name = "Potto Data Studio"
+version = "0.1.0"
+entry = "index.html"
+
+[window]
+width = 1140
+height = 720
+min_width = 760
+min_height = 500
+titlebar = "native"
+resizable = true
+
+[permissions]
+fs_read = ["./exports", "$DROPPED", "$DIALOG"]
+fs_write = ["./exports", "$DIALOG"]
+db = true
+exec = []
+net = []
+clipboard = "write"
+events = true

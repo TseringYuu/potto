@@ -1,9 +1,13 @@
 pub mod client;
+pub mod mcp;
+pub mod patch;
 
+use crate::cli::patch::{apply_patch, PatchRequest};
 use crate::core::manifest::AppManifest;
 use crate::core::policy::PermissionPolicy;
 use crate::core::snapshot::SnapshotStore;
 use crate::host::{socket_path_for_dir, window, SessionCommand};
+use crate::pack::{run_pack, PackOptions};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -25,9 +29,13 @@ pub fn run(args: Vec<String>) -> Result<()> {
         "eval" => cmd_eval(rest),
         "inspect" => cmd_inspect(rest),
         "act" => cmd_act(rest),
+        "patch" => cmd_patch(rest),
         "rollback" => cmd_rollback(rest),
-        "stop" => cmd_stop(rest),
+        "events" => cmd_events(rest),
+        "pack" => cmd_pack(rest),
+        "mcp" => mcp::serve_stdio(),
         "dev" => cmd_dev(rest),
+        "stop" => cmd_stop(rest),
         "__host" => cmd_internal_host(rest),
         other => bail!("unknown command '{other}'. Run 'potto --help'."),
     }
@@ -37,202 +45,169 @@ fn cmd_check(args: &[String]) -> Result<()> {
     let (dir, json_mode) = parse_dir_and_json(args)?;
     let manifest = AppManifest::load_from_dir(&dir)?;
     let _policy = PermissionPolicy::from_config(&dir, &manifest.permissions)?;
-    let out = json!({
-        "ok": true,
-        "app_dir": dir.canonicalize().unwrap_or(dir),
-        "manifest": manifest,
-    });
-    emit(&out, json_mode);
+    emit(&json!({ "ok": true, "app_dir": dir.canonicalize().unwrap_or(dir), "manifest": manifest }), json_mode);
     Ok(())
 }
 
 fn cmd_eval(args: &[String]) -> Result<()> {
-    let mut dir = PathBuf::from(".");
-    let mut headless = true;
-    let mut json_mode = false;
-    let mut dir_set = false;
-
+    let (mut dir, mut headless, mut json_mode, mut dir_set) = (PathBuf::from("."), true, false, false);
     for arg in args {
         match arg.as_str() {
             "--headless" => headless = true,
             "--visible" => headless = false,
             "--json" => json_mode = true,
             s if s.starts_with('-') => bail!("unknown flag '{s}' for eval"),
-            s => {
-                if !dir_set {
-                    dir = PathBuf::from(s);
-                    dir_set = true;
-                } else {
-                    bail!("unexpected positional argument '{s}'");
-                }
-            }
+            s if !dir_set => { dir = PathBuf::from(s); dir_set = true; }
+            s => bail!("unexpected argument '{s}'"),
         }
     }
-
     let manifest = AppManifest::load_from_dir(&dir)?;
     let _policy = PermissionPolicy::from_config(&dir, &manifest.permissions)?;
     let snap = SnapshotStore::new(&dir).capture()?;
-
     let (reply, cold_start) = client::ensure_session_and_send(&dir, headless, SessionCommand::Eval)?;
     if !reply.ok {
-        let out = json!({
-            "ok": false,
-            "snapshot_id": snap.id,
-            "cold_start": cold_start,
-            "error": reply.error,
-        });
-        emit(&out, json_mode);
+        emit(&json!({ "ok": false, "snapshot_id": snap.id, "cold_start": cold_start, "error": reply.error }), json_mode);
         bail!("{}", reply.error.unwrap_or_else(|| "eval failed".into()));
     }
-
-    let out = json!({
-        "ok": true,
-        "app_id": manifest.id,
-        "snapshot_id": snap.id,
-        "cold_start": cold_start,
-        "duration_ms": reply.data["duration_ms"],
-        "reload_epoch": reply.data["reload_epoch"],
+    emit(&json!({
+        "ok": true, "app_id": manifest.id, "snapshot_id": snap.id, "cold_start": cold_start,
+        "duration_ms": reply.data["duration_ms"], "reload_epoch": reply.data["reload_epoch"],
         "runtime_error_count": reply.data["runtime_error_count"],
-    });
-    emit(&out, json_mode);
+    }), json_mode);
     Ok(())
 }
 
 fn cmd_inspect(args: &[String]) -> Result<()> {
-    let mut dir = PathBuf::from(".");
-    let mut dir_set = false;
-    let mut json_mode = false;
-    let mut screenshot: Option<String> = None;
-
+    let (mut dir, mut dir_set, mut json_mode, mut screenshot) = (PathBuf::from("."), false, false, None);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json_mode = true,
-            "--screenshot" => {
-                i += 1;
-                let p = args.get(i).ok_or_else(|| anyhow!("--screenshot requires a file path"))?;
-                screenshot = Some(p.clone());
-            }
+            "--screenshot" => { i += 1; screenshot = Some(args.get(i).ok_or_else(|| anyhow!("--screenshot needs path"))?.clone()); }
             s if s.starts_with('-') => bail!("unknown flag '{s}' for inspect"),
-            s => {
-                if !dir_set {
-                    dir = PathBuf::from(s);
-                    dir_set = true;
-                } else {
-                    bail!("unexpected positional argument '{s}'");
-                }
-            }
+            s if !dir_set => { dir = PathBuf::from(s); dir_set = true; }
+            s => bail!("unexpected argument '{s}'"),
         }
         i += 1;
     }
-
-    let (reply, _cold) = client::ensure_session_and_send(
-        &dir,
-        true,
-        SessionCommand::Inspect { screenshot },
-    )?;
-    if !reply.ok {
-        bail!("{}", reply.error.unwrap_or_else(|| "inspect failed".into()));
-    }
+    let (reply, _) = client::ensure_session_and_send(&dir, true, SessionCommand::Inspect { screenshot })?;
+    if !reply.ok { bail!("{}", reply.error.unwrap_or_else(|| "inspect failed".into())); }
     emit(&reply.data, json_mode);
     Ok(())
 }
 
 fn cmd_act(args: &[String]) -> Result<()> {
-    let mut dir = PathBuf::from(".");
-    let mut json_mode = false;
-    let mut positional: Vec<String> = Vec::new();
-    let mut i = 0;
+    let (mut dir, mut json_mode, mut pos, mut i) = (PathBuf::from("."), false, Vec::new(), 0);
     while i < args.len() {
         match args[i].as_str() {
-            "--dir" => {
-                i += 1;
-                dir = PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--dir requires a path"))?);
-            }
+            "--dir" => { i += 1; dir = PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--dir needs path"))?); }
             "--json" => json_mode = true,
-            s => positional.push(s.to_string()),
+            s => pos.push(s.to_string()),
         }
         i += 1;
     }
-    if positional.is_empty() {
-        bail!("usage: potto act [--dir <dir>] <click|type|key|scroll|resize|eval-js> ... [--json]");
-    }
-    let op = positional[0].as_str();
-    let action = match op {
-        "click" => {
-            let target = positional.get(1).ok_or_else(|| anyhow!("click requires <target>"))?;
-            json!({ "op": "click", "target": target })
-        }
-        "type" => {
-            let target = positional.get(1).ok_or_else(|| anyhow!("type requires <target> <text>"))?;
-            let text = positional.get(2).ok_or_else(|| anyhow!("type requires <target> <text>"))?;
-            json!({ "op": "type", "target": target, "text": text })
-        }
-        "key" => {
-            let key = positional.get(1).ok_or_else(|| anyhow!("key requires <key>"))?;
-            let target = positional.get(2).cloned();
-            json!({ "op": "key", "key": key, "target": target })
-        }
-        "scroll" => {
-            let dx: i64 = positional.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-            let dy: i64 = positional.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
-            let target = positional.get(3).cloned();
-            json!({ "op": "scroll", "dx": dx, "dy": dy, "target": target })
-        }
-        "resize" => {
-            let w: u32 = positional.get(1).ok_or_else(|| anyhow!("resize requires <w> <h>"))?.parse()?;
-            let h: u32 = positional.get(2).ok_or_else(|| anyhow!("resize requires <w> <h>"))?.parse()?;
-            json!({ "op": "resize", "width": w, "height": h })
-        }
-        "eval-js" => {
-            let code = positional.get(1).ok_or_else(|| anyhow!("eval-js requires <code>"))?;
-            json!({ "op": "eval_js", "code": code })
-        }
+    if pos.is_empty() { bail!("usage: potto act [--dir <dir>] <click|type|key|scroll|resize|eval-js> ..."); }
+    let action = match pos[0].as_str() {
+        "click" => json!({ "op": "click", "target": pos.get(1).ok_or_else(|| anyhow!("click needs target"))? }),
+        "type" => json!({ "op": "type", "target": pos.get(1).ok_or_else(|| anyhow!("type needs target"))?, "text": pos.get(2).ok_or_else(|| anyhow!("type needs text"))? }),
+        "key" => json!({ "op": "key", "key": pos.get(1).ok_or_else(|| anyhow!("key needs key"))?, "target": pos.get(2) }),
+        "scroll" => json!({ "op": "scroll", "dx": pos.get(1).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0), "dy": pos.get(2).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0), "target": pos.get(3) }),
+        "resize" => json!({ "op": "resize", "width": pos.get(1).ok_or_else(|| anyhow!("resize needs w"))?.parse::<u32>()?, "height": pos.get(2).ok_or_else(|| anyhow!("resize needs h"))?.parse::<u32>()? }),
+        "eval-js" => json!({ "op": "eval_js", "code": pos.get(1).ok_or_else(|| anyhow!("eval-js needs code"))? }),
         other => bail!("unsupported act op '{other}'"),
     };
-
     let (reply, _) = client::ensure_session_and_send(&dir, true, SessionCommand::Act { action })?;
-    if !reply.ok {
-        bail!("{}", reply.error.unwrap_or_else(|| "act failed".into()));
-    }
+    if !reply.ok { bail!("{}", reply.error.unwrap_or_else(|| "act failed".into())); }
     emit(&reply.data, json_mode);
     Ok(())
 }
 
-fn cmd_rollback(args: &[String]) -> Result<()> {
-    let mut dir = PathBuf::from(".");
-    let mut snap_id: Option<String> = None;
-    let mut json_mode = false;
-    let mut pos = Vec::new();
-    for a in args {
-        if a == "--json" {
-            json_mode = true;
-        } else {
-            pos.push(a.clone());
+fn cmd_patch(args: &[String]) -> Result<()> {
+    let (mut dir, mut file, mut target, mut replace, mut content) = (PathBuf::from("."), String::new(), None, None, None);
+    let (mut atomic, mut inspect, mut json_mode, mut dir_set, mut i) = (true, false, false, false, 0);
+    while i < args.len() {
+        match args[i].as_str() {
+            "--file" => { i += 1; file = args.get(i).ok_or_else(|| anyhow!("--file needs path"))?.clone(); }
+            "--target" => { i += 1; target = Some(args.get(i).ok_or_else(|| anyhow!("--target needs text"))?.clone()); }
+            "--replace" => { i += 1; replace = Some(args.get(i).ok_or_else(|| anyhow!("--replace needs text"))?.clone()); }
+            "--content" => { i += 1; content = Some(args.get(i).ok_or_else(|| anyhow!("--content needs text"))?.clone()); }
+            "--content-file" => { i += 1; let p = args.get(i).ok_or_else(|| anyhow!("--content-file needs path"))?; content = Some(std::fs::read_to_string(p)?); }
+            "--no-atomic" => atomic = false,
+            "--atomic" => atomic = true,
+            "--inspect" => inspect = true,
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => bail!("unknown flag '{s}' for patch"),
+            s if !dir_set => { dir = PathBuf::from(s); dir_set = true; }
+            s => bail!("unexpected argument '{s}'"),
         }
+        i += 1;
     }
+    let out = apply_patch(PatchRequest { app_dir: dir, file, target, replace, content, atomic, inspect })?;
+    emit(&out, json_mode);
+    Ok(())
+}
+
+fn cmd_rollback(args: &[String]) -> Result<()> {
+    let (mut dir, mut snap_id, mut json_mode, mut pos) = (PathBuf::from("."), None, false, Vec::new());
+    for a in args { if a == "--json" { json_mode = true; } else { pos.push(a.clone()); } }
     if let Some(first) = pos.first() {
-        if Path::new(first).is_dir() {
-            dir = PathBuf::from(first);
-            snap_id = pos.get(1).cloned();
-        } else {
-            snap_id = Some(first.clone());
-        }
+        if Path::new(first).is_dir() { dir = PathBuf::from(first); snap_id = pos.get(1).cloned(); }
+        else { snap_id = Some(first.clone()); }
     }
     let store = SnapshotStore::new(&dir);
     let target_id = match snap_id {
         Some(id) => id,
         None => {
             let all = store.list()?;
-            if all.len() < 2 {
-                bail!("no previous snapshot to roll back to");
-            }
+            if all.len() < 2 { bail!("no previous snapshot to roll back to"); }
             all[all.len() - 2].id.clone()
         }
     };
     let meta = store.restore(&target_id)?;
     let _ = client::send_if_running(&dir, SessionCommand::Eval)?;
     emit(&json!({ "ok": true, "restored": meta.id }), json_mode);
+    Ok(())
+}
+
+fn cmd_events(args: &[String]) -> Result<()> {
+    let (mut dir, mut wait_ms, mut push, mut json_mode, mut dir_set, mut i) = (PathBuf::from("."), 0u64, None, false, false, 0);
+    while i < args.len() {
+        match args[i].as_str() {
+            "--wait-ms" => { i += 1; wait_ms = args.get(i).ok_or_else(|| anyhow!("--wait-ms needs integer"))?.parse()?; }
+            "--push" => { i += 1; push = Some(serde_json::from_str::<Value>(args.get(i).ok_or_else(|| anyhow!("--push needs JSON"))?)?); }
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => bail!("unknown flag '{s}' for events"),
+            s if !dir_set => { dir = PathBuf::from(s); dir_set = true; }
+            s => bail!("unexpected argument '{s}'"),
+        }
+        i += 1;
+    }
+    let cmd = match push { Some(event) => SessionCommand::PushEvent { event }, None => SessionCommand::Events { wait_ms } };
+    let (rep, _) = client::ensure_session_and_send(&dir, true, cmd)?;
+    emit(&rep.data, json_mode);
+    Ok(())
+}
+
+fn cmd_pack(args: &[String]) -> Result<()> {
+    let (mut dir, mut target, mut out_dir, mut runtime_bin, mut sign_identity) =
+        (PathBuf::from("."), String::from("macos"), None, None, None);
+    let (mut json_mode, mut dir_set, mut i) = (false, false, 0);
+    while i < args.len() {
+        match args[i].as_str() {
+            "--target" | "-t" => { i += 1; target = args.get(i).ok_or_else(|| anyhow!("--target needs value"))?.clone(); }
+            "--out" | "-o" => { i += 1; out_dir = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--out needs path"))?)); }
+            "--runtime" => { i += 1; runtime_bin = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--runtime needs path"))?)); }
+            "--sign" => { i += 1; sign_identity = Some(args.get(i).ok_or_else(|| anyhow!("--sign needs identity"))?.clone()); }
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => bail!("unknown flag '{s}' for pack"),
+            s if !dir_set => { dir = PathBuf::from(s); dir_set = true; }
+            s => bail!("unexpected argument '{s}'"),
+        }
+        i += 1;
+    }
+    let out_dir = out_dir.unwrap_or_else(|| dir.join("dist"));
+    let res = run_pack(PackOptions { app_dir: dir, target, out_dir, runtime_bin, sign_identity })?;
+    emit(&res, json_mode);
     Ok(())
 }
 
@@ -246,61 +221,36 @@ fn cmd_stop(args: &[String]) -> Result<()> {
 fn cmd_dev(args: &[String]) -> Result<()> {
     let (dir, _) = parse_dir_and_json(args)?;
     let sock = socket_path_for_dir(&dir);
-    window::run_host(dir, Some(sock), false)
+    window::run_host(dir, Some(sock), false, true)
 }
 
 fn cmd_internal_host(args: &[String]) -> Result<()> {
-    let mut dir: Option<PathBuf> = None;
-    let mut sock: Option<PathBuf> = None;
-    let mut headless = false;
-    let mut i = 0;
+    let (mut dir, mut sock, mut headless, mut i) = (None, None, false, 0);
     while i < args.len() {
         match args[i].as_str() {
-            "--dir" => {
-                i += 1;
-                dir = args.get(i).map(PathBuf::from);
-            }
-            "--socket" => {
-                i += 1;
-                sock = args.get(i).map(PathBuf::from);
-            }
+            "--dir" => { i += 1; dir = args.get(i).map(PathBuf::from); }
+            "--socket" => { i += 1; sock = args.get(i).map(PathBuf::from); }
             "--headless" => headless = true,
             _ => {}
         }
         i += 1;
     }
-    let dir = dir.ok_or_else(|| anyhow!("__host missing --dir"))?;
-    window::run_host(dir, sock, headless)
+    window::run_host(dir.ok_or_else(|| anyhow!("__host missing --dir"))?, sock, headless, false)
 }
 
 fn parse_dir_and_json(args: &[String]) -> Result<(PathBuf, bool)> {
-    let mut dir = PathBuf::from(".");
-    let mut dir_set = false;
-    let mut json_mode = false;
+    let (mut dir, mut dir_set, mut json_mode) = (PathBuf::from("."), false, false);
     for arg in args {
-        if arg == "--json" {
-            json_mode = true;
-        } else if arg.starts_with('-') {
-            bail!("unknown flag '{arg}'");
-        } else if !dir_set {
-            dir = PathBuf::from(arg);
-            dir_set = true;
-        } else {
-            bail!("unexpected argument '{arg}'");
-        }
+        if arg == "--json" { json_mode = true; }
+        else if arg.starts_with('-') { bail!("unknown flag '{arg}'"); }
+        else if !dir_set { dir = PathBuf::from(arg); dir_set = true; }
+        else { bail!("unexpected argument '{arg}'"); }
     }
     Ok((dir, json_mode))
 }
 
 fn emit(value: &Value, json_mode: bool) {
-    if json_mode {
-        println!("{}", serde_json::to_string(value).unwrap_or_default());
-    } else {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(value).unwrap_or_default()
-        );
-    }
+    println!("{}", if json_mode { serde_json::to_string(value).unwrap_or_default() } else { serde_json::to_string_pretty(value).unwrap_or_default() });
 }
 
 fn print_help() {
@@ -312,7 +262,11 @@ USAGE:
   potto eval     [dir] [--headless|--visible] [--json]
   potto inspect  [dir] [--screenshot <png>] [--json]
   potto act      [--dir <dir>] <click|type|key|scroll|resize|eval-js> ... [--json]
+  potto patch    [dir] --file <rel> (--target <s> --replace <s> | --content <s>) [--atomic] [--inspect] [--json]
   potto rollback [dir] [snapshot_id] [--json]
+  potto events   [dir] [--wait-ms <ms> | --push <json>] [--json]
+  potto pack     [dir] --target <macos|windows|web> [-o <dir>] [--sign <id>] [--json]
+  potto mcp
   potto dev      [dir]
   potto stop     [dir] [--json]",
         env!("CARGO_PKG_VERSION")

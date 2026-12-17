@@ -1,10 +1,14 @@
 use crate::core::manifest::{AppManifest, TitlebarStyle};
+use crate::core::pak::PakArchive;
 use crate::core::policy::PermissionPolicy;
 use crate::host::protocol::{handle_protocol_request, INSPECT_JS};
-use crate::host::rpc::handle_sys_rpc;
 use crate::host::session::spawn_socket_server;
+use crate::host::watcher::spawn_dev_watcher;
 use crate::host::{app_origin, HostEvent, SessionCommand, SessionReply, SharedAppState, PROTOCOL_SCHEME};
 use crate::platform;
+use crate::sys::dispatch_sys_rpc;
+use crate::sys::events::EventBus;
+use anyhow::anyhow;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -30,11 +34,41 @@ struct PendingInspect {
     reply: oneshot::Sender<SessionReply>,
 }
 
-pub fn run_host(app_dir: PathBuf, socket_path: Option<PathBuf>, headless: bool) -> anyhow::Result<()> {
+pub fn run_standalone(pak: PakArchive) -> anyhow::Result<()> {
+    let raw_toml = pak
+        .get_text("app.toml")
+        .ok_or_else(|| anyhow!("embedded app.pak is missing app.toml"))?;
+    let manifest: AppManifest = toml::from_str(&raw_toml)?;
+    let app_dir = dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("potto")
+        .join(&manifest.id);
+    std::fs::create_dir_all(&app_dir)?;
+    let policy = PermissionPolicy::from_config(&app_dir, &manifest.permissions)?;
+    run_event_loop(app_dir, manifest, policy, Some(Arc::new(pak)), None, false, false)
+}
+
+pub fn run_host(
+    app_dir: PathBuf,
+    socket_path: Option<PathBuf>,
+    headless: bool,
+    watch_dev: bool,
+) -> anyhow::Result<()> {
     let app_dir = app_dir.canonicalize()?;
     let manifest = AppManifest::load_from_dir(&app_dir)?;
     let policy = PermissionPolicy::from_config(&app_dir, &manifest.permissions)?;
+    run_event_loop(app_dir, manifest, policy, None, socket_path, headless, watch_dev)
+}
 
+fn run_event_loop(
+    app_dir: PathBuf,
+    manifest: AppManifest,
+    policy: PermissionPolicy,
+    pak: Option<Arc<PakArchive>>,
+    socket_path: Option<PathBuf>,
+    headless: bool,
+    watch_dev: bool,
+) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -50,14 +84,14 @@ pub fn run_host(app_dir: PathBuf, socket_path: Option<PathBuf>, headless: bool) 
     if let Some(ref sock) = socket_path {
         spawn_socket_server(&rt, sock.clone(), proxy.clone())?;
     }
+    if watch_dev && pak.is_none() {
+        spawn_dev_watcher(&rt, app_dir.clone(), proxy.clone());
+    }
 
     let mut wb = WindowBuilder::new()
         .with_title(&manifest.name)
         .with_inner_size(LogicalSize::new(manifest.window.width, manifest.window.height))
-        .with_min_inner_size(LogicalSize::new(
-            manifest.window.min_width,
-            manifest.window.min_height,
-        ))
+        .with_min_inner_size(LogicalSize::new(manifest.window.min_width, manifest.window.min_height))
         .with_resizable(manifest.window.resizable)
         .with_focused(!headless);
 
@@ -70,10 +104,13 @@ pub fn run_host(app_dir: PathBuf, socket_path: Option<PathBuf>, headless: bool) 
     }
 
     let window = wb.build(&event_loop)?;
+    let events = Arc::new(EventBus::new());
     let shared = Arc::new(RwLock::new(SharedAppState {
         app_dir: app_dir.clone(),
-        manifest: manifest.clone(),
+        manifest,
         policy,
+        events: events.clone(),
+        pak,
         session_token: Uuid::new_v4().simple().to_string(),
         reload_epoch: 1,
     }));
@@ -89,23 +126,18 @@ pub fn run_host(app_dir: PathBuf, socket_path: Option<PathBuf>, headless: bool) 
             handle_protocol_request(proto_state.clone(), req, resp);
         })
         .with_ipc_handler(move |req| {
-            let _ = ipc_proxy.send_event(HostEvent::WebViewIpc {
-                raw: req.into_body(),
-            });
+            let _ = ipc_proxy.send_event(HostEvent::WebViewIpc { raw: req.into_body() });
         })
         .with_drag_drop_handler(move |ev| {
             if let wry::DragDropEvent::Drop { paths, position } = ev {
                 if let Ok(mut guard) = drop_state.write() {
                     guard.policy.grant_dropped_paths(&paths);
                 }
-                let path_strs: Vec<String> = paths
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect();
+                let path_strs: Vec<String> =
+                    paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
                 let payload = json!({ "paths": path_strs, "pos": [position.0, position.1] });
                 let script = format!(
-                    "window.__pottoInternal && window.__pottoInternal.dispatchDrop({}.paths, {}.pos);",
-                    payload, payload
+                    "window.__pottoInternal && window.__pottoInternal.dispatchDrop({payload}.paths, {payload}.pos);"
                 );
                 let _ = drop_proxy.send_event(HostEvent::EvalScript { script });
             }
@@ -132,10 +164,7 @@ pub fn run_host(app_dir: PathBuf, socket_path: Option<PathBuf>, headless: bool) 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
-            Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
-            } => {
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 if let Some(ref p) = cleanup_sock {
                     let _ = std::fs::remove_file(p);
                 }
@@ -144,25 +173,28 @@ pub fn run_host(app_dir: PathBuf, socket_path: Option<PathBuf>, headless: bool) 
             Event::UserEvent(HostEvent::EvalScript { script }) => {
                 let _ = webview.evaluate_script(&script);
             }
-            Event::UserEvent(HostEvent::SetTitle { title }) => {
-                window.set_title(&title);
-            }
+            Event::UserEvent(HostEvent::SetTitle { title }) => window.set_title(&title),
             Event::UserEvent(HostEvent::Resize { width, height }) => {
                 window.set_inner_size(LogicalSize::new(width, height));
             }
+            Event::UserEvent(HostEvent::DevReload) => {
+                if let Ok((m, p)) = reload_manifest_and_policy(&app_dir) {
+                    let epoch = update_shared(&shared, m.clone(), p);
+                    window.set_title(&m.name);
+                    let _ = webview.load_url(&format!("{}/?__potto_reload={epoch}", app_origin()));
+                }
+            }
             Event::UserEvent(HostEvent::WebViewIpc { raw }) => {
-                let Ok(msg) = serde_json::from_str::<Value>(&raw) else {
-                    return;
-                };
+                let Ok(msg) = serde_json::from_str::<Value>(&raw) else { return };
                 match msg.get("type").and_then(Value::as_str).unwrap_or("") {
                     "boot_ready" => {
                         if let Some((started, tx)) = pending_eval.take() {
                             let epoch = shared.read().map(|g| g.reload_epoch).unwrap_or(0);
-                            let err_count = msg.get("errorCount").and_then(Value::as_u64).unwrap_or(0);
+                            let errs = msg.get("errorCount").and_then(Value::as_u64).unwrap_or(0);
                             let _ = tx.send(SessionReply::ok(json!({
                                 "duration_ms": started.elapsed().as_millis(),
                                 "reload_epoch": epoch,
-                                "runtime_error_count": err_count,
+                                "runtime_error_count": errs,
                             })));
                         }
                     }
@@ -170,45 +202,33 @@ pub fn run_host(app_dir: PathBuf, socket_path: Option<PathBuf>, headless: bool) 
                         let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                         if let Some(mut item) = pending_inspect.remove(&id) {
                             item.report = msg.get("report").cloned();
-                            if item.png_ready {
-                                finish_inspect(item);
-                            } else {
-                                pending_inspect.insert(id, item);
-                            }
+                            if item.png_ready { finish_inspect(item); } else { pending_inspect.insert(id, item); }
                         }
                     }
                     "act_result" => {
                         let id = msg.get("id").and_then(Value::as_str).unwrap_or("");
                         if let Some(tx) = pending_act.remove(id) {
                             let res = msg.get("result").cloned().unwrap_or(Value::Null);
-                            let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                            if ok {
+                            if res.get("ok").and_then(Value::as_bool).unwrap_or(false) {
                                 let _ = tx.send(SessionReply::ok(res));
                             } else {
-                                let err = res
-                                    .get("error")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("act failed");
+                                let err = res.get("error").and_then(Value::as_str).unwrap_or("act failed");
                                 let _ = tx.send(SessionReply::err(err));
                             }
                         }
                     }
                     "sys_rpc" => {
-                        let id = msg.get("id").and_then(Value::as_str).unwrap_or("");
-                        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                        let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                        let method = msg.get("method").and_then(Value::as_str).unwrap_or("").to_string();
                         let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                        handle_sys_rpc(&shared, &proxy, id, method, &params);
+                        dispatch_sys_rpc(&rt, shared.clone(), proxy.clone(), id, method, params);
                     }
                     "png_captured" => {
                         let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                         if let Some(mut item) = pending_inspect.remove(&id) {
                             item.png_ready = true;
                             item.png_error = msg.get("error").and_then(Value::as_str).map(String::from);
-                            if item.report.is_some() {
-                                finish_inspect(item);
-                            } else {
-                                pending_inspect.insert(id, item);
-                            }
+                            if item.report.is_some() { finish_inspect(item); } else { pending_inspect.insert(id, item); }
                         }
                     }
                     _ => {}
@@ -216,71 +236,39 @@ pub fn run_host(app_dir: PathBuf, socket_path: Option<PathBuf>, headless: bool) 
             }
             Event::UserEvent(HostEvent::SessionCall { command, reply }) => match command {
                 SessionCommand::Ping => {
-                    let info = shared.read().map(|g| {
-                        json!({
-                            "pid": std::process::id(),
-                            "app_id": g.manifest.id,
-                            "name": g.manifest.name,
-                            "reload_epoch": g.reload_epoch,
-                            "headless": headless,
-                        })
-                    });
+                    let info = shared.read().map(|g| json!({
+                        "pid": std::process::id(), "app_id": g.manifest.id,
+                        "name": g.manifest.name, "reload_epoch": g.reload_epoch, "headless": headless,
+                    }));
                     let _ = reply.send(SessionReply::ok(info.unwrap_or(Value::Null)));
                 }
-                SessionCommand::Eval => {
-                    match AppManifest::load_from_dir(&app_dir).and_then(|m| {
-                        let p = PermissionPolicy::from_config(&app_dir, &m.permissions)
-                            .map_err(|e| crate::core::manifest::ManifestError::Validation(e.to_string()))?;
-                        Ok((m, p))
-                    }) {
-                        Ok((new_manifest, new_policy)) => {
-                            let epoch = {
-                                let mut guard = shared.write().unwrap();
-                                guard.manifest = new_manifest.clone();
-                                guard.policy = new_policy;
-                                guard.reload_epoch += 1;
-                                guard.reload_epoch
-                            };
-                            window.set_title(&new_manifest.name);
-                            window.set_inner_size(LogicalSize::new(
-                                new_manifest.window.width,
-                                new_manifest.window.height,
-                            ));
-                            pending_eval = Some((Instant::now(), reply));
-                            let url = format!("{}/?__potto_reload={epoch}", app_origin());
-                            if let Err(e) = webview.load_url(&url) {
-                                if let Some((_, tx)) = pending_eval.take() {
-                                    let _ = tx.send(SessionReply::err(format!("load_url failed: {e}")));
-                                }
+                SessionCommand::Eval => match reload_manifest_and_policy(&app_dir) {
+                    Ok((m, p)) => {
+                        let epoch = update_shared(&shared, m.clone(), p);
+                        window.set_title(&m.name);
+                        window.set_inner_size(LogicalSize::new(m.window.width, m.window.height));
+                        pending_eval = Some((Instant::now(), reply));
+                        if let Err(e) = webview.load_url(&format!("{}/?__potto_reload={epoch}", app_origin())) {
+                            if let Some((_, tx)) = pending_eval.take() {
+                                let _ = tx.send(SessionReply::err(format!("load_url failed: {e}")));
                             }
                         }
-                        Err(e) => {
-                            let _ = reply.send(SessionReply::err(e.to_string()));
-                        }
                     }
-                }
+                    Err(e) => { let _ = reply.send(SessionReply::err(e)); }
+                },
                 SessionCommand::Inspect { screenshot } => {
                     let req_id = format!("ins_{next_req}");
                     next_req += 1;
-                    let want_png = screenshot.is_some();
-                    pending_inspect.insert(
-                        req_id.clone(),
-                        PendingInspect {
-                            report: None,
-                            screenshot_path: screenshot.clone(),
-                            png_ready: !want_png,
-                            png_error: None,
-                            started: Instant::now(),
-                            reply,
-                        },
-                    );
-
+                    pending_inspect.insert(req_id.clone(), PendingInspect {
+                        report: None, screenshot_path: screenshot.clone(),
+                        png_ready: screenshot.is_none(), png_error: None,
+                        started: Instant::now(), reply,
+                    });
                     let script = format!(
                         "{INSPECT_JS}\nwindow.__pottoInspect.runInspect({});",
                         serde_json::to_string(&req_id).unwrap()
                     );
                     let _ = webview.evaluate_script(&script);
-
                     if let Some(out_path) = screenshot {
                         let (png_tx, png_rx) = oneshot::channel();
                         platform::capture_png(&webview, png_tx);
@@ -298,9 +286,7 @@ pub fn run_host(app_dir: PathBuf, socket_path: Option<PathBuf>, headless: bool) 
                                 Err(_) => Some("snapshot channel dropped".into()),
                             };
                             let msg = json!({ "type": "png_captured", "id": done_id, "error": err });
-                            let _ = done_proxy.send_event(HostEvent::WebViewIpc {
-                                raw: msg.to_string(),
-                            });
+                            let _ = done_proxy.send_event(HostEvent::WebViewIpc { raw: msg.to_string() });
                         });
                     }
                 }
@@ -317,22 +303,47 @@ pub fn run_host(app_dir: PathBuf, socket_path: Option<PathBuf>, headless: bool) 
                     pending_act.insert(req_id.clone(), reply);
                     let script = format!(
                         "{INSPECT_JS}\nwindow.__pottoInspect.runAct({}, {});",
-                        serde_json::to_string(&req_id).unwrap(),
-                        action
+                        serde_json::to_string(&req_id).unwrap(), action
                     );
                     let _ = webview.evaluate_script(&script);
                 }
+                SessionCommand::Events { wait_ms } => {
+                    let bus = events.clone();
+                    rt.spawn(async move {
+                        let list = bus.wait_and_drain(wait_ms).await;
+                        let _ = reply.send(SessionReply::ok(json!({ "events": list })));
+                    });
+                }
+                SessionCommand::PushEvent { event } => {
+                    let script = format!(
+                        "window.__pottoInternal && window.__pottoInternal.dispatchEvent({event});"
+                    );
+                    let _ = webview.evaluate_script(&script);
+                    let _ = reply.send(SessionReply::ok(json!({ "ok": true })));
+                }
                 SessionCommand::Stop => {
                     let _ = reply.send(SessionReply::ok(json!({ "stopped": true })));
-                    if let Some(ref p) = cleanup_sock {
-                        let _ = std::fs::remove_file(p);
-                    }
+                    if let Some(ref p) = cleanup_sock { let _ = std::fs::remove_file(p); }
                     *control_flow = ControlFlow::Exit;
                 }
             },
             _ => {}
         }
     });
+}
+
+fn reload_manifest_and_policy(app_dir: &PathBuf) -> Result<(AppManifest, PermissionPolicy), String> {
+    let m = AppManifest::load_from_dir(app_dir).map_err(|e| e.to_string())?;
+    let p = PermissionPolicy::from_config(app_dir, &m.permissions).map_err(|e| e.to_string())?;
+    Ok((m, p))
+}
+
+fn update_shared(shared: &Arc<RwLock<SharedAppState>>, m: AppManifest, p: PermissionPolicy) -> u64 {
+    let mut g = shared.write().unwrap();
+    g.manifest = m;
+    g.policy = p;
+    g.reload_epoch += 1;
+    g.reload_epoch
 }
 
 fn finish_inspect(item: PendingInspect) {
