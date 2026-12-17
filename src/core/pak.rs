@@ -1,3 +1,4 @@
+use crate::core::transpiler;
 use anyhow::{anyhow, bail, Result};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -66,8 +67,22 @@ pub fn pack_directory(app_dir: &Path) -> Result<(Vec<u8>, String, usize)> {
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         for rel in &rel_files {
             writer.start_file(rel, opts)?;
-            let data = fs::read(app_dir.join(rel))?;
-            writer.write_all(&data)?;
+            let src_path = app_dir.join(rel);
+            if transpiler::is_ts_path(&src_path) {
+                let raw = fs::read_to_string(&src_path)?;
+                let js = transpiler::transpile_source(Path::new(rel), &raw).map_err(|diags| {
+                    let msg = diags
+                        .iter()
+                        .map(|d| format!("{}:{}:{}: {}", d.file, d.line, d.col, d.message))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    anyhow!("TypeScript syntax error while packing: {msg}")
+                })?;
+                writer.write_all(js.as_bytes())?;
+            } else {
+                let data = fs::read(&src_path)?;
+                writer.write_all(&data)?;
+            }
         }
         writer.finish()?;
     }

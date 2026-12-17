@@ -93,7 +93,8 @@ fn run_event_loop(
         .with_inner_size(LogicalSize::new(manifest.window.width, manifest.window.height))
         .with_min_inner_size(LogicalSize::new(manifest.window.min_width, manifest.window.min_height))
         .with_resizable(manifest.window.resizable)
-        .with_focused(!headless);
+        .with_focused(!headless)
+        .with_focusable(!headless);
 
     #[cfg(target_os = "macos")]
     if manifest.window.titlebar == TitlebarStyle::Overlay {
@@ -301,10 +302,17 @@ fn run_event_loop(
                     let req_id = format!("act_{next_req}");
                     next_req += 1;
                     pending_act.insert(req_id.clone(), reply);
-                    let script = format!(
-                        "{INSPECT_JS}\nwindow.__pottoInspect.runAct({}, {});",
-                        serde_json::to_string(&req_id).unwrap(), action
-                    );
+                    let id_json = serde_json::to_string(&req_id).unwrap();
+                    let script = if action.get("op").and_then(Value::as_str) == Some("eval_js") {
+                        let code = action.get("code").and_then(Value::as_str).unwrap_or("");
+                        format!(
+                            "(async () => {{ try {{ const __v = await (async () => {{ {code} }})(); window.__pottoInternal?.post({{ type: 'act_result', id: {id_json}, result: {{ ok: true, op: 'eval_js', value: __v === undefined ? null : __v }} }}); }} catch (e) {{ window.__pottoInternal?.post({{ type: 'act_result', id: {id_json}, result: {{ ok: false, error: String(e?.message || e) }} }}); }} }})();"
+                        )
+                    } else {
+                        format!(
+                            "{INSPECT_JS}\nwindow.__pottoInspect.runAct({id_json}, {action});"
+                        )
+                    };
                     let _ = webview.evaluate_script(&script);
                 }
                 SessionCommand::Events { wait_ms } => {

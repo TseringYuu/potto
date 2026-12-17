@@ -2,6 +2,7 @@ use crate::cli::client;
 use crate::core::manifest::AppManifest;
 use crate::core::policy::PermissionPolicy;
 use crate::core::snapshot::SnapshotStore;
+use crate::core::transpiler;
 use crate::host::SessionCommand;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -56,7 +57,7 @@ pub fn apply_patch(req: PatchRequest) -> Result<Value> {
         fs::write(&full_path, updated)?;
     }
 
-    // Stage 1: Validate manifest & policy
+    // Stage 1: Validate manifest, policy, and JS/TS syntax before touching WebView
     let stage1 = AppManifest::load_from_dir(&app_dir).and_then(|m| {
         PermissionPolicy::from_config(&app_dir, &m.permissions)
             .map_err(|e| crate::core::manifest::ManifestError::Validation(e.to_string()))?;
@@ -75,6 +76,26 @@ pub fn apply_patch(req: PatchRequest) -> Result<Value> {
             }));
         }
         bail!("post-patch validation failed: {err}");
+    }
+
+    let syntax_errors = transpiler::check_app_scripts(&app_dir)?;
+    if !syntax_errors.is_empty() {
+        if req.atomic {
+            let _ = store.restore(&pre_snap.id);
+            return Ok(json!({
+                "ok": false,
+                "rolled_back": true,
+                "restored": pre_snap.id,
+                "stage": "syntax",
+                "diagnostics": syntax_errors,
+            }));
+        }
+        return Ok(json!({
+            "ok": false,
+            "rolled_back": false,
+            "stage": "syntax",
+            "diagnostics": syntax_errors,
+        }));
     }
 
     // Stage 2: Eval in live session

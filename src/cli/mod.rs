@@ -6,6 +6,7 @@ use crate::cli::patch::{apply_patch, PatchRequest};
 use crate::core::manifest::AppManifest;
 use crate::core::policy::PermissionPolicy;
 use crate::core::snapshot::SnapshotStore;
+use crate::core::transpiler;
 use crate::host::{socket_path_for_dir, window, SessionCommand};
 use crate::pack::{run_pack, PackOptions};
 use anyhow::{anyhow, bail, Result};
@@ -45,7 +46,17 @@ fn cmd_check(args: &[String]) -> Result<()> {
     let (dir, json_mode) = parse_dir_and_json(args)?;
     let manifest = AppManifest::load_from_dir(&dir)?;
     let _policy = PermissionPolicy::from_config(&dir, &manifest.permissions)?;
-    emit(&json!({ "ok": true, "app_dir": dir.canonicalize().unwrap_or(dir), "manifest": manifest }), json_mode);
+    let syntax_errors = transpiler::check_app_scripts(&dir)?;
+    let ok = syntax_errors.is_empty();
+    emit(&json!({
+        "ok": ok,
+        "app_dir": dir.canonicalize().unwrap_or(dir),
+        "manifest": manifest,
+        "diagnostics": syntax_errors,
+    }), json_mode);
+    if !ok {
+        bail!("{} syntax error(s) found in app scripts", syntax_errors.len());
+    }
     Ok(())
 }
 
@@ -63,6 +74,11 @@ fn cmd_eval(args: &[String]) -> Result<()> {
     }
     let manifest = AppManifest::load_from_dir(&dir)?;
     let _policy = PermissionPolicy::from_config(&dir, &manifest.permissions)?;
+    let syntax_errors = transpiler::check_app_scripts(&dir)?;
+    if !syntax_errors.is_empty() {
+        emit(&json!({ "ok": false, "stage": "syntax", "diagnostics": syntax_errors }), json_mode);
+        bail!("{} syntax error(s) blocked eval", syntax_errors.len());
+    }
     let snap = SnapshotStore::new(&dir).capture()?;
     let (reply, cold_start) = client::ensure_session_and_send(&dir, headless, SessionCommand::Eval)?;
     if !reply.ok {

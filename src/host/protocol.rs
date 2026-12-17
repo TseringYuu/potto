@@ -1,5 +1,6 @@
 use crate::core::html_inject::{inject_runtime_head, synthesize_js_entry_html};
 use crate::core::pak::PakArchive;
+use crate::core::transpiler;
 use crate::host::{app_origin, SharedAppState};
 use http::{Response, StatusCode};
 use percent_encoding::percent_decode_str;
@@ -93,7 +94,7 @@ fn serve_app_asset(state: &Arc<RwLock<SharedAppState>>, req_path: &str) -> Respo
                 let html = inject_runtime_head(&raw, origin);
                 ok_bytes(html.into_bytes(), "text/html; charset=utf-8")
             }
-            Ok(raw) => ok_bytes(raw.into_bytes(), "application/javascript; charset=utf-8"),
+            Ok(raw) => serve_script_text(Path::new(entry_norm), &raw),
             Err(e) => err_resp(StatusCode::NOT_FOUND, &format!("entry missing: {e}")),
         };
     }
@@ -108,6 +109,12 @@ fn serve_app_asset(state: &Arc<RwLock<SharedAppState>>, req_path: &str) -> Respo
     };
     if !canon.starts_with(guard.policy.app_root()) {
         return err_resp(StatusCode::FORBIDDEN, "outside app root");
+    }
+    if transpiler::is_ts_path(&canon) {
+        return match fs::read_to_string(&canon) {
+            Ok(raw) => serve_script_text(rel, &raw),
+            Err(e) => err_resp(StatusCode::NOT_FOUND, &format!("read error: {e}")),
+        };
     }
     match fs::read(&canon) {
         Ok(bytes) => ok_bytes(bytes, mime_for_path(&canon)),
@@ -143,6 +150,20 @@ fn serve_from_pak(
     }
 }
 
+fn serve_script_text(rel_path: &Path, raw: &str) -> Response<Cow<'static, [u8]>> {
+    match transpiler::transpile_source(rel_path, raw) {
+        Ok(js) => ok_bytes(js.into_bytes(), "application/javascript; charset=utf-8"),
+        Err(diags) => {
+            let summary = diags
+                .iter()
+                .map(|d| format!("{}:{}:{}: {}", d.file, d.line, d.col, d.message))
+                .collect::<Vec<_>>()
+                .join("\n");
+            err_resp(StatusCode::INTERNAL_SERVER_ERROR, &summary)
+        }
+    }
+}
+
 fn ok_bytes(body: Vec<u8>, content_type: &'static str) -> Response<Cow<'static, [u8]>> {
     Response::builder()
         .status(StatusCode::OK)
@@ -165,7 +186,7 @@ fn err_resp(status: StatusCode, msg: &str) -> Response<Cow<'static, [u8]>> {
 fn mime_for_path(path: &Path) -> &'static str {
     match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
         "html" | "htm" => "text/html; charset=utf-8",
-        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "js" | "mjs" | "ts" | "mts" | "tsx" => "application/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "json" | "map" => "application/json; charset=utf-8",
         "svg" => "image/svg+xml",

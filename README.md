@@ -4,8 +4,8 @@
 
 Like Electron and Tauri, `potto` turns web code into cross-platform native desktop applications — without `Node.js`, without `node_modules`, without build pipelines, and without imposing any UI framework, CSS, or component library.
 
-- **100% UI Freedom**: Bring plain HTML/CSS/ESM, native Web Components, Canvas, WebGL/Three.js, or any vendored JS library. `potto` injects zero CSS and zero DOM nodes into your document body.
-- **Single Rust Binary (`wry` + `tao`)**: Drives native system WebViews (`WKWebView` on macOS, `WebView2` on Windows).
+- **100% UI Freedom**: Bring plain HTML/CSS/ESM, zero-config TypeScript (`.ts`/`.tsx` stripped in `< 1 ms` via embedded `oxc`), native Web Components, Canvas, WebGL/Three.js, or any vendored JS library. `potto` injects zero CSS and zero DOM nodes into your document body.
+- **Single Rust Binary (`wry` + `tao` + `oxc` + bundled `rusqlite`)**: Drives native system WebViews (`WKWebView` on macOS, `WebView2` on Windows) with Stage 1 AST syntax diagnostics before code ever hits the window.
 - **Declarative Capability Sandbox (`app.toml` + `potto:sys`)**: Deny-by-default OS bridges (`fs`, `db` SQLite, `exec`, `net`, `dialog`, `clipboard`, `win`, `drop`, `events`) enforced strictly in Rust — zero Rust IPC glue required.
 - **Agent-Native Deterministic Loop (CLI + MCP)**: `eval → inspect → act → patch → rollback → pack` over a persistent non-focus-stealing session host, native GPU compositor screenshots, and content-agnostic Shadow-piercing DOM/layout diagnostics.
 - **Zero-Compiler Packaging (`potto pack`)**: Assemble native macOS `.app` bundles (with `codesign`), Windows `.exe` binaries (PE overlay), or static Web bundles in under 1 second.
@@ -16,8 +16,9 @@ Like Electron and Tauri, `potto` turns web code into cross-platform native deskt
 # Build potto
 cargo build --release
 
-# Launch interactive native window with auto hot-reload
+# Launch interactive native window with auto hot-reload (HTML or pure .ts entry!)
 ./target/release/potto dev examples/data-studio
+./target/release/potto dev examples/ts-starter
 
 # Headless Agent-Native loop (zero focus theft on macOS)
 ./target/release/potto eval examples/data-studio --headless --json

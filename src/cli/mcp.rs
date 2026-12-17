@@ -3,6 +3,7 @@ use crate::cli::patch::{apply_patch, PatchRequest};
 use crate::core::manifest::AppManifest;
 use crate::core::policy::PermissionPolicy;
 use crate::core::snapshot::SnapshotStore;
+use crate::core::transpiler;
 use crate::host::SessionCommand;
 use crate::pack::{run_pack, PackOptions};
 use anyhow::Result;
@@ -93,7 +94,8 @@ fn tool_check(args: &Value) -> Result<Value> {
     let dir = dir_arg(args);
     let m = AppManifest::load_from_dir(&dir)?;
     let _p = PermissionPolicy::from_config(&dir, &m.permissions)?;
-    Ok(json!({ "ok": true, "manifest": m }))
+    let diagnostics = transpiler::check_app_scripts(&dir)?;
+    Ok(json!({ "ok": diagnostics.is_empty(), "manifest": m, "diagnostics": diagnostics }))
 }
 
 fn tool_eval(args: &Value) -> Result<Value> {
@@ -101,6 +103,10 @@ fn tool_eval(args: &Value) -> Result<Value> {
     let headless = args.get("headless").and_then(Value::as_bool).unwrap_or(true);
     let m = AppManifest::load_from_dir(&dir)?;
     let _p = PermissionPolicy::from_config(&dir, &m.permissions)?;
+    let diagnostics = transpiler::check_app_scripts(&dir)?;
+    if !diagnostics.is_empty() {
+        return Ok(json!({ "ok": false, "stage": "syntax", "diagnostics": diagnostics }));
+    }
     let snap = SnapshotStore::new(&dir).capture()?;
     let (rep, cold) = client::ensure_session_and_send(&dir, headless, SessionCommand::Eval)?;
     Ok(json!({

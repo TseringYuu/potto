@@ -209,7 +209,12 @@ impl AppManifest {
     }
 
     pub fn is_js_entry(&self) -> bool {
-        self.entry.ends_with(".js") || self.entry.ends_with(".mjs")
+        let lower = self.entry.to_ascii_lowercase();
+        lower.ends_with(".js")
+            || lower.ends_with(".mjs")
+            || lower.ends_with(".ts")
+            || lower.ends_with(".mts")
+            || lower.ends_with(".tsx")
     }
 }
 

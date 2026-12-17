@@ -3,8 +3,7 @@ use anyhow::{anyhow, Context, Result};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 pub fn ensure_session_and_send(
     app_dir: &Path,
@@ -75,16 +74,47 @@ async fn wait_for_socket(sock: &Path, timeout: Duration) -> Result<()> {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     Err(anyhow!(
-        "timed out waiting for potto session socket {}",
+        "timed out waiting for potto session endpoint {}",
         sock.display()
     ))
 }
 
+#[cfg(unix)]
 async fn send_raw(sock: &Path, command: &SessionCommand) -> Result<SessionReply> {
-    let stream = UnixStream::connect(sock)
+    let stream = tokio::net::UnixStream::connect(sock)
         .await
         .with_context(|| format!("failed to connect to {}", sock.display()))?;
-    let (reader, mut writer) = stream.into_split();
+    let (r, w) = stream.into_split();
+    exchange_line(r, w, None, command).await
+}
+
+#[cfg(not(unix))]
+async fn send_raw(endpoint_file: &Path, command: &SessionCommand) -> Result<SessionReply> {
+    let raw = std::fs::read_to_string(endpoint_file)
+        .with_context(|| format!("failed to read session endpoint {}", endpoint_file.display()))?;
+    let (port, token) = raw
+        .trim()
+        .split_once(':')
+        .ok_or_else(|| anyhow!("corrupt session endpoint file"))?;
+    let stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}")).await?;
+    let (r, w) = stream.into_split();
+    exchange_line(r, w, Some(token), command).await
+}
+
+async fn exchange_line<R, W>(
+    reader: R,
+    mut writer: W,
+    token: Option<&str>,
+    command: &SessionCommand,
+) -> Result<SessionReply>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    if let Some(tok) = token {
+        writer.write_all(tok.as_bytes()).await?;
+        writer.write_all(b"\n").await?;
+    }
     let mut line = serde_json::to_string(command)?;
     line.push('\n');
     writer.write_all(line.as_bytes()).await?;

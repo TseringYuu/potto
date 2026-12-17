@@ -1,0 +1,14 @@
+schema = 1
+id = "dev.potto.ts-starter"
+name = "Potto TypeScript Starter"
+version = "0.1.0"
+entry = "app.ts"
+
+[window]
+width = 820
+height = 500
+min_width = 480
+min_height = 320
+
+[permissions]
+db = true

@@ -13,9 +13,17 @@ dirs = "7"
 glob = "0.3"
 hex = "0.4"
 http = "1"
+oxc_allocator = "0.126"
+oxc_codegen = "0.126"
+oxc_diagnostics = "0.126"
+oxc_parser = "0.126"
+oxc_semantic = "0.126"
+oxc_span = "0.126"
+oxc_transformer = "0.126"
 percent-encoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "system-proxy", "socks", "rustls-tls", "rustls-tls-native-roots"] }
 rfd = { version = "0.18", default-features = false }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -34,6 +42,11 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSBitmapImageRep", "NSImage", "NSImageRep", "NSWindow", "objc2-core-foundation"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSString", "objc2-core-foundation"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKSnapshotConfiguration", "WKWebView", "block2", "objc2-app-kit", "objc2-core-foundation"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-core = "0.62"
 
 [profile.release]
 lto = true
