@@ -343,7 +343,15 @@ fn run_event_loop(
                     }
                     let script = if op == "eval_js" {
                         let code = action.get("code").and_then(Value::as_str).unwrap_or("");
-                        build_eval_js_script(&id_json, code)
+                        match build_eval_js_script(&id_json, code) {
+                            Ok(s) => s,
+                            Err(msg) => {
+                                if let Some(tx) = pending_act.remove(&req_id) {
+                                    let _ = tx.send(SessionReply::err(msg));
+                                }
+                                return;
+                            }
+                        }
                     } else {
                         format!(
                             "{INSPECT_JS}\nwindow.__pottoInspect.runAct({id_json}, {action});"
@@ -381,7 +389,8 @@ fn reload_manifest_and_policy(
 ) -> Result<(AppManifest, PermissionPolicy, BTreeMap<String, String>), String> {
     let m = AppManifest::load_from_dir(app_dir).map_err(|e| e.to_string())?;
     let p = PermissionPolicy::from_config(app_dir, &m.permissions).map_err(|e| e.to_string())?;
-    let imap = deps::load_lock(app_dir).map(|l| l.imports).unwrap_or_default();
+    let (lock, _) = deps::ensure_synced(app_dir, &m, false).map_err(|e| e.to_string())?;
+    let imap = lock.map(|l| l.imports).unwrap_or_default();
     Ok((m, p, imap))
 }
 
@@ -417,16 +426,23 @@ fn finish_inspect(item: PendingInspect) {
 /// Wraps user JS for `potto act eval-js` so bare expressions (`document.title`,
 /// `await fn()`, `{ a: 1 }`), async Promises, and multi-statement blocks (`return ...`)
 /// all evaluate cleanly without CSP-blocked `new Function`.
-fn build_eval_js_script(id_json: &str, code: &str) -> String {
+fn build_eval_js_script(id_json: &str, code: &str) -> Result<String, String> {
     let trimmed = code.trim();
     let body = if is_valid_js_expression(trimmed) {
         format!("return (\n{trimmed}\n);")
     } else {
+        // Validate statement block syntax upfront so JS syntax errors fail in <1ms instead of timing out.
+        let check_wrap = format!("async () => {{\n{trimmed}\n}};");
+        let allocator = oxc_allocator::Allocator::default();
+        let parsed = oxc_parser::Parser::new(&allocator, &check_wrap, oxc_span::SourceType::mjs()).parse();
+        if let Some(first_err) = parsed.errors.first() {
+            return Err(format!("eval-js syntax error: {}", first_err.message));
+        }
         trimmed.to_string()
     };
-    format!(
+    Ok(format!(
         "(async () => {{ try {{ const __raw = await (async () => {{\n{body}\n}})(); let __v = __raw === undefined ? null : __raw; try {{ JSON.stringify(__v); }} catch {{ __v = String(__v); }} window.__pottoInternal?.post({{ type: 'act_result', id: {id_json}, result: {{ ok: true, op: 'eval_js', value: __v }} }}); }} catch (e) {{ window.__pottoInternal?.post({{ type: 'act_result', id: {id_json}, result: {{ ok: false, error: String(e?.message || e) }} }}); }} }})();"
-    )
+    ))
 }
 
 fn is_valid_js_expression(code: &str) -> bool {

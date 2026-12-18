@@ -53,9 +53,13 @@ pub fn pack_web(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> R
             let src = pkg_src.join(fname);
             if src.is_file() {
                 let raw = fs::read(&src)?;
-                // Rewrite root-absolute `/__pkg__/` references inside mirrored JS to `./__pkg__/` for subpath static hosting.
+                // Rewrite root-absolute `/__pkg__/` references inside mirrored JS/CSS to `./` for subpath static hosting.
                 if let Ok(text) = std::str::from_utf8(&raw) {
-                    fs::write(pkg_out.join(fname), text.replace("\"/__pkg__/", "\"./"))?;
+                    let rewritten = text
+                        .replace("\"/__pkg__/", "\"./")
+                        .replace("'/__pkg__/", "'./")
+                        .replace("(/__pkg__/", "(./");
+                    fs::write(pkg_out.join(fname), rewritten)?;
                 } else {
                     fs::write(pkg_out.join(fname), raw)?;
                 }
