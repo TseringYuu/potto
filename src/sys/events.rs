@@ -52,11 +52,13 @@ impl EventBus {
         evt
     }
 
+    #[cfg(feature = "dev-cli")]
     pub fn drain(&self) -> Vec<AppEvent> {
         let mut guard = self.queue.lock().unwrap();
         guard.1.drain(..).collect()
     }
 
+    #[cfg(feature = "dev-cli")]
     pub async fn wait_and_drain(&self, wait_ms: u64) -> Vec<AppEvent> {
         let initial = self.drain();
         if !initial.is_empty() || wait_ms == 0 {

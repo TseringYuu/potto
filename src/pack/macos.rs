@@ -1,6 +1,8 @@
 use crate::core::manifest::AppManifest;
 use crate::core::pak::pack_directory;
-use crate::pack::{dir_size_bytes, sanitize_bundle_name, sanitize_exec_name, PackOptions};
+use crate::pack::{
+    dir_size_bytes, resolve_runtime_bin, sanitize_bundle_name, sanitize_exec_name, PackOptions,
+};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::fs;
@@ -10,13 +12,12 @@ use std::time::Instant;
 
 pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> Result<Value> {
     let started = Instant::now();
-    let runtime_src = match &opts.runtime_bin {
-        Some(p) => p.clone(),
-        None => std::env::current_exe().context("failed to locate current potto binary")?,
-    };
+    let (runtime_src, runtime_flavor) = resolve_runtime_bin(opts.runtime_bin.as_ref(), "potto-runtime")
+        .context("failed to locate potto runtime binary")?;
     if !runtime_src.is_file() {
         bail!("runtime binary not found at {}", runtime_src.display());
     }
+    let runtime_bytes = fs::metadata(&runtime_src).map(|m| m.len()).unwrap_or(0);
 
     let (pak_bytes, pak_sha256, file_count) = pack_directory(app_dir)?;
     let app_name = sanitize_bundle_name(&manifest.name);
@@ -80,6 +81,8 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
         "output": bundle_dir.to_string_lossy(),
         "duration_ms": started.elapsed().as_millis(),
         "bundle_bytes": total_bytes,
+        "runtime_flavor": runtime_flavor,
+        "runtime_bytes": runtime_bytes,
         "pak_bytes": pak_bytes.len(),
         "pak_sha256": pak_sha256,
         "files_packed": file_count,

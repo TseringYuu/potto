@@ -8,13 +8,14 @@ Like Electron and Tauri, `potto` turns web code into cross-platform native deskt
 - **Single Rust Binary (`wry` + `tao` + `oxc` + bundled `rusqlite`)**: Drives native system WebViews (`WKWebView` on macOS, `WebView2` on Windows) with Stage 1 AST syntax diagnostics before code ever hits the window.
 - **Declarative Capability Sandbox (`app.toml` + `potto:sys`)**: Deny-by-default OS bridges (`fs`, `db` SQLite, `exec`, `net`, `dialog`, `clipboard`, `win`, `drop`, `events`) enforced strictly in Rust — zero Rust IPC glue required.
 - **Agent-Native Deterministic Loop (CLI + MCP)**: `eval → inspect → act → patch → rollback → pack` over a persistent non-focus-stealing session host, native GPU compositor screenshots, and content-agnostic Shadow-piercing DOM/layout diagnostics.
-- **Zero-Compiler Packaging (`potto pack`)**: Assemble native macOS `.app` bundles (with `codesign`), Windows `.exe` binaries (PE overlay), or static Web bundles in under 1 second.
+- **Zero-Compiler Packaging (`potto pack`)**: Automatically embeds the ultra-lean `potto-runtime` stub (`~1.2 MB`, zero `oxc`/`reqwest`, system `libsqlite3` on macOS) into native macOS `.app` bundles (with `codesign`), Windows `.exe` binaries (PE overlay), or static Web bundles in under 100 ms.
 
 ## Quickstart
 
 ```bash
-# Build potto
-cargo build --release
+# Build full developer CLI + ultra-lean standalone runtime stub (~1.2 MB)
+cargo build --release --bin potto
+cargo build --release --no-default-features --bin potto-runtime
 
 # Add npm ESM dependencies (offline mirror + potto.lock, zero Node.js)
 ./target/release/potto add --dir my-app react@19.0.0 react-dom@19.0.0 lucide-react@0.468.0

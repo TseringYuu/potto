@@ -1,17 +1,34 @@
+#[cfg(feature = "dev-cli")]
 use crate::core::deps::{self, PKG_SUBDIR};
+#[cfg(feature = "dev-cli")]
 use crate::core::manifest::AppManifest;
+#[cfg(feature = "dev-cli")]
 use crate::core::transpiler::{self, TranspileConfig};
-use anyhow::{anyhow, bail, Result};
+#[cfg(feature = "dev-cli")]
+use anyhow::bail;
+use anyhow::{anyhow, Result};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom};
+#[cfg(feature = "dev-cli")]
+use std::io::Write;
 use std::path::Path;
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::ZipArchive;
+#[cfg(feature = "dev-cli")]
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
+pub const LOCK_FILE_NAME: &str = "potto.lock";
 pub const TRAILER_MAGIC: &[u8; 8] = b"POTTOPAK";
 pub const TRAILER_LEN: usize = 32;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct StandaloneLock {
+    #[serde(default)]
+    pub imports: BTreeMap<String, String>,
+}
+#[cfg(feature = "dev-cli")]
 const IGNORED_DIRS: &[&str] = &[
     ".potto",
     ".git",
@@ -65,6 +82,7 @@ impl PakArchive {
 
 /// Packs an app directory deterministically into `app.pak`, pre-transpiling TS/JSX/TSX
 /// and embedding mirrored offline `.potto/pkg/*` dependencies under `__pkg__/`.
+#[cfg(feature = "dev-cli")]
 pub fn pack_directory(app_dir: &Path) -> Result<(Vec<u8>, String, usize)> {
     let manifest = AppManifest::load_from_dir(app_dir)?;
     let (lock_opt, _) = deps::ensure_synced(app_dir, &manifest, false)?;
@@ -124,6 +142,7 @@ pub fn pack_directory(app_dir: &Path) -> Result<(Vec<u8>, String, usize)> {
     Ok((bytes, digest, count))
 }
 
+#[cfg(feature = "dev-cli")]
 pub fn build_trailer(offset: u64, pak_bytes: &[u8]) -> [u8; TRAILER_LEN] {
     let hash = Sha256::digest(pak_bytes);
     let mut trailer = [0u8; TRAILER_LEN];
@@ -134,6 +153,7 @@ pub fn build_trailer(offset: u64, pak_bytes: &[u8]) -> [u8; TRAILER_LEN] {
     trailer
 }
 
+#[cfg(feature = "dev-cli")]
 pub fn append_pak_trailer(stub_bytes: &[u8], pak_bytes: &[u8]) -> Vec<u8> {
     let offset = stub_bytes.len() as u64;
     let trailer = build_trailer(offset, pak_bytes);
@@ -183,6 +203,7 @@ pub fn detect_embedded_pak() -> Result<Option<PakArchive>> {
     read_pak_trailer_from_file(&exe)
 }
 
+#[cfg(feature = "dev-cli")]
 fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -206,7 +227,7 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dev-cli"))]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};

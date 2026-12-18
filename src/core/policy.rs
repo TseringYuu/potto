@@ -83,6 +83,7 @@ impl PermissionPolicy {
         })
     }
 
+    #[cfg(feature = "dev-cli")]
     pub fn app_root(&self) -> &Path {
         &self.app_root
     }

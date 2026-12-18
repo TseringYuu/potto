@@ -1,5 +1,7 @@
 pub mod protocol;
+#[cfg(feature = "dev-cli")]
 pub mod session;
+#[cfg(feature = "dev-cli")]
 pub mod watcher;
 pub mod window;
 
@@ -7,12 +9,18 @@ use crate::core::manifest::AppManifest;
 use crate::core::pak::PakArchive;
 use crate::core::policy::PermissionPolicy;
 use crate::sys::events::EventBus;
+#[cfg(feature = "dev-cli")]
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "dev-cli")]
 use serde_json::Value;
+#[cfg(feature = "dev-cli")]
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+#[cfg(feature = "dev-cli")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(feature = "dev-cli")]
 use tokio::sync::oneshot;
 
 pub const PROTOCOL_SCHEME: &str = "potto";
@@ -28,6 +36,7 @@ pub fn app_origin() -> &'static str {
     }
 }
 
+#[cfg(feature = "dev-cli")]
 pub fn socket_path_for_dir(app_dir: &Path) -> PathBuf {
     let canon = app_dir.canonicalize().unwrap_or_else(|_| app_dir.to_path_buf());
     let mut hasher = Sha256::new();
@@ -36,6 +45,7 @@ pub fn socket_path_for_dir(app_dir: &Path) -> PathBuf {
     std::env::temp_dir().join(format!("potto-{}.sock", &hash[..12]))
 }
 
+#[cfg(feature = "dev-cli")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum SessionCommand {
@@ -48,6 +58,7 @@ pub enum SessionCommand {
     Stop,
 }
 
+#[cfg(feature = "dev-cli")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionReply {
     pub ok: bool,
@@ -57,6 +68,7 @@ pub struct SessionReply {
     pub data: Value,
 }
 
+#[cfg(feature = "dev-cli")]
 impl SessionReply {
     pub fn ok(data: Value) -> Self {
         Self {
@@ -76,6 +88,7 @@ impl SessionReply {
 }
 
 pub enum HostEvent {
+    #[cfg(feature = "dev-cli")]
     SessionCall {
         command: SessionCommand,
         reply: oneshot::Sender<SessionReply>,
@@ -93,10 +106,12 @@ pub enum HostEvent {
         width: u32,
         height: u32,
     },
+    #[cfg(feature = "dev-cli")]
     DevReload,
 }
 
 pub struct SharedAppState {
+    #[allow(dead_code)]
     pub app_dir: PathBuf,
     pub manifest: AppManifest,
     pub policy: PermissionPolicy,
@@ -104,6 +119,7 @@ pub struct SharedAppState {
     pub pak: Option<Arc<PakArchive>>,
     pub import_map: BTreeMap<String, String>,
     pub session_token: String,
+    #[allow(dead_code)]
     pub reload_epoch: u64,
     pub headless: bool,
 }

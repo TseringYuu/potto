@@ -1,31 +1,58 @@
 [package]
 name = "potto"
-version = "0.2.0-beta.5"
+version = "0.2.0-beta.6"
 edition = "2021"
 description = "Zero-Node, content-agnostic Agent-Native desktop app runtime and builder"
 license = "MIT"
+default-run = "potto"
+
+[[bin]]
+name = "potto"
+path = "src/main.rs"
+required-features = ["dev-cli"]
+
+[[bin]]
+name = "potto-runtime"
+path = "src/runtime_main.rs"
+
+[features]
+default = ["dev-cli", "net-reqwest", "sqlite-bundled"]
+dev-cli = [
+    "dep:oxc_allocator",
+    "dep:oxc_ast",
+    "dep:oxc_ast_visit",
+    "dep:oxc_codegen",
+    "dep:oxc_diagnostics",
+    "dep:oxc_parser",
+    "dep:oxc_semantic",
+    "dep:oxc_span",
+    "dep:oxc_transformer",
+    "net-reqwest",
+]
+net-reqwest = ["dep:reqwest"]
+sqlite-bundled = ["rusqlite/bundled"]
 
 [dependencies]
 anyhow = "1"
-arboard = "3.7"
+arboard = { version = "3.7", default-features = false }
 base64 = "0.22"
 dirs = "7"
 glob = "0.3"
 hex = "0.4"
 http = "1"
-oxc_allocator = "0.126"
-oxc_ast = "0.126"
-oxc_ast_visit = "0.126"
-oxc_codegen = "0.126"
-oxc_diagnostics = "0.126"
-oxc_parser = "0.126"
-oxc_semantic = "0.126"
-oxc_span = "0.126"
-oxc_transformer = "0.126"
+oxc_allocator = { version = "0.126", optional = true }
+oxc_ast = { version = "0.126", optional = true }
+oxc_ast_visit = { version = "0.126", optional = true }
+oxc_codegen = { version = "0.126", optional = true }
+oxc_diagnostics = { version = "0.126", optional = true }
+oxc_parser = { version = "0.126", optional = true }
+oxc_semantic = { version = "0.126", optional = true }
+oxc_span = { version = "0.126", optional = true }
+oxc_transformer = { version = "0.126", optional = true }
 percent-encoding = "2"
-reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "system-proxy", "socks", "rustls-tls", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["json", "http2", "system-proxy", "socks", "rustls-tls", "rustls-tls-native-roots"] }
 rfd = { version = "0.18", default-features = false }
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = "0.44"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -55,3 +82,4 @@ lto = true
 codegen-units = 1
 strip = true
 opt-level = "z"
+panic = "abort"

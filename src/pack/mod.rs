@@ -89,6 +89,23 @@ mod tests {
     }
 }
 
+pub fn resolve_runtime_bin(
+    explicit: Option<&PathBuf>,
+    stub_filename: &str,
+) -> Result<(PathBuf, &'static str)> {
+    if let Some(p) = explicit {
+        return Ok((p.clone(), "custom"));
+    }
+    let cur = std::env::current_exe()?;
+    if let Some(dir) = cur.parent() {
+        let sibling = dir.join(stub_filename);
+        if sibling.is_file() {
+            return Ok((sibling, "potto-runtime"));
+        }
+    }
+    Ok((cur, "potto-full"))
+}
+
 pub fn dir_size_bytes(path: &Path) -> u64 {
     if path.is_file() {
         return path.metadata().map(|m| m.len()).unwrap_or(0);

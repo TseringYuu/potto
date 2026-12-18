@@ -1,32 +1,46 @@
-use crate::core::deps::{self, PottoLock, LOCK_FILE};
+#[cfg(feature = "dev-cli")]
+use crate::core::deps;
 use crate::core::manifest::{AppManifest, TitlebarStyle};
-use crate::core::pak::PakArchive;
+use crate::core::pak::{PakArchive, StandaloneLock, LOCK_FILE_NAME};
 use crate::core::policy::PermissionPolicy;
-use std::collections::BTreeMap;
-use crate::host::protocol::{handle_protocol_request, INSPECT_JS};
+use crate::host::protocol::handle_protocol_request;
+#[cfg(feature = "dev-cli")]
+use crate::host::protocol::INSPECT_JS;
+#[cfg(feature = "dev-cli")]
 use crate::host::session::spawn_socket_server;
+#[cfg(feature = "dev-cli")]
 use crate::host::watcher::spawn_dev_watcher;
-use crate::host::{app_origin, HostEvent, SessionCommand, SessionReply, SharedAppState, PROTOCOL_SCHEME};
+use crate::host::{app_origin, HostEvent, SharedAppState, PROTOCOL_SCHEME};
+#[cfg(feature = "dev-cli")]
+use crate::host::{SessionCommand, SessionReply};
+#[cfg(feature = "dev-cli")]
 use crate::platform;
 use crate::sys::dispatch_sys_rpc;
 use crate::sys::events::EventBus;
 use anyhow::anyhow;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+#[cfg(feature = "dev-cli")]
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+#[cfg(feature = "dev-cli")]
 use std::time::Instant;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::WindowBuilder;
+#[cfg(feature = "dev-cli")]
 use tokio::sync::oneshot;
 use uuid::Uuid;
 use wry::WebViewBuilder;
 
+#[cfg(all(target_os = "macos", feature = "dev-cli"))]
+use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 #[cfg(target_os = "macos")]
-use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS, WindowBuilderExtMacOS};
+use tao::platform::macos::WindowBuilderExtMacOS;
 
+#[cfg(feature = "dev-cli")]
 struct PendingInspect {
     report: Option<Value>,
     screenshot_path: Option<String>,
@@ -42,8 +56,8 @@ pub fn run_standalone(pak: PakArchive) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow!("embedded app.pak is missing app.toml"))?;
     let manifest: AppManifest = toml::from_str(&raw_toml)?;
     let import_map = pak
-        .get_text(LOCK_FILE)
-        .and_then(|s| serde_json::from_str::<PottoLock>(&s).ok())
+        .get_text(LOCK_FILE_NAME)
+        .and_then(|s| serde_json::from_str::<StandaloneLock>(&s).ok())
         .map(|l| l.imports)
         .unwrap_or_default();
     let app_dir = dirs::data_local_dir()
@@ -52,9 +66,117 @@ pub fn run_standalone(pak: PakArchive) -> anyhow::Result<()> {
         .join(&manifest.id);
     std::fs::create_dir_all(&app_dir)?;
     let policy = PermissionPolicy::from_config(&app_dir, &manifest.permissions)?;
-    run_event_loop(app_dir, manifest, policy, import_map, Some(Arc::new(pak)), None, false, false)
+    run_standalone_loop(app_dir, manifest, policy, import_map, Arc::new(pak))
 }
 
+fn run_standalone_loop(
+    app_dir: PathBuf,
+    manifest: AppManifest,
+    policy: PermissionPolicy,
+    import_map: BTreeMap<String, String>,
+    pak: Arc<PakArchive>,
+) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+
+    let event_loop = EventLoopBuilder::<HostEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let mut wb = WindowBuilder::new()
+        .with_title(&manifest.name)
+        .with_inner_size(LogicalSize::new(manifest.window.width, manifest.window.height))
+        .with_min_inner_size(LogicalSize::new(manifest.window.min_width, manifest.window.min_height))
+        .with_resizable(manifest.window.resizable);
+
+    #[cfg(target_os = "macos")]
+    if manifest.window.titlebar == TitlebarStyle::Overlay {
+        wb = wb
+            .with_titlebar_transparent(true)
+            .with_fullsize_content_view(true)
+            .with_title_hidden(true);
+    }
+
+    let window = wb.build(&event_loop)?;
+    let events = Arc::new(EventBus::new());
+    let shared = Arc::new(RwLock::new(SharedAppState {
+        app_dir,
+        manifest,
+        policy,
+        events,
+        pak: Some(pak),
+        import_map,
+        session_token: Uuid::new_v4().simple().to_string(),
+        reload_epoch: 1,
+        headless: false,
+    }));
+
+    let proto_state = shared.clone();
+    let ipc_proxy = proxy.clone();
+    let drop_state = shared.clone();
+    let drop_proxy = proxy.clone();
+
+    #[allow(unused_mut)]
+    let mut builder = WebViewBuilder::new()
+        .with_asynchronous_custom_protocol(PROTOCOL_SCHEME.into(), move |_id, req, resp| {
+            handle_protocol_request(proto_state.clone(), req, resp);
+        })
+        .with_ipc_handler(move |req| {
+            let _ = ipc_proxy.send_event(HostEvent::WebViewIpc { raw: req.into_body() });
+        })
+        .with_drag_drop_handler(move |ev| {
+            if let wry::DragDropEvent::Drop { paths, position } = ev {
+                if let Ok(mut guard) = drop_state.write() {
+                    guard.policy.grant_dropped_paths(&paths);
+                }
+                let path_strs: Vec<String> =
+                    paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                let payload = json!({ "paths": path_strs, "pos": [position.0, position.1] });
+                let script = format!(
+                    "window.__pottoInternal && window.__pottoInternal.dispatchDrop({payload}.paths, {payload}.pos);"
+                );
+                let _ = drop_proxy.send_event(HostEvent::EvalScript { script });
+            }
+            false
+        })
+        .with_url(format!("{}/", app_origin()));
+
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.with_https_scheme(true);
+    }
+
+    let webview = builder.build(&window)?;
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        match event {
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(HostEvent::EvalScript { script }) => {
+                let _ = webview.evaluate_script(&script);
+            }
+            Event::UserEvent(HostEvent::SetTitle { title }) => window.set_title(&title),
+            Event::UserEvent(HostEvent::Resize { width, height }) => {
+                window.set_inner_size(LogicalSize::new(width, height));
+            }
+            Event::UserEvent(HostEvent::WebViewIpc { raw }) => {
+                let Ok(msg) = serde_json::from_str::<Value>(&raw) else { return };
+                if msg.get("type").and_then(Value::as_str) == Some("sys_rpc") {
+                    let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                    let method = msg.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                    dispatch_sys_rpc(&rt, shared.clone(), proxy.clone(), id, method, params);
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
+#[cfg(feature = "dev-cli")]
 pub fn run_host(
     app_dir: PathBuf,
     socket_path: Option<PathBuf>,
@@ -69,6 +191,7 @@ pub fn run_host(
     run_event_loop(app_dir, manifest, policy, import_map, None, socket_path, headless, watch_dev)
 }
 
+#[cfg(feature = "dev-cli")]
 fn run_event_loop(
     app_dir: PathBuf,
     manifest: AppManifest,
@@ -384,6 +507,7 @@ fn run_event_loop(
     });
 }
 
+#[cfg(feature = "dev-cli")]
 fn reload_manifest_and_policy(
     app_dir: &PathBuf,
 ) -> Result<(AppManifest, PermissionPolicy, BTreeMap<String, String>), String> {
@@ -394,6 +518,7 @@ fn reload_manifest_and_policy(
     Ok((m, p, imap))
 }
 
+#[cfg(feature = "dev-cli")]
 fn update_shared(
     shared: &Arc<RwLock<SharedAppState>>,
     m: AppManifest,
@@ -408,6 +533,7 @@ fn update_shared(
     g.reload_epoch
 }
 
+#[cfg(feature = "dev-cli")]
 fn finish_inspect(item: PendingInspect) {
     let mut report = item.report.unwrap_or_else(|| json!({}));
     if let Some(obj) = report.as_object_mut() {
@@ -426,6 +552,7 @@ fn finish_inspect(item: PendingInspect) {
 /// Wraps user JS for `potto act eval-js` so bare expressions (`document.title`,
 /// `await fn()`, `{ a: 1 }`), async Promises, and multi-statement blocks (`return ...`)
 /// all evaluate cleanly without CSP-blocked `new Function`.
+#[cfg(feature = "dev-cli")]
 fn build_eval_js_script(id_json: &str, code: &str) -> Result<String, String> {
     let trimmed = code.trim();
     let body = if is_valid_js_expression(trimmed) {
@@ -445,6 +572,7 @@ fn build_eval_js_script(id_json: &str, code: &str) -> Result<String, String> {
     ))
 }
 
+#[cfg(feature = "dev-cli")]
 fn is_valid_js_expression(code: &str) -> bool {
     if code.is_empty() {
         return false;
@@ -455,7 +583,7 @@ fn is_valid_js_expression(code: &str) -> bool {
     parsed.errors.is_empty()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dev-cli"))]
 mod eval_js_tests {
     use super::*;
 

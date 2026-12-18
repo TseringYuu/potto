@@ -1,11 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+#[cfg(feature = "dev-cli")]
 use std::fs;
+#[cfg(feature = "dev-cli")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "dev-cli")]
 use thiserror::Error;
 
 pub const CURRENT_SCHEMA: u32 = 1;
 
+#[cfg(feature = "dev-cli")]
 #[derive(Debug, Error)]
 pub enum ManifestError {
     #[error("manifest not found at {0}")]
@@ -143,16 +147,19 @@ fn default_true() -> bool {
 }
 
 impl AppManifest {
+    #[cfg(feature = "dev-cli")]
     pub fn load_from_dir(dir: &Path) -> Result<Self, ManifestError> {
         Self::load_internal(dir, true)
     }
 
     /// Loads and validates `app.toml` without requiring the `entry` file to exist yet
     /// (used by `potto add` / `potto sync` before initial scaffolding).
+    #[cfg(feature = "dev-cli")]
     pub fn load_for_deps(dir: &Path) -> Result<Self, ManifestError> {
         Self::load_internal(dir, false)
     }
 
+    #[cfg(feature = "dev-cli")]
     fn load_internal(dir: &Path, require_entry_exists: bool) -> Result<Self, ManifestError> {
         let path = dir.join("app.toml");
         if !path.exists() {
@@ -167,6 +174,7 @@ impl AppManifest {
         Ok(manifest)
     }
 
+    #[cfg(feature = "dev-cli")]
     fn validate_with_options(
         &self,
         app_dir: &Path,
@@ -245,6 +253,7 @@ impl AppManifest {
             || lower.ends_with(".tsx")
     }
 
+    #[cfg(feature = "dev-cli")]
     pub fn effective_jsx_import_source(&self) -> Option<String> {
         if let Some(ref src) = self.build.jsx_import_source {
             if !src.trim().is_empty() {
@@ -258,6 +267,7 @@ impl AppManifest {
         }
     }
 
+    #[cfg(feature = "dev-cli")]
     pub fn effective_registry(&self) -> String {
         self.build
             .registry
@@ -268,6 +278,7 @@ impl AppManifest {
     }
 }
 
+#[cfg(feature = "dev-cli")]
 fn is_valid_app_id(id: &str) -> bool {
     if id.is_empty() || id.len() > 128 {
         return false;
@@ -280,7 +291,7 @@ fn is_valid_app_id(id: &str) -> bool {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dev-cli"))]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};

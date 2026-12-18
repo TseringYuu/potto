@@ -1,8 +1,12 @@
+#[cfg(feature = "dev-cli")]
 pub mod deps;
 pub mod html_inject;
+#[cfg(feature = "dev-cli")]
 pub mod import_scan;
 pub mod manifest;
 pub mod pak;
 pub mod policy;
+#[cfg(feature = "dev-cli")]
 pub mod snapshot;
+#[cfg(feature = "dev-cli")]
 pub mod transpiler;

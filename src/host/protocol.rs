@@ -1,6 +1,8 @@
+#[cfg(feature = "dev-cli")]
 use crate::core::deps::PKG_SUBDIR;
 use crate::core::html_inject::{inject_runtime_head, synthesize_js_entry_html};
 use crate::core::pak::PakArchive;
+#[cfg(feature = "dev-cli")]
 use crate::core::transpiler::{self, TranspileConfig};
 use crate::host::{app_origin, SharedAppState};
 use http::{Response, StatusCode};
@@ -8,13 +10,16 @@ use percent_encoding::percent_decode_str;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+#[cfg(feature = "dev-cli")]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use wry::http::Request;
 use wry::RequestAsyncResponder;
 
 pub const BRIDGE_JS: &str = include_str!("../../runtime-js/bridge.js");
 pub const SYS_JS: &str = include_str!("../../runtime-js/sys.js");
+#[cfg(feature = "dev-cli")]
 pub const INSPECT_JS: &str = include_str!("../../runtime-js/inspect.js");
 
 pub fn handle_protocol_request(
@@ -47,6 +52,7 @@ fn build_response(
             ok_bytes(bytes, "application/javascript; charset=utf-8", false)
         }
         "/__potto__/sys.js" => ok_bytes(SYS_JS.as_bytes().to_vec(), "application/javascript; charset=utf-8", false),
+        #[cfg(feature = "dev-cli")]
         "/__potto__/inspect.js" => ok_bytes(INSPECT_JS.as_bytes().to_vec(), "application/javascript; charset=utf-8", false),
         "/__potto__/css" => serve_css_module(state, query),
         p if p.starts_with("/__pkg__/") => serve_mirrored_pkg(state, &p["/__pkg__/".len()..]),
@@ -100,10 +106,17 @@ fn serve_mirrored_pkg(state: &Arc<RwLock<SharedAppState>>, name: &str) -> Respon
             None => err_resp(StatusCode::NOT_FOUND, "pkg missing in app.pak"),
         };
     }
-    let full = guard.app_dir.join(PKG_SUBDIR).join(name);
-    match fs::read(&full) {
-        Ok(bytes) => ok_bytes(bytes, mime_for_path(&full), true),
-        Err(e) => err_resp(StatusCode::NOT_FOUND, &format!("pkg read error: {e}")),
+    #[cfg(feature = "dev-cli")]
+    {
+        let full = guard.app_dir.join(PKG_SUBDIR).join(name);
+        match fs::read(&full) {
+            Ok(bytes) => ok_bytes(bytes, mime_for_path(&full), true),
+            Err(e) => err_resp(StatusCode::NOT_FOUND, &format!("pkg read error: {e}")),
+        }
+    }
+    #[cfg(not(feature = "dev-cli"))]
+    {
+        err_resp(StatusCode::NOT_FOUND, "pkg missing in app.pak")
     }
 }
 
@@ -146,9 +159,6 @@ fn serve_app_asset(state: &Arc<RwLock<SharedAppState>>, req_path: &str) -> Respo
     let origin = app_origin();
     let entry_norm = guard.manifest.entry.trim_start_matches("./").trim_start_matches('/');
     let req_norm = req_path.trim_start_matches('/');
-    let cfg = TranspileConfig {
-        jsx_import_source: guard.manifest.effective_jsx_import_source(),
-    };
 
     if let Some(ref pak) = guard.pak {
         return serve_from_pak(
@@ -162,42 +172,53 @@ fn serve_app_asset(state: &Arc<RwLock<SharedAppState>>, req_path: &str) -> Respo
         );
     }
 
-    if req_norm.is_empty() || req_norm == entry_norm {
-        if guard.manifest.is_js_entry() && req_norm.is_empty() {
-            let html = synthesize_js_entry_html(&guard.manifest.name, entry_norm, origin, &guard.import_map);
-            return ok_bytes(html.into_bytes(), "text/html; charset=utf-8", false);
-        }
-        let target = guard.app_dir.join(entry_norm);
-        return match fs::read_to_string(&target) {
-            Ok(raw) if !guard.manifest.is_js_entry() => {
-                let html = inject_runtime_head(&raw, origin, &guard.import_map);
-                ok_bytes(html.into_bytes(), "text/html; charset=utf-8", false)
-            }
-            Ok(raw) => serve_script_text(Path::new(entry_norm), &raw, &cfg),
-            Err(e) => err_resp(StatusCode::NOT_FOUND, &format!("entry missing: {e}")),
-        };
+    #[cfg(not(feature = "dev-cli"))]
+    {
+        err_resp(StatusCode::NOT_FOUND, "standalone runtime requires app.pak")
     }
 
-    let rel = Path::new(req_norm);
-    if rel.is_absolute() || rel.components().any(|c| matches!(c, Component::ParentDir)) {
-        return err_resp(StatusCode::FORBIDDEN, "path traversal denied");
-    }
-    let full = guard.app_dir.join(rel);
-    let Ok(canon) = full.canonicalize() else {
-        return err_resp(StatusCode::NOT_FOUND, "not found");
-    };
-    if !canon.starts_with(guard.policy.app_root()) {
-        return err_resp(StatusCode::FORBIDDEN, "outside app root");
-    }
-    if transpiler::is_script_path(&canon) {
-        return match fs::read_to_string(&canon) {
-            Ok(raw) => serve_script_text(rel, &raw, &cfg),
-            Err(e) => err_resp(StatusCode::NOT_FOUND, &format!("read error: {e}")),
+    #[cfg(feature = "dev-cli")]
+    {
+        let cfg = TranspileConfig {
+            jsx_import_source: guard.manifest.effective_jsx_import_source(),
         };
-    }
-    match fs::read(&canon) {
-        Ok(bytes) => ok_bytes(bytes, mime_for_path(&canon), false),
-        Err(e) => err_resp(StatusCode::NOT_FOUND, &format!("read error: {e}")),
+        if req_norm.is_empty() || req_norm == entry_norm {
+            if guard.manifest.is_js_entry() && req_norm.is_empty() {
+                let html = synthesize_js_entry_html(&guard.manifest.name, entry_norm, origin, &guard.import_map);
+                return ok_bytes(html.into_bytes(), "text/html; charset=utf-8", false);
+            }
+            let target = guard.app_dir.join(entry_norm);
+            return match fs::read_to_string(&target) {
+                Ok(raw) if !guard.manifest.is_js_entry() => {
+                    let html = inject_runtime_head(&raw, origin, &guard.import_map);
+                    ok_bytes(html.into_bytes(), "text/html; charset=utf-8", false)
+                }
+                Ok(raw) => serve_script_text(Path::new(entry_norm), &raw, &cfg),
+                Err(e) => err_resp(StatusCode::NOT_FOUND, &format!("entry missing: {e}")),
+            };
+        }
+
+        let rel = Path::new(req_norm);
+        if rel.is_absolute() || rel.components().any(|c| matches!(c, Component::ParentDir)) {
+            return err_resp(StatusCode::FORBIDDEN, "path traversal denied");
+        }
+        let full = guard.app_dir.join(rel);
+        let Ok(canon) = full.canonicalize() else {
+            return err_resp(StatusCode::NOT_FOUND, "not found");
+        };
+        if !canon.starts_with(guard.policy.app_root()) {
+            return err_resp(StatusCode::FORBIDDEN, "outside app root");
+        }
+        if transpiler::is_script_path(&canon) {
+            return match fs::read_to_string(&canon) {
+                Ok(raw) => serve_script_text(rel, &raw, &cfg),
+                Err(e) => err_resp(StatusCode::NOT_FOUND, &format!("read error: {e}")),
+            };
+        }
+        match fs::read(&canon) {
+            Ok(bytes) => ok_bytes(bytes, mime_for_path(&canon), false),
+            Err(e) => err_resp(StatusCode::NOT_FOUND, &format!("read error: {e}")),
+        }
     }
 }
 
@@ -230,6 +251,7 @@ fn serve_from_pak(
     }
 }
 
+#[cfg(feature = "dev-cli")]
 fn serve_script_text(
     rel_path: &Path,
     raw: &str,

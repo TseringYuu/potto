@@ -1,15 +1,19 @@
 use crate::host::SharedAppState;
 use crate::sys::{required_str, SysResult};
+#[cfg(feature = "net-reqwest")]
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+#[cfg(feature = "net-reqwest")]
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::sync::{Arc, RwLock};
+#[cfg(feature = "net-reqwest")]
 use std::time::Duration;
 use url::Url;
 
 const DEFAULT_TIMEOUT_MS: u64 = 20_000;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
+#[cfg(feature = "net-reqwest")]
 pub async fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &Value) -> SysResult {
     if method != "net.fetch" {
         return Err(("UNKNOWN_METHOD", format!("unknown net method '{method}'")));
@@ -111,4 +115,163 @@ pub async fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &
         "headers": resp_headers,
         "body": body,
     }))
+}
+
+/// Zero-bloat standalone runtime HTTP bridge using system `curl` with manual redirect loop
+/// so every hop is re-validated against `PermissionPolicy::check_net_host` (no rustls bloat).
+#[cfg(not(feature = "net-reqwest"))]
+pub async fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &Value) -> SysResult {
+    if method != "net.fetch" {
+        return Err(("UNKNOWN_METHOD", format!("unknown net method '{method}'")));
+    }
+    let raw_url = required_str(params, "url")?;
+    let mut current_url = Url::parse(raw_url)
+        .map_err(|e| ("INVALID_PARAMS", format!("invalid URL '{raw_url}': {e}")))?;
+
+    let policy = {
+        let guard = state
+            .read()
+            .map_err(|_| ("INTERNAL", "state lock poisoned".into()))?;
+        guard.policy.clone()
+    };
+
+    let http_method = params
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
+    if !http_method.chars().all(|c| c.is_ascii_uppercase()) || http_method.is_empty() {
+        return Err(("INVALID_PARAMS", format!("invalid HTTP method '{http_method}'")));
+    }
+
+    let timeout_secs = (params
+        .get("timeoutMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_TIMEOUT_MS)
+        .clamp(500, 60_000) as f64)
+        / 1000.0;
+
+    let mut header_args: Vec<String> = Vec::new();
+    if let Some(obj) = params.get("headers").and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Some(val_str) = v.as_str() {
+                if k.contains('\r') || k.contains('\n') || val_str.contains('\r') || val_str.contains('\n') {
+                    return Err(("INVALID_PARAMS", "header contains CRLF".into()));
+                }
+                header_args.push(format!("{k}: {val_str}"));
+            }
+        }
+    }
+    let req_body = params.get("body").and_then(Value::as_str).map(String::from);
+
+    let curl_bin = if cfg!(target_os = "macos") { "/usr/bin/curl" } else { "curl" };
+    let mut method_now = http_method;
+    let mut body_now = req_body;
+
+    for hop in 0..=8 {
+        if !matches!(current_url.scheme(), "http" | "https") {
+            return Err(("PERMISSION_DENIED", "only http/https schemes are allowed".into()));
+        }
+        let host = current_url
+            .host_str()
+            .ok_or(("INVALID_PARAMS", "URL missing host".into()))?;
+        policy
+            .check_net_host(host)
+            .map_err(|e| ("PERMISSION_DENIED", e.to_string()))?;
+
+        let mut cmd = tokio::process::Command::new(curl_bin);
+        cmd.args(["--silent", "--show-error", "--include", "--max-redirs", "0"])
+            .args(["--max-time", &format!("{timeout_secs:.2}")])
+            .args(["-X", &method_now]);
+        for h in &header_args {
+            cmd.args(["-H", h]);
+        }
+        if let Some(ref b) = body_now {
+            cmd.args(["--data-raw", b]);
+        }
+        cmd.arg("--").arg(current_url.as_str());
+
+        let out = cmd
+            .output()
+            .await
+            .map_err(|e| ("NET_ERROR", format!("failed to run system curl: {e}")))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(("NET_ERROR", if err.is_empty() { "HTTP request failed".into() } else { err }));
+        }
+
+        let (status, resp_headers, body_bytes) = parse_http_response(&out.stdout)?;
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop == 8 {
+                return Err(("NET_ERROR", "too many redirects".into()));
+            }
+            if let Some(loc) = resp_headers.get("location").and_then(Value::as_str) {
+                current_url = current_url
+                    .join(loc)
+                    .map_err(|e| ("NET_ERROR", format!("invalid redirect '{loc}': {e}")))?;
+                if matches!(status, 301 | 302 | 303) {
+                    method_now = "GET".into();
+                    body_now = None;
+                }
+                continue;
+            }
+        }
+        if body_bytes.len() > MAX_BODY_BYTES {
+            return Err(("TOO_LARGE", "response body exceeds 8MB limit".into()));
+        }
+        return Ok(json!({
+            "status": status,
+            "ok": (200..300).contains(&status),
+            "url": current_url.to_string(),
+            "headers": resp_headers,
+            "body": String::from_utf8_lossy(body_bytes),
+        }));
+    }
+    Err(("NET_ERROR", "too many redirects".into()))
+}
+
+#[cfg(not(feature = "net-reqwest"))]
+fn parse_http_response(raw: &[u8]) -> Result<(u16, serde_json::Map<String, Value>, &[u8]), (&'static str, String)> {
+    let mut slice = raw;
+    loop {
+        let sep = slice
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or(("NET_ERROR", "malformed HTTP response".into()))?;
+        let head = String::from_utf8_lossy(&slice[..sep]);
+        let rest = &slice[sep + 4..];
+        let mut lines = head.lines();
+        let status_line = lines.next().unwrap_or("");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if status == 100 || status_line.to_ascii_uppercase().contains("CONNECTION ESTABLISHED") {
+            slice = rest;
+            continue;
+        }
+        let mut headers = serde_json::Map::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), Value::String(v.trim().to_string()));
+            }
+        }
+        return Ok((status, headers, rest));
+    }
+}
+
+#[cfg(all(test, not(feature = "net-reqwest")))]
+mod standalone_net_tests {
+    use super::*;
+
+    #[test]
+    fn parses_http_response_and_skips_100_continue() {
+        let raw = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200 \r\nContent-Type: application/json\r\nX-Test: ok\r\n\r\n{\"hi\":1}";
+        let (status, headers, body) = parse_http_response(raw).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(headers["content-type"], "application/json");
+        assert_eq!(headers["x-test"], "ok");
+        assert_eq!(body, b"{\"hi\":1}");
+    }
 }

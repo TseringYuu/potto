@@ -1,6 +1,6 @@
 use crate::core::manifest::AppManifest;
 use crate::core::pak::{append_pak_trailer, pack_directory};
-use crate::pack::{sanitize_bundle_name, PackOptions};
+use crate::pack::{resolve_runtime_bin, sanitize_bundle_name, PackOptions};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::fs;
@@ -9,14 +9,13 @@ use std::time::Instant;
 
 pub fn pack_windows(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> Result<Value> {
     let started = Instant::now();
-    let stub_path = match &opts.runtime_bin {
-        Some(p) => p.clone(),
-        None if cfg!(target_os = "windows") => {
-            std::env::current_exe().context("failed to locate current potto.exe")?
-        }
+    let (stub_path, runtime_flavor) = match &opts.runtime_bin {
+        Some(p) => (p.clone(), "custom"),
+        None if cfg!(target_os = "windows") => resolve_runtime_bin(None, "potto-runtime.exe")
+            .context("failed to locate current potto.exe")?,
         None => {
             bail!(
-                "cross-packing for Windows requires --runtime <path/to/potto-windows.exe>"
+                "cross-packing for Windows requires --runtime <path/to/potto-runtime.exe>"
             )
         }
     };
@@ -38,6 +37,8 @@ pub fn pack_windows(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) 
         "output": out_path.to_string_lossy(),
         "duration_ms": started.elapsed().as_millis(),
         "exe_bytes": combined.len(),
+        "runtime_flavor": runtime_flavor,
+        "runtime_bytes": stub_bytes.len(),
         "pak_bytes": pak_bytes.len(),
         "pak_sha256": pak_sha256,
         "files_packed": file_count,

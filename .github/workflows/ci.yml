@@ -16,9 +16,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Run unit tests
-        run: cargo test --verbose
-      - name: Build release binary
-        run: cargo build --release
-      - name: Verify binary size
+        run: cargo test --bin potto --verbose
+      - name: Build release CLI
+        run: cargo build --release --bin potto
+      - name: Build ultra-lean standalone runtime stub
         shell: bash
-        run: ls -lh target/release/potto*
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            cargo build --release --no-default-features --bin potto-runtime
+          else
+            cargo build --release --no-default-features --features sqlite-bundled --bin potto-runtime
+          fi
+      - name: Verify binary sizes
+        shell: bash
+        run: ls -lh target/release/potto target/release/potto-runtime* 2>/dev/null || ls -lh target/release/potto*
