@@ -35,6 +35,18 @@
 
 ---
 
+## 快速开始
+
+向你的 AI Agent 直接输入以下内容：
+
+```text
+使用 potto「https://github.com/TseringYuu/potto」构建一个 Hello World 应用
+```
+
+如果你的 AI 服务足够快，你甚至可以在**数秒内**完成。
+
+---
+
 ## 安装方式
 
 ### 1. 一键安装二进制 + Agent Skills（推荐，零 Node.js）
@@ -89,7 +101,7 @@ npx skills add TseringYuu/potto
 
 ---
 
-## 快速上手
+## 常用命令
 
 ```bash
 # 1. 添加 npm ESM 依赖（零 Node.js，离线镜像至 .potto/pkg + potto.lock）

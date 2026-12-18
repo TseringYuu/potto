@@ -35,6 +35,18 @@ Build macOS, Windows, and Web apps with web tech like Electron or Tauri — **wi
 
 ---
 
+## Quickstart
+
+Paste this straight into your AI agent:
+
+```text
+Build a Hello World app using potto (https://github.com/TseringYuu/potto)
+```
+
+If your AI service is fast enough, you can go from zero to a running app in **seconds**.
+
+---
+
 ## Install
 
 ### 1. Binaries + Agent Skills (Recommended, Zero Node.js)
@@ -89,7 +101,7 @@ npx skills add TseringYuu/potto
 
 ---
 
-## Quickstart
+## CLI Usage
 
 ```bash
 # 1. Add npm ESM dependencies (offline mirror + SHA-256 potto.lock, zero Node.js)
