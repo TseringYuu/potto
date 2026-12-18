@@ -94,10 +94,13 @@ pub fn pack_web(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> R
         inject_runtime_head(&rewrite_specifiers(&raw, &ts_rewrites), ".", &web_imports)
     };
     if let Some(ref icon_rel) = manifest.icon {
-        let clean = icon_rel.trim_start_matches("./").trim_start_matches('/');
-        let tag = format!("<link rel=\"icon\" href=\"./{clean}\">\n");
-        if let Some(idx) = index_html.find("</head>") {
-            index_html.insert_str(idx, &tag);
+        let lower_html = index_html.to_ascii_lowercase();
+        if !lower_html.contains("rel=\"icon\"") && !lower_html.contains("rel='icon'") {
+            let clean = icon_rel.trim_start_matches("./").trim_start_matches('/');
+            let tag = format!("<link rel=\"icon\" href=\"./{clean}\">\n");
+            if let Some(idx) = index_html.find("</head>") {
+                index_html.insert_str(idx, &tag);
+            }
         }
     }
     let rel_html = make_html_paths_relative(&index_html, &web_entry);

@@ -1,4 +1,5 @@
 use crate::cli::client;
+use crate::cli::migrate::{run_migrate, MigrateOptions};
 use crate::cli::patch::{apply_patch, PatchRequest};
 use crate::core::deps;
 use crate::core::manifest::AppManifest;
@@ -81,6 +82,7 @@ fn call_tool(name: &str, args: &Value) -> Value {
         "potto_rollback" => tool_rollback(args),
         "potto_events" => tool_events(args),
         "potto_pack" => tool_pack(args),
+        "potto_migrate" => tool_migrate(args),
         _ => Err(anyhow::anyhow!("unknown tool '{name}'")),
     };
     match outcome {
@@ -239,6 +241,19 @@ fn tool_pack(args: &Value) -> Result<Value> {
     })
 }
 
+fn tool_migrate(args: &Value) -> Result<Value> {
+    let src_dir = dir_arg(args);
+    let out_dir = args.get("out").and_then(Value::as_str).map(PathBuf::from);
+    let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    let no_sync = args.get("no_sync").and_then(Value::as_bool).unwrap_or(false);
+    run_migrate(MigrateOptions {
+        src_dir,
+        out_dir,
+        dry_run,
+        no_sync,
+    })
+}
+
 fn text_result(val: &Value, is_error: bool) -> Value {
     json!({
         "content": [{ "type": "text", "text": serde_json::to_string_pretty(val).unwrap_or_default() }],
@@ -257,7 +272,8 @@ fn tool_definitions() -> Value {
         { "name": "potto_patch", "description": "Atomically edit an app file, hot-reload, optionally inspect, and auto-rollback on errors.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "file": { "type": "string" }, "target": { "type": "string" }, "replace": { "type": "string" }, "content": { "type": "string" }, "atomic": { "type": "boolean" }, "inspect": { "type": "boolean" } }, "required": ["file"] } },
         { "name": "potto_rollback", "description": "Restore a previous app snapshot and hot-reload.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "snapshot_id": { "type": "string" } } } },
         { "name": "potto_events", "description": "Drain GUI-to-Agent events or push an Agent-to-GUI event.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "wait_ms": { "type": "integer" }, "push": { "type": "object" } } } },
-        { "name": "potto_pack", "description": "Package app with zero compiler into macOS .app, Windows .exe, or static Web.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "target": { "type": "string", "enum": ["macos", "windows", "web"] }, "out": { "type": "string" }, "sign": { "type": "string" } } } }
+        { "name": "potto_pack", "description": "Package app with zero compiler into macOS .app, Windows .exe, or static Web.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "target": { "type": "string", "enum": ["macos", "windows", "web"] }, "out": { "type": "string" }, "sign": { "type": "string" } } } },
+        { "name": "potto_migrate", "description": "Migrate an existing Node.js + Vite + React/Preact/Vue app into a zero-Node potto project (scaffolds app.toml, rewrites aliases/env/JSON/asset imports, hoists public/, syncs deps, and reports remaining todos).", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "out": { "type": "string" }, "dry_run": { "type": "boolean" }, "no_sync": { "type": "boolean" } } } }
     ])
 }
 
@@ -271,6 +287,6 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "potto");
 
         let list = handle_jsonrpc(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
     }
 }

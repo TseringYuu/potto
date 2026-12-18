@@ -1,6 +1,6 @@
 [package]
 name = "potto"
-version = "0.3.0-beta.2"
+version = "0.3.0-beta.3"
 edition = "2021"
 description = "Zero-Node, content-agnostic Agent-Native desktop app runtime and builder"
 license = "MIT"

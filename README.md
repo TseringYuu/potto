@@ -34,6 +34,9 @@ cargo build --release --no-default-features --bin potto-runtime
 ./target/release/potto patch examples/minimal --file index.html \
   --target "Potto M1 Kernel Alive" --replace "Potto v0.1 Ready" --atomic --inspect --json
 
+# Migrate an existing Node.js + Vite + React app into zero-Node potto
+./target/release/potto migrate ./my-vite-app --out ./my-potto-app --json
+
 # Zero-compiler packaging (macOS .app ~1.25 MB, Windows .exe PE overlay, static Web)
 ./target/release/potto pack examples/data-studio --target macos -o dist --json
 ./target/release/potto pack examples/minimal --target web -o dist --json
@@ -110,6 +113,7 @@ import { env, fs, db, exec, dialog, clipboard, net, win, drop, events } from "po
 | `potto rollback [dir]` | `potto_rollback` | Restore a previous snapshot and reload |
 | `potto events [dir]` | `potto_events` | Drain GUI → Agent events or push Agent → GUI events |
 | `potto pack [dir]` | `potto_pack` | Zero-compiler bundle to `macos` `.app` (`~1.25 MB` stub + `.icns`), `windows` `.exe`, or static `web` (CSS shims + browser bridge) |
+| `potto migrate [src]` | `potto_migrate` | Migrate a Node.js + Vite + React/Preact/Vue app into zero-Node `potto` (auto-rewrites aliases, `.env`, `.json`, asset URLs, `public/`, generates `app.toml`, and emits structured `todos[]`; pairs with `.agents/skills/potto-migrate/SKILL.md`) |
 | `potto serve [dir]` | — | Zero-Node local HTTP/1.1 static Web preview server |
 | `potto dev [dir]` | — | Visible native window with automatic file-change hot-reload |
 | `potto mcp` | — | JSON-RPC 2.0 MCP server over stdio |

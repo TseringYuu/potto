@@ -1,5 +1,6 @@
 pub mod client;
 pub mod mcp;
+pub mod migrate;
 pub mod patch;
 pub mod serve;
 
@@ -39,6 +40,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
         "events" => cmd_events(rest),
         "pack" => cmd_pack(rest),
         "serve" => cmd_serve(rest),
+        "migrate" => cmd_migrate(rest),
         "mcp" => mcp::serve_stdio(),
         "dev" => cmd_dev(rest),
         "stop" => cmd_stop(rest),
@@ -306,6 +308,38 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     serve::run_serve(dir, host, port, json_mode)
 }
 
+fn cmd_migrate(args: &[String]) -> Result<()> {
+    let (mut src_dir, mut out_dir, mut dry_run, mut no_sync, mut json_mode, mut src_set) =
+        (PathBuf::from("."), None, false, false, false, false);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" | "-o" => {
+                i += 1;
+                out_dir = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--out needs path"))?));
+            }
+            "--dry-run" => dry_run = true,
+            "--no-sync" => no_sync = true,
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => bail!("unknown flag '{s}' for migrate"),
+            s if !src_set => {
+                src_dir = PathBuf::from(s);
+                src_set = true;
+            }
+            s => bail!("unexpected argument '{s}'"),
+        }
+        i += 1;
+    }
+    let report = migrate::run_migrate(migrate::MigrateOptions {
+        src_dir,
+        out_dir,
+        dry_run,
+        no_sync,
+    })?;
+    emit(&report, json_mode);
+    Ok(())
+}
+
 fn cmd_stop(args: &[String]) -> Result<()> {
     let (dir, json_mode) = parse_dir_and_json(args)?;
     let stopped = client::send_if_running(&dir, SessionCommand::Stop)?.is_some();
@@ -364,6 +398,7 @@ USAGE:
   potto events   [dir] [--wait-ms <ms> | --push <json>] [--json]
   potto pack     [dir] --target <macos|windows|web> [-o <dir>] [--sign <id>] [--json]
   potto serve    [dir] [--port <4173>] [--host <127.0.0.1>] [--json]
+  potto migrate  [src-dir] [--out <dst-dir>] [--dry-run] [--no-sync] [--json]
   potto mcp
   potto dev      [dir]
   potto stop     [dir] [--json]",
