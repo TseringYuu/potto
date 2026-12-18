@@ -34,9 +34,10 @@ cargo build --release --no-default-features --bin potto-runtime
 ./target/release/potto patch examples/minimal --file index.html \
   --target "Potto M1 Kernel Alive" --replace "Potto v0.1 Ready" --atomic --inspect --json
 
-# Zero-compiler packaging
+# Zero-compiler packaging (macOS .app ~1.25 MB, Windows .exe PE overlay, static Web)
 ./target/release/potto pack examples/data-studio --target macos -o dist --json
 ./target/release/potto pack examples/minimal --target web -o dist --json
+./target/release/potto serve examples/minimal --port 4173
 
 # Start stdio MCP server for Claude Code / Codex / Pi / Antigravity
 ./target/release/potto mcp
@@ -52,6 +53,7 @@ id = "dev.example.notes"
 name = "Quick Notes"
 version = "0.1.0"
 entry = "index.html"
+icon = "icon.png"           # optional: auto-converted to .icns on macOS & <link rel="icon"> on Web
 
 [window]
 width = 960
@@ -78,7 +80,8 @@ events = true         # bidirectional GUI <-> Agent event bus
 Inside your JS/ESM, import `potto:sys` (or read `window.potto`). All methods return Promises:
 
 ```js
-import { fs, db, exec, dialog, clipboard, net, win, drop, events } from "potto:sys";
+import { env, fs, db, exec, dialog, clipboard, net, win, drop, events } from "potto:sys";
+// env === "desktop" (macOS / Windows) | "web" (static browser export with graceful fallbacks)
 ```
 
 | Module | Methods (permission gated by `app.toml [permissions]`) |
@@ -102,11 +105,12 @@ import { fs, db, exec, dialog, clipboard, net, win, drop, events } from "potto:s
 | `potto check [dir]` | `potto_check` | Validate `app.toml` schema, permissions, and JS/JSX/TS/TSX syntax |
 | `potto eval [dir]` | `potto_eval` | Snapshot + hot-reload in persistent non-focus-stealing session (native-clock 60 FPS `rAF` + WebGL active in headless mode) |
 | `potto inspect [dir]` | `potto_inspect` | Shadow-piercing DOM/ARIA/geometry audit + native GPU PNG screenshot |
-| `potto act --dir <d> ...` | `potto_act` | `click <sel>`, `type <sel> <txt>`, `key <key\|chord> [--hold-ms <ms>]` *(e.g. `key "w+Shift+a" --hold-ms 800`)*, `scroll <dx> <dy>`, `resize <w> <h>`, `eval-js <expr-or-async-block>` (auto-returns expressions & awaits Promises under `{ ok, value }`) |
+| `potto act --dir <d> ...` | `potto_act` | `click <sel>`, `type <sel> <txt>`, `key <key\|chord> [--hold-ms <ms>]`, `mock-dialog <path\|--cancel>`, `scroll <dx> <dy>`, `resize <w> <h>`, `eval-js <expr-or-async-block>` |
 | `potto patch [dir] ...` | `potto_patch` | Atomic file edit + eval/inspect + auto-rollback on error |
 | `potto rollback [dir]` | `potto_rollback` | Restore a previous snapshot and reload |
 | `potto events [dir]` | `potto_events` | Drain GUI → Agent events or push Agent → GUI events |
-| `potto pack [dir]` | `potto_pack` | Zero-compiler bundle to `macos` `.app`, `windows` `.exe`, or `web` |
+| `potto pack [dir]` | `potto_pack` | Zero-compiler bundle to `macos` `.app` (`~1.25 MB` stub + `.icns`), `windows` `.exe`, or static `web` (CSS shims + browser bridge) |
+| `potto serve [dir]` | — | Zero-Node local HTTP/1.1 static Web preview server |
 | `potto dev [dir]` | — | Visible native window with automatic file-change hot-reload |
 | `potto mcp` | — | JSON-RPC 2.0 MCP server over stdio |
 

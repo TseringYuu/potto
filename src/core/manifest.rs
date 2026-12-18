@@ -37,6 +37,8 @@ pub struct AppManifest {
     #[serde(default = "default_entry")]
     pub entry: String,
     #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
     pub window: WindowConfig,
     #[serde(default)]
     pub build: BuildConfig,
@@ -223,6 +225,27 @@ impl AppManifest {
                 self.entry,
                 app_dir.display()
             )));
+        }
+        if let Some(ref icon_rel) = self.icon {
+            let icon_path = Path::new(icon_rel);
+            if icon_rel.trim().is_empty()
+                || icon_path.is_absolute()
+                || icon_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(ManifestError::Validation(format!(
+                    "icon '{}' must be a safe relative path inside the app directory",
+                    icon_rel
+                )));
+            }
+            if require_entry_exists && !app_dir.join(icon_path).is_file() {
+                return Err(ManifestError::Validation(format!(
+                    "icon file '{}' does not exist in {}",
+                    icon_rel,
+                    app_dir.display()
+                )));
+            }
         }
         for bin in &self.permissions.exec {
             if bin.trim().is_empty() || bin.contains('/') || bin.contains('\\') || bin.contains(' ') {

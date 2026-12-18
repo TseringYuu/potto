@@ -17,9 +17,13 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 #[cfg(feature = "dev-cli")]
+use std::collections::VecDeque;
+#[cfg(feature = "dev-cli")]
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(feature = "dev-cli")]
+use std::sync::Mutex;
 #[cfg(feature = "dev-cli")]
 use tokio::sync::oneshot;
 
@@ -122,4 +126,6 @@ pub struct SharedAppState {
     #[allow(dead_code)]
     pub reload_epoch: u64,
     pub headless: bool,
+    #[cfg(feature = "dev-cli")]
+    pub mock_dialogs: Arc<Mutex<VecDeque<Option<PathBuf>>>>,
 }

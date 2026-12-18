@@ -180,6 +180,7 @@
   }
 
   const sysApi = Object.freeze({
+    env: "desktop",
     fs: Object.freeze({
       readText: (path) => rpc("fs.readText", { path }),
       readBytes: (path) => rpc("fs.readBytes", { path }),

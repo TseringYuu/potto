@@ -44,9 +44,10 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
     }
 
     fs::write(res_dir.join("app.pak"), &pak_bytes)?;
+    let icon_embedded = embed_macos_icon(app_dir, manifest, &res_dir)?;
     fs::write(
         contents_dir.join("Info.plist"),
-        render_info_plist(manifest, &exec_name),
+        render_info_plist(manifest, &exec_name, icon_embedded),
     )?;
 
     let sign_identity = opts.sign_identity.as_deref().unwrap_or("-");
@@ -86,6 +87,7 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
         "pak_bytes": pak_bytes.len(),
         "pak_sha256": pak_sha256,
         "files_packed": file_count,
+        "icon_embedded": icon_embedded,
         "signed": signed,
         "sign_identity": sign_identity,
         "sign_verified": sign_verified,
@@ -93,11 +95,82 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
     }))
 }
 
-fn render_info_plist(manifest: &AppManifest, exec_name: &str) -> String {
+fn embed_macos_icon(app_dir: &Path, manifest: &AppManifest, res_dir: &Path) -> Result<bool> {
+    let Some(ref icon_rel) = manifest.icon else {
+        return Ok(false);
+    };
+    let src = app_dir.join(icon_rel);
+    if !src.is_file() {
+        return Ok(false);
+    }
+    let dst_icns = res_dir.join("AppIcon.icns");
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "icns" {
+        fs::copy(&src, &dst_icns)?;
+        return Ok(true);
+    }
+    if cfg!(target_os = "macos") {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "potto-icon-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let iconset = tmp_root.join("AppIcon.iconset");
+        fs::create_dir_all(&iconset)?;
+        let sizes = [
+            ("icon_16x16.png", 16),
+            ("icon_16x16@2x.png", 32),
+            ("icon_32x32.png", 32),
+            ("icon_32x32@2x.png", 64),
+            ("icon_128x128.png", 128),
+            ("icon_128x128@2x.png", 256),
+            ("icon_256x256.png", 256),
+            ("icon_256x256@2x.png", 512),
+            ("icon_512x512.png", 512),
+            ("icon_512x512@2x.png", 1024),
+        ];
+        let mut sips_ok = true;
+        for (fname, px) in sizes {
+            let out = Command::new("/usr/bin/sips")
+                .args(["-s", "format", "png", "-z", &px.to_string(), &px.to_string()])
+                .arg(&src)
+                .arg("--out")
+                .arg(iconset.join(fname))
+                .output();
+            if !out.map(|o| o.status.success()).unwrap_or(false) {
+                sips_ok = false;
+                break;
+            }
+        }
+        let converted = sips_ok
+            && Command::new("/usr/bin/iconutil")
+                .args(["-c", "icns"])
+                .arg(&iconset)
+                .arg("-o")
+                .arg(&dst_icns)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+        let _ = fs::remove_dir_all(&tmp_root);
+        return Ok(converted && dst_icns.is_file());
+    }
+    Ok(false)
+}
+
+fn render_info_plist(manifest: &AppManifest, exec_name: &str, has_icon: bool) -> String {
     let name = escape_xml(&manifest.name);
     let id = escape_xml(&manifest.id);
     let version = escape_xml(&manifest.version);
     let exec = escape_xml(exec_name);
+    let icon_entry = if has_icon {
+        "  <key>CFBundleIconFile</key>\n  <string>AppIcon</string>\n"
+    } else {
+        ""
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -109,7 +182,7 @@ fn render_info_plist(manifest: &AppManifest, exec_name: &str) -> String {
   <string>{name}</string>
   <key>CFBundleExecutable</key>
   <string>{exec}</string>
-  <key>CFBundleIdentifier</key>
+{icon_entry}  <key>CFBundleIdentifier</key>
   <string>{id}</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>

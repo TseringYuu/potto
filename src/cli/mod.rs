@@ -1,6 +1,7 @@
 pub mod client;
 pub mod mcp;
 pub mod patch;
+pub mod serve;
 
 use crate::cli::patch::{apply_patch, PatchRequest};
 use crate::core::deps;
@@ -37,6 +38,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
         "rollback" => cmd_rollback(rest),
         "events" => cmd_events(rest),
         "pack" => cmd_pack(rest),
+        "serve" => cmd_serve(rest),
         "mcp" => mcp::serve_stdio(),
         "dev" => cmd_dev(rest),
         "stop" => cmd_stop(rest),
@@ -156,30 +158,39 @@ fn cmd_inspect(args: &[String]) -> Result<()> {
 }
 
 fn cmd_act(args: &[String]) -> Result<()> {
-    let (mut dir, mut json_mode, mut hold_ms, mut pos, mut i) =
-        (PathBuf::from("."), false, 0u64, Vec::new(), 0);
+    let (mut dir, mut json_mode, mut hold_ms, mut cancel_dialog, mut pos, mut i) =
+        (PathBuf::from("."), false, 0u64, false, Vec::new(), 0);
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "USAGE:\n  potto act [--dir <dir>] click <@ref|css> [--json]\n  potto act [--dir <dir>] type <@ref|css> <text> [--json]\n  potto act [--dir <dir>] key <key> [target] [--hold-ms <ms>] [--json]\n  potto act [--dir <dir>] scroll <dx> <dy> [target] [--json]\n  potto act [--dir <dir>] resize <w> <h> [--json]\n  potto act [--dir <dir>] eval-js <expr-or-async-body> [--json]"
+                    "USAGE:\n  potto act [--dir <dir>] click <@ref|css> [--json]\n  potto act [--dir <dir>] type <@ref|css> <text> [--json]\n  potto act [--dir <dir>] key <key|chord> [target] [--hold-ms <ms>] [--json]\n  potto act [--dir <dir>] scroll <dx> <dy> [target] [--json]\n  potto act [--dir <dir>] resize <w> <h> [--json]\n  potto act [--dir <dir>] mock-dialog (<path> | --cancel) [--json]\n  potto act [--dir <dir>] eval-js <expr-or-async-body> [--json]"
                 );
                 return Ok(());
             }
             "--dir" => { i += 1; dir = PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--dir needs path"))?); }
             "--hold-ms" => { i += 1; hold_ms = args.get(i).ok_or_else(|| anyhow!("--hold-ms needs integer"))?.parse()?; }
+            "--cancel" => cancel_dialog = true,
             "--json" => json_mode = true,
             s => pos.push(s.to_string()),
         }
         i += 1;
     }
-    if pos.is_empty() { bail!("usage: potto act [--dir <dir>] <click|type|key|scroll|resize|eval-js> ..."); }
+    if pos.is_empty() { bail!("usage: potto act [--dir <dir>] <click|type|key|scroll|resize|mock-dialog|eval-js> ..."); }
     let action = match pos[0].as_str() {
         "click" => json!({ "op": "click", "target": pos.get(1).ok_or_else(|| anyhow!("click needs target"))? }),
         "type" => json!({ "op": "type", "target": pos.get(1).ok_or_else(|| anyhow!("type needs target"))?, "text": pos.get(2).ok_or_else(|| anyhow!("type needs text"))? }),
         "key" => json!({ "op": "key", "key": pos.get(1).ok_or_else(|| anyhow!("key needs key"))?, "target": pos.get(2), "hold_ms": hold_ms }),
         "scroll" => json!({ "op": "scroll", "dx": pos.get(1).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0), "dy": pos.get(2).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0), "target": pos.get(3) }),
         "resize" => json!({ "op": "resize", "width": pos.get(1).ok_or_else(|| anyhow!("resize needs w"))?.parse::<u32>()?, "height": pos.get(2).ok_or_else(|| anyhow!("resize needs h"))?.parse::<u32>()? }),
+        "mock-dialog" => {
+            if cancel_dialog {
+                json!({ "op": "mock_dialog", "path": Value::Null })
+            } else {
+                let p = pos.get(1).ok_or_else(|| anyhow!("mock-dialog needs <path> or --cancel"))?;
+                json!({ "op": "mock_dialog", "path": p })
+            }
+        }
         "eval-js" => json!({ "op": "eval_js", "code": pos.get(1).ok_or_else(|| anyhow!("eval-js needs code"))? }),
         other => bail!("unsupported act op '{other}'"),
     };
@@ -278,6 +289,23 @@ fn cmd_pack(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn cmd_serve(args: &[String]) -> Result<()> {
+    let (mut dir, mut host, mut port, mut json_mode, mut dir_set, mut i) =
+        (PathBuf::from("."), String::from("127.0.0.1"), 4173u16, false, false, 0);
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host" => { i += 1; host = args.get(i).ok_or_else(|| anyhow!("--host needs value"))?.clone(); }
+            "--port" | "-p" => { i += 1; port = args.get(i).ok_or_else(|| anyhow!("--port needs integer"))?.parse()?; }
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => bail!("unknown flag '{s}' for serve"),
+            s if !dir_set => { dir = PathBuf::from(s); dir_set = true; }
+            s => bail!("unexpected argument '{s}'"),
+        }
+        i += 1;
+    }
+    serve::run_serve(dir, host, port, json_mode)
+}
+
 fn cmd_stop(args: &[String]) -> Result<()> {
     let (dir, json_mode) = parse_dir_and_json(args)?;
     let stopped = client::send_if_running(&dir, SessionCommand::Stop)?.is_some();
@@ -330,11 +358,12 @@ USAGE:
   potto check    [dir] [--json]
   potto eval     [dir] [--headless|--visible] [--json]
   potto inspect  [dir] [--screenshot <png>] [--json]
-  potto act      [--dir <dir>] <click|type|key|scroll|resize|eval-js> ... [--json]
+  potto act      [--dir <dir>] <click|type|key|scroll|resize|mock-dialog|eval-js> ... [--json]
   potto patch    [dir] --file <rel> (--target <s> --replace <s> | --content <s>) [--atomic] [--inspect] [--json]
   potto rollback [dir] [snapshot_id] [--json]
   potto events   [dir] [--wait-ms <ms> | --push <json>] [--json]
   potto pack     [dir] --target <macos|windows|web> [-o <dir>] [--sign <id>] [--json]
+  potto serve    [dir] [--port <4173>] [--host <127.0.0.1>] [--json]
   potto mcp
   potto dev      [dir]
   potto stop     [dir] [--json]",

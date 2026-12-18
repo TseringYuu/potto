@@ -21,8 +21,10 @@ use anyhow::anyhow;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 #[cfg(feature = "dev-cli")]
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+#[cfg(feature = "dev-cli")]
+use std::sync::Mutex;
 use std::sync::{Arc, RwLock};
 #[cfg(feature = "dev-cli")]
 use std::time::Instant;
@@ -110,6 +112,8 @@ fn run_standalone_loop(
         session_token: Uuid::new_v4().simple().to_string(),
         reload_epoch: 1,
         headless: false,
+        #[cfg(feature = "dev-cli")]
+        mock_dialogs: Arc::new(Mutex::new(VecDeque::new())),
     }));
 
     let proto_state = shared.clone();
@@ -249,6 +253,7 @@ fn run_event_loop(
         session_token: Uuid::new_v4().simple().to_string(),
         reload_epoch: 1,
         headless,
+        mock_dialogs: Arc::new(Mutex::new(VecDeque::new())),
     }));
 
     let proto_state = shared.clone();
@@ -436,11 +441,32 @@ fn run_event_loop(
                     }
                 }
                 SessionCommand::Act { action } => {
-                    if action.get("op").and_then(Value::as_str) == Some("resize") {
+                    let op_pre = action.get("op").and_then(Value::as_str).unwrap_or("");
+                    if op_pre == "resize" {
                         let w = action.get("width").and_then(Value::as_u64).unwrap_or(1100) as u32;
                         let h = action.get("height").and_then(Value::as_u64).unwrap_or(720) as u32;
                         window.set_inner_size(LogicalSize::new(w, h));
                         let _ = reply.send(SessionReply::ok(json!({ "ok": true, "op": "resize", "width": w, "height": h })));
+                        return;
+                    }
+                    if op_pre == "mock_dialog" {
+                        let mocked = action
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .map(|s| {
+                                let p = PathBuf::from(s);
+                                if p.is_absolute() { p } else { app_dir.join(p) }
+                            });
+                        if let Ok(guard) = shared.read() {
+                            if let Ok(mut q) = guard.mock_dialogs.lock() {
+                                q.push_back(mocked.clone());
+                            }
+                        }
+                        let _ = reply.send(SessionReply::ok(json!({
+                            "ok": true,
+                            "op": "mock_dialog",
+                            "queued_path": mocked.map(|p| p.to_string_lossy().into_owned()),
+                        })));
                         return;
                     }
                     let req_id = format!("act_{next_req}");

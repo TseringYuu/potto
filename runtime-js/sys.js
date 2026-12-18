@@ -4,6 +4,7 @@ if (!api) {
   throw new Error("potto runtime bridge is not initialized");
 }
 
+export const env = api.env || "desktop";
 export const fs = api.fs;
 export const db = api.db;
 export const exec = api.exec;
