@@ -1,10 +1,10 @@
 <div align="center">
 
-<p>
+<p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg" />
-    <img src="docs/assets/logo-light.svg" alt="potto" width="184" height="48" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/wordmark-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/wordmark-light.svg" />
+    <img src="docs/assets/wordmark.svg" alt="potto" width="280" height="102" />
   </picture>
 </p>
 
