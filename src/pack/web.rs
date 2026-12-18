@@ -246,7 +246,7 @@ fn materialize_css_imports(
         out.push_str(&rest[..idx]);
         let after = &rest[idx + PREFIX.len()..];
         let end_rel = after
-            .find(|c| c == '"' || c == '\'' || c == '`')
+            .find(['"', '\'', '`'])
             .unwrap_or(after.len());
         let encoded = &after[..end_rel];
         let decoded = percent_decode_str(encoded).decode_utf8_lossy().into_owned();

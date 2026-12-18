@@ -1,54 +1,142 @@
-# potto
+<div align="center">
 
-**Zero-Node, content-agnostic Agent-Native desktop app runtime & builder.**
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg" />
+    <img src="docs/assets/logo-light.svg" alt="potto" width="184" height="48" />
+  </picture>
+</p>
 
-Like Electron and Tauri, `potto` turns web code into cross-platform native desktop applications — without `Node.js`, without `node_modules`, without build pipelines, and without imposing any UI framework, CSS, or component library.
+**Zero-Node, 100% content-agnostic Agent-Native runtime & builder for macOS, Windows, and Static Web**
 
-- **Zero-Node Open-Source Ecosystem with Automatic On-Demand Tree-Shaking (`[deps]` + `potto add` / `potto sync`)**: Use npm packages (`three`, `react`, `antd`, `@radix-ui/*`, `echarts`, `recharts`, `zustand`, `lucide-react`, `xlsx`, `katex`, `lodash-es`, `date-fns`, `preact`, `vue`, etc.) without `Node.js` or `node_modules`. `potto` scans your TS/JS/JSX/TSX AST via embedded `oxc` to mirror **only imported subpaths & dynamic `import()` targets** (skipping unused monolithic roots), prunes pure re-export & star barrels locally, bridges dynamic CJS named exports, rewrites CSS `url()`/`@import` fonts/assets offline into `.potto/pkg/` + SHA-256 `potto.lock`, and bakes everything offline into `app.pak`.
-- **Single Rust Binary (`wry` + `tao` + `oxc` + bundled `rusqlite`)**: Drives native system WebViews (`WKWebView` on macOS, `WebView2` on Windows) with Stage 1 AST syntax diagnostics before code ever hits the window.
-- **Declarative Capability Sandbox (`app.toml` + `potto:sys`)**: Deny-by-default OS bridges (`fs`, `db` SQLite, `exec`, `net`, `dialog`, `clipboard`, `win`, `drop`, `events`) enforced strictly in Rust — zero Rust IPC glue required.
-- **Agent-Native Deterministic Loop (CLI + MCP)**: `eval → inspect → act → patch → rollback → pack` over a persistent non-focus-stealing session host, native GPU compositor screenshots, and content-agnostic Shadow-piercing DOM/layout diagnostics.
-- **Zero-Compiler Packaging (`potto pack`)**: Automatically embeds the ultra-lean `potto-runtime` stub (`~1.2 MB`, zero `oxc`/`reqwest`, system `libsqlite3` on macOS) into native macOS `.app` bundles (with `codesign`), Windows `.exe` binaries (PE overlay), or static Web bundles in under 100 ms.
+[![CI](https://github.com/TseringYuu/potto/actions/workflows/ci.yml/badge.svg)](https://github.com/TseringYuu/potto/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/TseringYuu/potto?include_prereleases&color=2563eb)](https://github.com/TseringYuu/potto/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platforms](https://img.shields.io/badge/Targets-macOS%20%C2%B7%20Windows%20%C2%B7%20Web-0f172a.svg)](#packaging--web-preview)
+
+**English** · [简体中文](README.zh-CN.md)
+
+</div>
+
+---
+
+Like Electron and Tauri, `potto` turns web code into cross-platform native desktop applications and static Web bundles — **without `Node.js`, without `node_modules`, without user-side Rust toolchains, and without injecting a single byte of CSS or DOM into your `<body>`**.
+
+Built from the ground up for both human developers and AI coding agents (Claude Code, Codex, Cursor, Windsurf, Antigravity, Pi).
+
+## Why `potto`?
+
+- **~1.25 MB Standalone Runtime Stub (`potto-runtime`)**: Dual-binary Cargo split ships a 4.4 MB developer CLI (`potto`) and a 1.25 MB standalone runtime stub (`potto-runtime` — zero `oxc`, zero `reqwest`/`rustls`, system `libsqlite3` on macOS). Real React + ECharts / Ant Design / KaTeX apps bundle to **2.0–3.0 MB** signed macOS `.app`s in **~250 ms**.
+- **Zero-Node Open-Source Ecosystem with 5-Layer AST Tree-Shaking**: Use real npm packages (`react`, `preact`, `vue`, `antd`, `echarts`, `recharts`, `three`, `katex`, `highlight.js`, `marked`, `lucide-react`, `zustand`, `zod`, `date-fns`, `@tanstack/react-table`, `xlsx`, etc.) via `[deps]` + `potto add` / `potto sync`. Embedded `oxc` scans your TS/JS/JSX/TSX AST to mirror **only used subpaths & dynamic `import()` targets**, prunes pure & star barrels locally (**-50% to -98%** smaller bundles), bridges dynamic CJS named exports, mirrors CSS `.woff2` fonts offline, and locks everything with SHA-256 `potto.lock`.
+- **Same Codebase across macOS + Windows + Static Web**: Import `potto:sys` (`env`, `fs`, `db`, `dialog`, `clipboard`, `net`, `exec`, `win`, `drop`, `events`). Desktop enforces a strict deny-by-default Rust capability sandbox (`app.toml [permissions]`); `potto pack --target web` materializes static CSS shims and embeds a graceful browser bridge (`env === "web"`) with zero 404s.
+- **Deterministic Headless Agent Loop (CLI + MCP)**: `check → eval --headless → inspect --screenshot → act (click / type / key / mock-dialog / eval-js) → patch --atomic → pack`. Runs in a persistent non-focus-stealing session with a native 60 FPS Rust `rAF` clock, GPU compositor screenshots, and Shadow-piercing DOM/layout audits.
+- **Built-in Node.js + Vite + React Migration (`potto migrate` + Skill)**: Automatically converts `package.json`, `tsconfig`/`vite.config` `@/*` path aliases, `.env` `VITE_*` & `import.meta.env`, `.json` imports, static asset URLs, and `public/` assets, while emitting structured `todos[]` for bundler-only idioms (CSS Modules, `?raw`, `BrowserRouter`, Tailwind).
+
+---
+
+## Install
+
+### 1. Binaries + Agent Skills (Recommended, Zero Node.js)
+
+**macOS (Apple Silicon / Intel):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/TseringYuu/potto/main/install.sh | sh
+```
+
+**Windows (PowerShell, x64):**
+
+```powershell
+irm https://raw.githubusercontent.com/TseringYuu/potto/main/install.ps1 | iex
+```
+
+**Offline / Build from source (requires Rust stable):**
+
+```bash
+git clone --depth 1 https://github.com/TseringYuu/potto.git
+sh potto/install.sh --from-source          # macOS / Unix
+# .\potto\install.ps1 -FromSource          # Windows PowerShell
+```
+
+### 2. Agent Skills Only (`potto` + `potto-migrate`)
+
+**Agent Skills CLI (Claude Code, Codex, Cursor, Windsurf, Antigravity):**
+
+```bash
+npx skills add TseringYuu/potto
+```
+
+**Claude Code Plugin Marketplace:**
+
+```bash
+/plugin marketplace add TseringYuu/potto
+/plugin install potto@potto
+```
+
+**MCP Server Configuration (optional, for MCP-compatible agents):**
+
+```json
+{
+  "mcpServers": {
+    "potto": {
+      "command": "potto",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+---
 
 ## Quickstart
 
 ```bash
-# Build full developer CLI + ultra-lean standalone runtime stub (~1.2 MB)
-cargo build --release --bin potto
-cargo build --release --no-default-features --bin potto-runtime
+# 1. Add npm ESM dependencies (offline mirror + SHA-256 potto.lock, zero Node.js)
+potto add --dir my-app react@19.0.0 react-dom@19.0.0 lucide-react@0.468.0 --json
+potto sync my-app --json
 
-# Add npm ESM dependencies (offline mirror + potto.lock, zero Node.js)
-./target/release/potto add --dir my-app react@19.0.0 react-dom@19.0.0 lucide-react@0.468.0
-./target/release/potto sync my-app --json
+# 2. Launch interactive native window with automatic file-change hot-reload
+potto dev examples/data-studio
+potto dev examples/ts-starter
 
-# Launch interactive native window with auto hot-reload (HTML or pure .ts/.tsx entry!)
-./target/release/potto dev examples/data-studio
-./target/release/potto dev examples/ts-starter
+# 3. Deterministic headless Agent-Native loop (zero focus theft on macOS & Windows)
+potto check examples/data-studio --json
+potto eval examples/data-studio --headless --json
+potto inspect examples/data-studio --screenshot screenshots/out.png --json
+potto act --dir examples/data-studio click "#export-btn" --json
+potto act --dir examples/data-studio mock-dialog /tmp/demo.json --json
+potto stop examples/data-studio --json
 
-# Headless Agent-Native loop (zero focus theft on macOS)
-./target/release/potto eval examples/data-studio --headless --json
-./target/release/potto inspect examples/data-studio --screenshot /tmp/out.png --json
-./target/release/potto act --dir examples/data-studio click "#export-btn" --json
+# 4. Atomic self-healing edit (auto-rolls back on syntax, runtime, or layout error)
+potto patch examples/minimal --file index.html \
+  --target "Potto M1 Kernel Alive" --replace "Potto Ready" --atomic --inspect --json
 
-# Atomic self-healing patch (auto-rolls back on crash or inspect error)
-./target/release/potto patch examples/minimal --file index.html \
-  --target "Potto M1 Kernel Alive" --replace "Potto v0.1 Ready" --atomic --inspect --json
-
-# Migrate an existing Node.js + Vite + React app into zero-Node potto
-./target/release/potto migrate ./my-vite-app --out ./my-potto-app --json
-
-# Zero-compiler packaging (macOS .app ~1.25 MB, Windows .exe PE overlay, static Web)
-./target/release/potto pack examples/data-studio --target macos -o dist --json
-./target/release/potto pack examples/minimal --target web -o dist --json
-./target/release/potto serve examples/minimal --port 4173
-
-# Start stdio MCP server for Claude Code / Codex / Pi / Antigravity
-./target/release/potto mcp
+# 5. Migrate an existing Node.js + Vite + React app to zero-Node potto
+potto migrate ./my-vite-app --out ./my-potto-app --json
 ```
+
+### Packaging & Web Preview
+
+```bash
+# macOS standalone .app (~1.25 MB stub + app.pak + auto .png -> .icns + ad-hoc codesign)
+potto pack examples/data-studio --target macos -o dist --json
+
+# Windows standalone .exe (PE overlay; auto-discovers cached potto-runtime-windows-x64.exe)
+potto pack examples/data-studio --target windows -o dist --json
+
+# Static Web SPA (materialized static CSS shims + browser bridge + offline __pkg__)
+potto pack examples/data-studio --target web -o dist --json
+potto serve dist/potto-data-studio-web --port 4173
+```
+
+> On macOS, `install.sh` automatically caches the Windows `potto-runtime-windows-x64.exe` stub (when published on GitHub Releases) into `~/Library/Caches/potto/runtimes/` so you can cross-pack Windows `.exe` binaries directly from macOS.
+
+---
 
 ## Minimal App Structure
 
-An app only needs `app.toml` + `index.html` (or a single `app.js` entry):
+An app only needs `app.toml` + `index.html` (or a direct `.js`/`.ts`/`.tsx` entry):
 
 ```toml
 schema = 1
@@ -56,68 +144,81 @@ id = "dev.example.notes"
 name = "Quick Notes"
 version = "0.1.0"
 entry = "index.html"
-icon = "icon.png"           # optional: auto-converted to .icns on macOS & <link rel="icon"> on Web
+icon = "icon.png"           # optional: auto-converted to .icns on macOS & favicon on Web
 
 [window]
-width = 960
-height = 640
-titlebar = "native"   # "native" | "overlay"
+width = 1280
+height = 800
+titlebar = "native"         # "native" | "overlay"
 
 [build]
-jsx_import_source = "react"  # auto-detected from [deps] ("react" or "preact")
+jsx_import_source = "react" # auto-detected from [deps] ("react" or "preact")
 
 [deps]
-three = "0.172.0"
-xlsx = "0.18.5"
+react = "19.0.0"
+react-dom = "19.0.0"
+echarts = "5.6.0"
 
 [permissions]
 fs_read = ["./data", "$DROPPED", "$DIALOG"]
-fs_write = ["./out", "$DIALOG"]
+fs_write = ["./data", "$DIALOG"]
 db = true
-exec = []             # bare binary names only; shells are blocked
-net = []              # exact hostnames or *.domain.com
-clipboard = "write"   # none | read | write | readwrite
-events = true         # bidirectional GUI <-> Agent event bus
+exec = []                   # bare binary names only; shells are unconditionally blocked
+net = []                    # exact hostnames or *.domain.com
+clipboard = "write"         # none | read | write | readwrite
+events = true               # bidirectional GUI <-> Agent event bus
 ```
 
-Inside your JS/ESM, import `potto:sys` (or read `window.potto`). All methods return Promises:
+Inside your JS/TS/TSX, import `potto:sys` (all methods return Promises):
 
-```js
+```ts
 import { env, fs, db, exec, dialog, clipboard, net, win, drop, events } from "potto:sys";
-// env === "desktop" (macOS / Windows) | "web" (static browser export with graceful fallbacks)
+// env === "desktop" (macOS / Windows) | "web" (static browser export)
 ```
 
-| Module | Methods (permission gated by `app.toml [permissions]`) |
-|---|---|
-| `fs` | `readText(path)` *(returns `string`)*, `readBytes(path)` *(returns `{ base64, bytes }`)*, `writeText(path, content)`, `writeBytes(path, base64)`, `list(path?)`, `glob(pattern)`, `stat(path)`, `mkdir(path)`, `remove(path)`, `url(path)` |
-| `db` | `exec(sql, params?)` *(returns `{ ok, changes }`)*, `query(sql, params?)` *(returns row objects)*, `queryOne(sql, params?)`, `queryExternal(path, sql, params?)` |
-| `dialog` | `openFile(opts?)`, `openDir(opts?)`, `saveFile(opts?)` *(opts: `{ title?, defaultName?, filters?: [{ name, extensions }] }`; returns `{ path: string \| null }` and grants `$DIALOG` access)* |
-| `clipboard` | `readText()`, `writeText(text)` |
-| `exec` | `run(program, args?, opts?)` |
-| `net` | `fetch(url, opts?)` |
-| `win` | `setTitle(title)`, `resize(width, height)` |
-| `drop` | `onFileDrop((paths, pos) => ...)` *(returns unsubscribe fn; grants `$DROPPED`)* |
-| `events` | `emit(action, payload?)`, `on((evt) => ...)` |
+| Module | Methods (deny-by-default gated by `app.toml [permissions]`) | Static Web (`env === "web"`) |
+| :--- | :--- | :--- |
+| `fs` | `readText(p)`, `readBytes(p)`, `writeText(p, s)`, `writeBytes(p, b64)`, `list(p?)`, `glob(pat)`, `stat(p)`, `mkdir(p)`, `remove(p)`, `url(p)` | `localStorage` virtual FS + picked/dropped `File` objects |
+| `db` | `exec(sql, params?)`, `query(sql, params?)`, `queryOne(sql, params?)`, `queryExternal(path, sql, params?)` *(WAL mode)* | Throws `UNSUPPORTED_IN_WEB` (check `env === "web"` for fallback) |
+| `dialog` | `openFile(opts?)`, `openDir(opts?)`, `saveFile(opts?)` *(grants `$DIALOG`; supports `filters` & headless `mock-dialog`)* | `<input type="file">` / Blob download |
+| `clipboard` | `readText()`, `writeText(text)` | `navigator.clipboard` |
+| `exec` | `run(program, args?, opts?)` *(shells blocked)* | Throws `UNSUPPORTED_IN_WEB` |
+| `net` | `fetch(url, opts?)` *(SSRF redirect-checked, 8 MB streamed cap)* | `window.fetch` |
+| `win` | `setTitle(title)`, `resize(width, height)` | `document.title` |
+| `drop` | `onFileDrop((paths, pos) => ...)` *(grants `$DROPPED`)* | Browser drag-and-drop `DataTransfer` |
+| `events` | `emit(action, payload?)`, `on((evt) => ...)` | In-page event bus |
+
+---
 
 ## CLI & MCP Reference
 
+Every CLI subcommand supports `-h` / `--help` and `--json`.
+
 | CLI Command | MCP Tool | Description |
-|---|---|---|
-| `potto add --dir <d> <pkg[@ver]>` | `potto_add` | Add npm ESM package(s) to `[deps]` and mirror offline to `.potto/pkg/` + `potto.lock` (works before `index.html` exists) |
-| `potto sync [dir]` | `potto_sync` | Sync `[deps]` into offline cache and lockfile |
+| :--- | :--- | :--- |
+| `potto add [--dir <d>] <pkg[@ver]>` | `potto_add` | Add npm ESM package(s) to `[deps]` and mirror offline to `.potto/pkg/` + `potto.lock` |
+| `potto sync [dir] [--force]` | `potto_sync` | Sync `[deps]` with 5-layer AST on-demand tree-shaking |
 | `potto check [dir]` | `potto_check` | Validate `app.toml` schema, permissions, and JS/JSX/TS/TSX syntax |
-| `potto eval [dir]` | `potto_eval` | Snapshot + hot-reload in persistent non-focus-stealing session (native-clock 60 FPS `rAF` + WebGL active in headless mode) |
-| `potto inspect [dir]` | `potto_inspect` | Shadow-piercing DOM/ARIA/geometry audit + native GPU PNG screenshot |
-| `potto act --dir <d> ...` | `potto_act` | `click <sel>`, `type <sel> <txt>`, `key <key\|chord> [--hold-ms <ms>]`, `mock-dialog <path\|--cancel>`, `scroll <dx> <dy>`, `resize <w> <h>`, `eval-js <expr-or-async-block>` |
-| `potto patch [dir] ...` | `potto_patch` | Atomic file edit + eval/inspect + auto-rollback on error |
-| `potto rollback [dir]` | `potto_rollback` | Restore a previous snapshot and reload |
-| `potto events [dir]` | `potto_events` | Drain GUI → Agent events or push Agent → GUI events |
-| `potto pack [dir]` | `potto_pack` | Zero-compiler bundle to `macos` `.app` (`~1.25 MB` stub + `.icns`), `windows` `.exe`, or static `web` (CSS shims + browser bridge) |
-| `potto migrate [src]` | `potto_migrate` | Migrate a Node.js + Vite + React/Preact/Vue app into zero-Node `potto` (auto-rewrites aliases, `.env`, `.json`, asset URLs, `public/`, generates `app.toml`, and emits structured `todos[]`; pairs with `.agents/skills/potto-migrate/SKILL.md`) |
-| `potto serve [dir]` | — | Zero-Node local HTTP/1.1 static Web preview server |
+| `potto eval [dir] [--headless\|--visible]` | `potto_eval` | Snapshot + hot-reload in persistent non-focus-stealing WebView session |
+| `potto inspect [dir] [--screenshot <png>]` | `potto_inspect` | Shadow-piercing DOM/ARIA/geometry audit + native GPU PNG screenshot |
+| `potto act [--dir <d>] <op> ...` | `potto_act` | `click`, `type`, `key [--hold-ms]`, `scroll`, `resize`, `mock-dialog`, `eval-js` |
+| `potto patch [dir] --file <rel> ...` | `potto_patch` | Atomic file edit + eval/inspect + auto-rollback on error |
+| `potto rollback [dir] [snapshot_id]` | `potto_rollback` | Restore a previous snapshot and hot-reload |
+| `potto events [dir] [--wait-ms\|--push]` | `potto_events` | Drain GUI → Agent events or push Agent → GUI events |
+| `potto pack [dir] --target <macos\|windows\|web>` | `potto_pack` | Zero-compiler bundle to macOS `.app`, Windows `.exe`, or static Web |
+| `potto migrate [src] [--out <dst>] [--dry-run]` | `potto_migrate` | Migrate a Node.js + Vite + React/Preact/Vue app to zero-Node `potto` |
+| `potto serve [dir] [--port 4173]` | — | Zero-Node HTTP/1.1 static Web preview server with SPA fallback |
 | `potto dev [dir]` | — | Visible native window with automatic file-change hot-reload |
+| `potto stop [dir]` | — | Stop the background headless session daemon |
 | `potto mcp` | — | JSON-RPC 2.0 MCP server over stdio |
 
-## License
+---
 
-MIT
+## Scope & Intentional Non-Goals
+
+- **Focused Targets**: **macOS (`.app`)**, **Windows (`.exe`)**, and **Static Web (CSR/SPA)**.
+- **Intentional Non-Goals**: Mobile (iOS/Android), SSR/Node backend frameworks (Next.js/Nuxt server routes), and Node.js C++ native addons (`sharp`, `better-sqlite3`, `node-pty`).
+
+---
+
+[Architecture](docs/architecture.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md) · [MIT License](LICENSE) © 2026 Tsering Yuu

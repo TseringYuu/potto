@@ -1,0 +1,17 @@
+{
+  "name": "potto",
+  "version": "0.3.1",
+  "description": "Zero-Node, content-agnostic Agent-Native desktop (macOS/Windows) & static Web app runtime, builder, and Vite migration skills.",
+  "author": {
+    "name": "Tsering Yuu",
+    "url": "https://github.com/TseringYuu"
+  },
+  "homepage": "https://github.com/TseringYuu/potto",
+  "repository": "https://github.com/TseringYuu/potto",
+  "license": "MIT",
+  "keywords": ["potto", "desktop", "webview", "zero-node", "agent", "vite-migration"],
+  "skills": [
+    "./skills/potto",
+    "./skills/potto-migrate"
+  ]
+}

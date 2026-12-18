@@ -1,6 +1,9 @@
 /target
-/.potto
-*.log
-.DS_Store
-/tmp
+**/.potto
 /dist
+**/dist
+/tmp
+screenshots/
+*.log
+*.tmp
+.DS_Store

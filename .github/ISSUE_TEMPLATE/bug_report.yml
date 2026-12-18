@@ -1,0 +1,33 @@
+name: Bug Report
+description: Report a bug, packaging issue, or npm ESM compatibility issue in potto
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Clearly describe what happened and what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. `potto add ...` or `potto migrate ...`
+        2. `potto eval --headless --json` / `potto pack --target ...`
+        3. Observe error...
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: "macOS 15.x (Apple Silicon) / Windows 11 x64 · potto v0.3.1 · target (macos/windows/web)"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: CLI Output / Diagnostics (Optional)
+      description: Paste JSON output from `potto check --json`, `potto inspect --json`, or `potto migrate --json`. Never include secrets or tokens.

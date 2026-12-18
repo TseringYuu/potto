@@ -1,0 +1,23 @@
+name: Feature Request
+description: Propose a capability, migration rule, or cross-platform enhancement for potto
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        `potto` stays zero-Node, 100% content-agnostic, and focused on **macOS + Windows + Static Web**.
+        Mobile (iOS/Android), SSR backends, and Node.js C++ native addons are intentional non-goals.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Workflow
+      description: What developer or AI-agent workflow would you like `potto` to support?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the CLI, MCP, `potto:sys`, or `potto migrate` behavior you envision.
+    validations:
+      required: true

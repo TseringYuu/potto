@@ -167,7 +167,7 @@ fn normalize_semver(raw: &str) -> String {
     if s.is_empty() || s == "*" || s.eq_ignore_ascii_case("latest") || s.starts_with("workspace:") {
         return "latest".into();
     }
-    let cleaned = s.trim_start_matches(|c: char| matches!(c, '^' | '~' | '>' | '<' | '=' | ' '));
+    let cleaned = s.trim_start_matches(['^', '~', '>', '<', '=', ' ']);
     let first = cleaned.split_whitespace().next().unwrap_or(cleaned);
     if first.is_empty() {
         "latest".into()

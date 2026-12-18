@@ -14,11 +14,38 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-${{ matrix.os }}
+
+      - name: Validate POSIX installer syntax
+        if: runner.os == 'macOS'
+        run: sh -n install.sh
+
+      - name: Lint CLI with clippy
+        run: cargo clippy --bin potto -- -D warnings
+
       - name: Run CLI unit tests
         run: cargo test --bin potto --verbose
+
       - name: Build release CLI
         run: cargo build --release --bin potto
+
+      - name: Smoke-check bundled examples
+        shell: bash
+        run: |
+          BIN="./target/release/potto"
+          [ "$RUNNER_OS" = "Windows" ] && BIN="./target/release/potto.exe"
+          "$BIN" --version
+          "$BIN" check examples/minimal --json
+          "$BIN" check examples/data-studio --json
+          "$BIN" check examples/ts-starter --json
+
       - name: Test and build ultra-lean standalone runtime stub
         shell: bash
         run: |
@@ -29,9 +56,11 @@ jobs:
             cargo test --no-default-features --features sqlite-bundled --bin potto-runtime --verbose
             cargo build --release --no-default-features --features sqlite-bundled --bin potto-runtime
           fi
+
       - name: Verify binary sizes
         shell: bash
         run: ls -lh target/release/potto target/release/potto-runtime* 2>/dev/null || ls -lh target/release/potto*
+
       - name: Upload potto-runtime stub artifact
         uses: actions/upload-artifact@v4
         with:

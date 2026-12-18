@@ -273,7 +273,7 @@ pub async fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &
                 current_url = current_url
                     .join(loc)
                     .map_err(|e| ("NET_ERROR", format!("invalid redirect '{loc}': {e}")))?;
-                if matches!(status, 301 | 302 | 303) {
+                if matches!(status, 301..=303) {
                     method_now = "GET".into();
                     body_now = None;
                 }
@@ -295,7 +295,10 @@ pub async fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &
 }
 
 #[cfg(not(feature = "net-reqwest"))]
-fn parse_http_response(raw: &[u8]) -> Result<(u16, serde_json::Map<String, Value>, &[u8]), (&'static str, String)> {
+type ParsedHttpResponse<'a> = (u16, serde_json::Map<String, Value>, &'a [u8]);
+
+#[cfg(not(feature = "net-reqwest"))]
+fn parse_http_response(raw: &[u8]) -> Result<ParsedHttpResponse<'_>, (&'static str, String)> {
     let mut slice = raw;
     loop {
         let sep = slice

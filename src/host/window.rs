@@ -22,6 +22,8 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 #[cfg(feature = "dev-cli")]
 use std::collections::{HashMap, VecDeque};
+#[cfg(feature = "dev-cli")]
+use std::path::Path;
 use std::path::PathBuf;
 #[cfg(feature = "dev-cli")]
 use std::sync::Mutex;
@@ -219,6 +221,7 @@ pub fn run_host(
 }
 
 #[cfg(feature = "dev-cli")]
+#[allow(clippy::too_many_arguments)]
 fn run_event_loop(
     app_dir: PathBuf,
     manifest: AppManifest,
@@ -516,7 +519,7 @@ fn run_event_loop(
 
 #[cfg(feature = "dev-cli")]
 fn reload_manifest_and_policy(
-    app_dir: &PathBuf,
+    app_dir: &Path,
 ) -> Result<(AppManifest, PermissionPolicy, BTreeMap<String, String>), String> {
     let m = AppManifest::load_from_dir(app_dir).map_err(|e| e.to_string())?;
     let p = PermissionPolicy::from_config(app_dir, &m.permissions).map_err(|e| e.to_string())?;

@@ -24,17 +24,12 @@ pub fn spawn_socket_server(
         let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
     }
     rt.spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((stream, _)) => {
-                    let proxy = proxy.clone();
-                    tokio::spawn(async move {
-                        let (r, w) = stream.into_split();
-                        handle_stream(r, w, proxy, None).await;
-                    });
-                }
-                Err(_) => break,
-            }
+        while let Ok((stream, _)) = listener.accept().await {
+            let proxy = proxy.clone();
+            tokio::spawn(async move {
+                let (r, w) = stream.into_split();
+                handle_stream(r, w, proxy, None).await;
+            });
         }
     });
     Ok(())
@@ -55,18 +50,13 @@ pub fn spawn_socket_server(
     let _enter = rt.enter();
     let listener = tokio::net::TcpListener::from_std(std_listener)?;
     rt.spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((stream, _)) => {
-                    let proxy = proxy.clone();
-                    let expected = token.clone();
-                    tokio::spawn(async move {
-                        let (r, w) = stream.into_split();
-                        handle_stream(r, w, proxy, Some(expected)).await;
-                    });
-                }
-                Err(_) => break,
-            }
+        while let Ok((stream, _)) = listener.accept().await {
+            let proxy = proxy.clone();
+            let expected = token.clone();
+            tokio::spawn(async move {
+                let (r, w) = stream.into_split();
+                handle_stream(r, w, proxy, Some(expected)).await;
+            });
         }
     });
     Ok(())

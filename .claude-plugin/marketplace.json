@@ -1,0 +1,21 @@
+{
+  "name": "potto",
+  "owner": {
+    "name": "Tsering Yuu",
+    "url": "https://github.com/TseringYuu"
+  },
+  "metadata": {
+    "description": "Zero-Node, content-agnostic Agent-Native desktop & static Web app runtime, builder, and Vite migration toolkit.",
+    "version": "0.3.1"
+  },
+  "plugins": [
+    {
+      "name": "potto",
+      "source": "./",
+      "description": "Build, headlessly verify, migrate (Node+Vite+React), and package cross-platform macOS, Windows, and static Web apps with zero Node.js.",
+      "version": "0.3.1",
+      "keywords": ["desktop", "webview", "zero-node", "vite-migration", "macos", "windows", "web", "mcp"],
+      "license": "MIT"
+    }
+  ]
+}
