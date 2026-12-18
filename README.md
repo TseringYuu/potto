@@ -13,7 +13,7 @@
 [![CI](https://github.com/TseringYuu/potto/actions/workflows/ci.yml/badge.svg)](https://github.com/TseringYuu/potto/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/TseringYuu/potto?include_prereleases&color=2563eb)](https://github.com/TseringYuu/potto/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platforms](https://img.shields.io/badge/Targets-macOS%20%C2%B7%20Windows%20%C2%B7%20Web-0f172a.svg)](#scope--intentional-non-goals)
+[![Platforms](https://img.shields.io/badge/Targets-macOS%20%C2%B7%20Windows%20%C2%B7%20Web-0f172a.svg)](llms.txt)
 
 <p align="center">
   <a href="#quickstart">Quickstart</a> ·
@@ -77,13 +77,6 @@ Build a <your app> using potto
 ```
 
 > **Full reference for AI agents & developers** — complete installation commands (`install.sh` / `install.ps1` / Agent Skills / Claude Code plugin / MCP), CLI & MCP reference, `app.toml` schema, `potto:sys` API, packaging, and Vite migration guide: see **[`llms.txt`](llms.txt)**.
-
----
-
-## Scope & Intentional Non-Goals
-
-- **Focused Targets**: **macOS (`.app`)**, **Windows (`.exe`)**, and **Static Web (CSR/SPA)**.
-- **Intentional Non-Goals**: Mobile (iOS/Android), SSR/Node backend frameworks (Next.js/Nuxt server routes), and Node.js C++ native addons (`sharp`, `better-sqlite3`, `node-pty`).
 
 ---
 

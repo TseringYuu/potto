@@ -13,7 +13,7 @@
 [![CI](https://github.com/TseringYuu/potto/actions/workflows/ci.yml/badge.svg)](https://github.com/TseringYuu/potto/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/TseringYuu/potto?include_prereleases&color=2563eb)](https://github.com/TseringYuu/potto/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platforms](https://img.shields.io/badge/Targets-macOS%20%C2%B7%20Windows%20%C2%B7%20Web-0f172a.svg)](#目标边界)
+[![Platforms](https://img.shields.io/badge/Targets-macOS%20%C2%B7%20Windows%20%C2%B7%20Web-0f172a.svg)](llms.txt)
 
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
@@ -77,13 +77,6 @@
 ```
 
 > **完整安装与使用手册（供 AI Agent 与开发者阅读，后续亦作为官网 `llms.txt`）**：包含一键安装脚本、源码编译、Agent Skills / Claude Code 插件 / MCP 配置、完整 CLI 与 `app.toml` / `potto:sys` API 及 Vite 迁移指南，请直接查看 **[`llms.txt`](llms.txt)**。
-
----
-
-## 目标边界
-
-- **聚焦三端**：**macOS (`.app`)**、**Windows (`.exe`)** 与 **静态 Web (CSR/SPA)**。
-- **明确不做**：移动端（iOS/Android）、SSR/Node 服务端框架（如 Next.js/Nuxt 服务端路由）以及 Node.js C++ 原生扩展（如 `sharp`、`better-sqlite3`、`node-pty`）。
 
 ---
 
