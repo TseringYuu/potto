@@ -13,12 +13,13 @@
 [![CI](https://github.com/TseringYuu/potto/actions/workflows/ci.yml/badge.svg)](https://github.com/TseringYuu/potto/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/TseringYuu/potto?include_prereleases&color=2563eb)](https://github.com/TseringYuu/potto/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platforms](https://img.shields.io/badge/Targets-macOS%20%C2%B7%20Windows%20%C2%B7%20Web-0f172a.svg)](llms.txt)
+[![Platforms](https://img.shields.io/badge/Targets-macOS%20%C2%B7%20Windows%20%C2%B7%20Web-0f172a.svg)](https://potto.aiware.store/llms.txt)
 
 <p align="center">
+  <a href="https://potto.aiware.store/zh/">官网</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#日常使用">日常使用</a> ·
-  <a href="llms.txt">llms.txt</a> ·
+  <a href="https://potto.aiware.store/llms.txt">llms.txt</a> ·
   <a href="docs/architecture.md">架构文档</a> ·
   <a href="README.md">English</a>
 </p>
@@ -44,7 +45,7 @@
 向你的 AI Agent 直接输入以下内容：
 
 ```text
-使用 potto「https://github.com/TseringYuu/potto」构建一个 Hello World 应用
+使用 potto「https://potto.aiware.store」构建一个 Hello World 应用
 ```
 
 该 TypeScript Hello World 应用在 Apple Silicon macOS 上的实测端到端耗时：
@@ -65,7 +66,7 @@
 告诉你的 AI Agent：
 
 ```text
-安装 potto（https://github.com/TseringYuu/potto）
+安装 potto（https://potto.aiware.store）
 ```
 
 ### 第二步：使用
@@ -76,8 +77,8 @@
 使用 potto 构建一个 XX 应用
 ```
 
-> **完整安装与使用手册（供 AI Agent 与开发者阅读，后续亦作为官网 `llms.txt`）**：包含一键安装脚本、源码编译、Agent Skills / Claude Code 插件 / MCP 配置、完整 CLI 与 `app.toml` / `potto:sys` API 及 Vite 迁移指南，请直接查看 **[`llms.txt`](llms.txt)**。
+> **完整安装与使用手册（供 AI Agent 与开发者阅读）**：包含一键安装脚本、源码编译、Agent Skills / Claude Code 插件 / MCP 配置、完整 CLI 与 `app.toml` / `potto:sys` API 及 Vite 迁移指南，请直接查看 **[`https://potto.aiware.store/llms.txt`](https://potto.aiware.store/llms.txt)**。
 
 ---
 
-[llms.txt](llms.txt) · [架构文档](docs/architecture.md) · [更新日志](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [第三方许可声明](THIRD_PARTY_NOTICES.md) · [MIT 协议](LICENSE) © 2026 Tsering Yuu
+[官网](https://potto.aiware.store/zh/) · [llms.txt](https://potto.aiware.store/llms.txt) · [架构文档](docs/architecture.md) · [更新日志](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [第三方许可声明](THIRD_PARTY_NOTICES.md) · [MIT 协议](LICENSE) © 2026 Tsering Yuu

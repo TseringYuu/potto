@@ -13,12 +13,13 @@
 [![CI](https://github.com/TseringYuu/potto/actions/workflows/ci.yml/badge.svg)](https://github.com/TseringYuu/potto/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/TseringYuu/potto?include_prereleases&color=2563eb)](https://github.com/TseringYuu/potto/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platforms](https://img.shields.io/badge/Targets-macOS%20%C2%B7%20Windows%20%C2%B7%20Web-0f172a.svg)](llms.txt)
+[![Platforms](https://img.shields.io/badge/Targets-macOS%20%C2%B7%20Windows%20%C2%B7%20Web-0f172a.svg)](https://potto.aiware.store/llms.txt)
 
 <p align="center">
+  <a href="https://potto.aiware.store">Website</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#everyday-usage">Everyday Usage</a> ·
-  <a href="llms.txt">llms.txt</a> ·
+  <a href="https://potto.aiware.store/llms.txt">llms.txt</a> ·
   <a href="docs/architecture.md">Architecture</a> ·
   <a href="README.zh-CN.md" lang="zh-CN">简体中文</a>
 </p>
@@ -44,7 +45,7 @@ Build macOS, Windows, and Web apps with web tech like Electron or Tauri — **wi
 Paste this straight into your AI agent:
 
 ```text
-Build a Hello World app using potto (https://github.com/TseringYuu/potto)
+Build a Hello World app using potto (https://potto.aiware.store)
 ```
 
 Measured end-to-end times for that TypeScript Hello World app on Apple Silicon macOS:
@@ -65,7 +66,7 @@ Measured end-to-end times for that TypeScript Hello World app on Apple Silicon m
 Tell your AI agent:
 
 ```text
-Install potto (https://github.com/TseringYuu/potto)
+Install potto (https://potto.aiware.store)
 ```
 
 ### Step 2 · Build anything
@@ -76,8 +77,8 @@ Whenever you want a desktop or web app, just tell your AI agent:
 Build a <your app> using potto
 ```
 
-> **Full reference for AI agents & developers** — complete installation commands (`install.sh` / `install.ps1` / Agent Skills / Claude Code plugin / MCP), CLI & MCP reference, `app.toml` schema, `potto:sys` API, packaging, and Vite migration guide: see **[`llms.txt`](llms.txt)**.
+> **Full reference for AI agents & developers** — complete installation commands (`install.sh` / `install.ps1` / Agent Skills / Claude Code plugin / MCP), CLI & MCP reference, `app.toml` schema, `potto:sys` API, packaging, and Vite migration guide: see **[`https://potto.aiware.store/llms.txt`](https://potto.aiware.store/llms.txt)**.
 
 ---
 
-[llms.txt](llms.txt) · [Architecture](docs/architecture.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md) · [MIT License](LICENSE) © 2026 Tsering Yuu
+[Website](https://potto.aiware.store) · [llms.txt](https://potto.aiware.store/llms.txt) · [Architecture](docs/architecture.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md) · [MIT License](LICENSE) © 2026 Tsering Yuu

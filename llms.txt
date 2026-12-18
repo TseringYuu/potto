@@ -1,7 +1,8 @@
 # potto
 
+Official site: https://potto.aiware.store/
+Canonical llms.txt: https://potto.aiware.store/llms.txt
 Repository: https://github.com/TseringYuu/potto
-Raw guide: https://raw.githubusercontent.com/TseringYuu/potto/main/llms.txt
 License: MIT
 Current version: 0.3.1
 Targets: macOS (`.app`), Windows (`.exe`), Static Web (CSR/SPA)
