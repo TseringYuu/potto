@@ -131,10 +131,11 @@
         }
       }
 
-      // 3. Clipped/truncated text (only when overflow is hidden/clip, not scroll/auto)
+      // 3. Clipped/truncated text (only when overflow is hidden/clip, not scroll/auto or intentional ellipsis)
       const ox = style.overflowX;
       const oy = style.overflowY;
-      const clipX = (ox === "hidden" || ox === "clip") && el.scrollWidth > el.clientWidth + 2;
+      const intentionalEllipsis = style.textOverflow === "ellipsis" && style.whiteSpace === "nowrap";
+      const clipX = (ox === "hidden" || ox === "clip") && el.scrollWidth > el.clientWidth + 2 && !intentionalEllipsis;
       const clipY = (oy === "hidden" || oy === "clip") && el.scrollHeight > el.clientHeight + 2;
       if ((clipX || clipY) && ownText(el).length > 0 && !el.hasAttribute("data-potto-ellipsis-ok")) {
         if (layoutIssues.length < 30) {
@@ -357,8 +358,24 @@
         el.focus?.();
         const text = String(action.text ?? "");
         if ("value" in el) {
-          el.value = action.append ? `${el.value}${text}` : text;
-          el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+          const nextVal = action.append ? `${el.value}${text}` : text;
+          // Use the native prototype setter so React 18/19 controlled inputs (_valueTracker)
+          // detect the value delta and fire synthetic onChange handlers cleanly.
+          const proto = el instanceof HTMLTextAreaElement
+            ? HTMLTextAreaElement.prototype
+            : el instanceof HTMLSelectElement
+              ? HTMLSelectElement.prototype
+              : HTMLInputElement.prototype;
+          const nativeSetter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+          if (nativeSetter) {
+            nativeSetter.call(el, nextVal);
+          } else {
+            el.value = nextVal;
+          }
+          const inputEv = typeof InputEvent === "function"
+            ? new InputEvent("input", { bubbles: true, composed: true, data: text, inputType: "insertText" })
+            : new Event("input", { bubbles: true, composed: true });
+          el.dispatchEvent(inputEv);
           el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
         } else if (el.isContentEditable) {
           el.textContent = action.append ? `${el.textContent}${text}` : text;

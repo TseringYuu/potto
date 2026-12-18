@@ -87,7 +87,7 @@ fn cmd_check(args: &[String]) -> Result<()> {
     let (dir, json_mode) = parse_dir_and_json(args)?;
     let manifest = AppManifest::load_from_dir(&dir)?;
     let _policy = PermissionPolicy::from_config(&dir, &manifest.permissions)?;
-    let cfg = TranspileConfig { jsx_import_source: manifest.effective_jsx_import_source() };
+    let cfg = TranspileConfig { jsx_import_source: manifest.effective_jsx_import_source(), ..Default::default() };
     let syntax_errors = transpiler::check_app_scripts(&dir, &cfg)?;
     let ok = syntax_errors.is_empty();
     emit(&json!({
@@ -117,7 +117,7 @@ fn cmd_eval(args: &[String]) -> Result<()> {
     let manifest = AppManifest::load_from_dir(&dir)?;
     let _policy = PermissionPolicy::from_config(&dir, &manifest.permissions)?;
     let (_, sync_report) = deps::ensure_synced(&dir, &manifest, false)?;
-    let cfg = TranspileConfig { jsx_import_source: manifest.effective_jsx_import_source() };
+    let cfg = TranspileConfig { jsx_import_source: manifest.effective_jsx_import_source(), ..Default::default() };
     let syntax_errors = transpiler::check_app_scripts(&dir, &cfg)?;
     if !syntax_errors.is_empty() {
         emit(&json!({ "ok": false, "stage": "syntax", "diagnostics": syntax_errors }), json_mode);

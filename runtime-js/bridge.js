@@ -65,6 +65,82 @@
         }
         return origGetContext.call(this, type, attrs);
       };
+
+      // Occluded alpha=0 WKWebView pauses CoreAnimation CSS transitions & @keyframes indefinitely,
+      // stalling theme toggles, progress bars, and modal leave animations (e.g. rc-motion / AntD).
+      // Neutralize CSS motion AND synthesize animationend/transitionend via the 60fps Rust rAF
+      // clock in headless mode ONLY so state machines waiting for motion events settle immediately.
+      const disableHeadlessCssMotion = () => {
+        if (document.getElementById("__potto_headless_motion__")) return;
+        const st = document.createElement("style");
+        st.id = "__potto_headless_motion__";
+        st.textContent =
+          "*,*::before,*::after{transition-duration:0s !important;transition-delay:0s !important;animation-duration:0s !important;animation-delay:0s !important;animation-name:none !important;}";
+        (document.head || document.documentElement)?.appendChild(st);
+      };
+      if (document.head || document.documentElement) {
+        disableHeadlessCssMotion();
+      } else {
+        document.addEventListener("DOMContentLoaded", disableHeadlessCssMotion, { once: true });
+      }
+
+      const MOTION_EVENTS = new Set([
+        "animationend",
+        "transitionend",
+        "webkitAnimationEnd",
+        "webkitTransitionEnd",
+      ]);
+      const motionTypes = new WeakMap();
+      const motionPending = new WeakSet();
+      const scheduleMotionEnd = (el) => {
+        if (!el || motionPending.has(el)) return;
+        motionPending.add(el);
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => {
+            motionPending.delete(el);
+            if (!el.isConnected) return;
+            const types = motionTypes.get(el);
+            if (!types || types.size === 0) return;
+            for (const t of Array.from(types)) {
+              try {
+                el.dispatchEvent(new Event(t, { bubbles: true, cancelable: false }));
+              } catch (_) {}
+            }
+          });
+        });
+      };
+      const motionObserver = new MutationObserver((records) => {
+        for (const rec of records) {
+          if (rec.target instanceof Element && motionTypes.has(rec.target)) {
+            scheduleMotionEnd(rec.target);
+          }
+        }
+      });
+      const origAdd = EventTarget.prototype.addEventListener;
+      const origRem = EventTarget.prototype.removeEventListener;
+      EventTarget.prototype.addEventListener = function (type, listener, opts) {
+        origAdd.call(this, type, listener, opts);
+        if (this instanceof Element && MOTION_EVENTS.has(type)) {
+          let set = motionTypes.get(this);
+          if (!set) {
+            set = new Set();
+            motionTypes.set(this, set);
+            motionObserver.observe(this, { attributes: true, attributeFilter: ["class", "style"] });
+          }
+          set.add(type);
+          scheduleMotionEnd(this);
+        }
+      };
+      EventTarget.prototype.removeEventListener = function (type, listener, opts) {
+        origRem.call(this, type, listener, opts);
+        if (this instanceof Element && MOTION_EVENTS.has(type)) {
+          const set = motionTypes.get(this);
+          if (set) {
+            set.delete(type);
+            if (set.size === 0) motionTypes.delete(this);
+          }
+        }
+      };
     } catch (_) {}
   }
 

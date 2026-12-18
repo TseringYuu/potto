@@ -181,6 +181,7 @@ fn serve_app_asset(state: &Arc<RwLock<SharedAppState>>, req_path: &str) -> Respo
     {
         let cfg = TranspileConfig {
             jsx_import_source: guard.manifest.effective_jsx_import_source(),
+            app_dir: Some(guard.app_dir.clone()),
         };
         if req_norm.is_empty() || req_norm == entry_norm {
             if guard.manifest.is_js_entry() && req_norm.is_empty() {
@@ -202,7 +203,9 @@ fn serve_app_asset(state: &Arc<RwLock<SharedAppState>>, req_path: &str) -> Respo
         if rel.is_absolute() || rel.components().any(|c| matches!(c, Component::ParentDir)) {
             return err_resp(StatusCode::FORBIDDEN, "path traversal denied");
         }
-        let full = guard.app_dir.join(rel);
+        let Some((resolved_rel, full)) = resolve_disk_asset(&guard.app_dir, req_norm) else {
+            return err_resp(StatusCode::NOT_FOUND, "not found");
+        };
         let Ok(canon) = full.canonicalize() else {
             return err_resp(StatusCode::NOT_FOUND, "not found");
         };
@@ -211,7 +214,7 @@ fn serve_app_asset(state: &Arc<RwLock<SharedAppState>>, req_path: &str) -> Respo
         }
         if transpiler::is_script_path(&canon) {
             return match fs::read_to_string(&canon) {
-                Ok(raw) => serve_script_text(rel, &raw, &cfg),
+                Ok(raw) => serve_script_text(&resolved_rel, &raw, &cfg),
                 Err(e) => err_resp(StatusCode::NOT_FOUND, &format!("read error: {e}")),
             };
         }
@@ -245,10 +248,49 @@ fn serve_from_pak(
         }
         return ok_bytes(raw.into_bytes(), "application/javascript; charset=utf-8", false);
     }
-    match pak.get(req_norm) {
-        Some(bytes) => ok_bytes(bytes.to_vec(), mime_for_path(Path::new(req_norm)), false),
-        None => err_resp(StatusCode::NOT_FOUND, "not found in app.pak"),
+    if let Some(bytes) = pak.get(req_norm) {
+        return ok_bytes(bytes.to_vec(), mime_for_path(Path::new(req_norm)), false);
     }
+    const EXTS: &[&str] = &[".tsx", ".ts", ".jsx", ".js", ".mts", ".mjs"];
+    for ext in EXTS {
+        let cand = format!("{req_norm}{ext}");
+        if let Some(bytes) = pak.get(&cand) {
+            return ok_bytes(bytes.to_vec(), mime_for_path(Path::new(&cand)), false);
+        }
+    }
+    let trimmed = req_norm.trim_end_matches('/');
+    for ext in EXTS {
+        let cand = format!("{trimmed}/index{ext}");
+        if let Some(bytes) = pak.get(&cand) {
+            return ok_bytes(bytes.to_vec(), mime_for_path(Path::new(&cand)), false);
+        }
+    }
+    err_resp(StatusCode::NOT_FOUND, "not found in app.pak")
+}
+
+#[cfg(feature = "dev-cli")]
+fn resolve_disk_asset(app_dir: &Path, req_norm: &str) -> Option<(PathBuf, PathBuf)> {
+    let direct = app_dir.join(req_norm);
+    if direct.is_file() {
+        return Some((PathBuf::from(req_norm), direct));
+    }
+    const EXTS: &[&str] = &[".tsx", ".ts", ".jsx", ".js", ".mts", ".mjs"];
+    for ext in EXTS {
+        let cand_rel = format!("{req_norm}{ext}");
+        let cand = app_dir.join(&cand_rel);
+        if cand.is_file() {
+            return Some((PathBuf::from(cand_rel), cand));
+        }
+    }
+    let trimmed = req_norm.trim_end_matches('/');
+    for ext in EXTS {
+        let cand_rel = format!("{trimmed}/index{ext}");
+        let cand = app_dir.join(&cand_rel);
+        if cand.is_file() {
+            return Some((PathBuf::from(cand_rel), cand));
+        }
+    }
+    None
 }
 
 #[cfg(feature = "dev-cli")]

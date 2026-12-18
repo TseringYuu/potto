@@ -1,3 +1,4 @@
+use crate::core::import_scan;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::Statement;
 use oxc_codegen::Codegen;
@@ -8,7 +9,7 @@ use oxc_transformer::{JsxRuntime, TransformOptions, Transformer};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const IGNORED_DIRS: &[&str] = &[
     ".potto",
@@ -25,6 +26,7 @@ const IGNORED_DIRS: &[&str] = &[
 #[derive(Debug, Clone, Default)]
 pub struct TranspileConfig {
     pub jsx_import_source: Option<String>,
+    pub app_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -100,7 +102,87 @@ pub fn transpile_source(
         source.to_string()
     };
 
-    Ok(rewrite_css_imports(rel_path, &js_code))
+    let with_css = rewrite_css_imports(rel_path, &js_code);
+    if let Some(ref app_dir) = cfg.app_dir {
+        Ok(rewrite_extensionless_relative_imports(app_dir, rel_path, &with_css))
+    } else {
+        Ok(with_css)
+    }
+}
+
+/// Resolves extensionless relative TS/TSX/JS/JSX imports (`import App from "./App"`,
+/// `import { x } from "./components"`) against `app_dir` using AST specifier spans so
+/// browsers and WebViews receive exact module paths with accurate `import.meta.url`.
+fn rewrite_extensionless_relative_imports(app_dir: &Path, importer_rel: &Path, js_code: &str) -> String {
+    let spans = import_scan::extract_all_js_specifiers(js_code);
+    if spans.is_empty() {
+        return js_code.to_string();
+    }
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for (start, end, spec) in spans {
+        if !(spec.starts_with("./") || spec.starts_with("../")) {
+            continue;
+        }
+        if let Some(resolved_spec) = resolve_relative_spec_on_disk(app_dir, importer_rel, &spec) {
+            if end > start + 2 && end <= js_code.len() {
+                edits.push((start + 1, end - 1, resolved_spec));
+            }
+        }
+    }
+    if edits.is_empty() {
+        return js_code.to_string();
+    }
+    edits.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = js_code.to_string();
+    for (s, e, rep) in edits {
+        out.replace_range(s..e, &rep);
+    }
+    out
+}
+
+fn resolve_relative_spec_on_disk(app_dir: &Path, importer_rel: &Path, spec: &str) -> Option<String> {
+    let (clean_spec, suffix_qs) = match spec.find(['?', '#']) {
+        Some(idx) => (&spec[..idx], &spec[idx..]),
+        None => (spec, ""),
+    };
+    let base_dir = importer_rel.parent().unwrap_or_else(|| Path::new(""));
+    let norm = normalize_rel_path(&base_dir.join(clean_spec))?;
+    if app_dir.join(&norm).is_file() {
+        return None;
+    }
+    const EXTS: &[&str] = &[".tsx", ".ts", ".jsx", ".js", ".mts", ".mjs"];
+    for ext in EXTS {
+        let cand = format!("{norm}{ext}");
+        if app_dir.join(&cand).is_file() {
+            return Some(format!("{clean_spec}{ext}{suffix_qs}"));
+        }
+    }
+    let trimmed = clean_spec.trim_end_matches('/');
+    let norm_trimmed = norm.trim_end_matches('/');
+    for ext in EXTS {
+        let cand = format!("{norm_trimmed}/index{ext}");
+        if app_dir.join(&cand).is_file() {
+            return Some(format!("{trimmed}/index{ext}{suffix_qs}"));
+        }
+    }
+    None
+}
+
+fn normalize_rel_path(path: &Path) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop()?;
+            }
+            std::path::Component::Normal(seg) => {
+                parts.push(seg.to_string_lossy().into_owned());
+            }
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
 }
 
 /// Stage 1 static check across all user JS/JSX/TS/TSX files in `app_dir`.
@@ -288,6 +370,7 @@ export function App({ title }: Props) {
 "#;
         let cfg = TranspileConfig {
             jsx_import_source: Some("preact".into()),
+            ..Default::default()
         };
         let js = transpile_source(Path::new("src/App.tsx"), src, &cfg).unwrap();
         assert!(js.contains("preact/jsx-runtime"));
@@ -309,5 +392,34 @@ export function App({ title }: Props) {
         let src = "export const x = 42;\n";
         let out = transpile_source(Path::new("plain.js"), src, &TranspileConfig::default()).unwrap();
         assert_eq!(out, src);
+    }
+
+    #[test]
+    fn resolves_extensionless_relative_ts_and_directory_index_imports() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("potto-extless-{nanos}"));
+        fs::create_dir_all(dir.join("src/components")).unwrap();
+        fs::write(dir.join("src/App.tsx"), "export default function App(){return null;}\n").unwrap();
+        fs::write(dir.join("src/utils.ts"), "export const v = 1;\n").unwrap();
+        fs::write(dir.join("src/components/index.tsx"), "export const Btn = () => null;\n").unwrap();
+        let main_src = r#"
+import App from "./App";
+import { v } from "./utils";
+import { Btn } from "./components";
+const lazy = () => import("./utils");
+console.log(App, v, Btn, lazy);
+"#;
+        let cfg = TranspileConfig {
+            jsx_import_source: Some("react".into()),
+            app_dir: Some(dir.clone()),
+        };
+        let js = transpile_source(Path::new("src/main.tsx"), main_src, &cfg).unwrap();
+        assert!(js.contains("\"./App.tsx\""), "got: {js}");
+        assert!(js.contains("\"./utils.ts\""), "got: {js}");
+        assert!(js.contains("\"./components/index.tsx\""), "got: {js}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

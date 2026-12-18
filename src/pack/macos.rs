@@ -121,7 +121,19 @@ fn embed_macos_icon(app_dir: &Path, manifest: &AppManifest, res_dir: &Path) -> R
         ));
         let iconset = tmp_root.join("AppIcon.iconset");
         fs::create_dir_all(&iconset)?;
-        let sizes = [
+        // Avoid pointless upscaling (e.g. turning a 512px PNG into a 1.5MB 1024px .icns entry).
+        let src_px = Command::new("/usr/bin/sips")
+            .args(["-g", "pixelWidth"])
+            .arg(&src)
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.trim().strip_prefix("pixelWidth:").and_then(|v| v.trim().parse::<u32>().ok()))
+            })
+            .unwrap_or(512);
+        let mut sizes: Vec<(&str, u32)> = vec![
             ("icon_16x16.png", 16),
             ("icon_16x16@2x.png", 32),
             ("icon_32x32.png", 32),
@@ -131,8 +143,10 @@ fn embed_macos_icon(app_dir: &Path, manifest: &AppManifest, res_dir: &Path) -> R
             ("icon_256x256.png", 256),
             ("icon_256x256@2x.png", 512),
             ("icon_512x512.png", 512),
-            ("icon_512x512@2x.png", 1024),
         ];
+        if src_px >= 1024 {
+            sizes.push(("icon_512x512@2x.png", 1024));
+        }
         let mut sips_ok = true;
         for (fname, px) in sizes {
             let out = Command::new("/usr/bin/sips")

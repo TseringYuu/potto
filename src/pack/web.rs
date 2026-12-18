@@ -1,5 +1,6 @@
 use crate::core::deps::{self, PKG_SUBDIR};
 use crate::core::html_inject::{inject_runtime_head, synthesize_js_entry_html};
+use crate::core::import_scan;
 use crate::core::manifest::AppManifest;
 use crate::core::transpiler::{self, TranspileConfig};
 use crate::host::protocol::SYS_JS;
@@ -32,6 +33,7 @@ pub fn pack_web(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> R
     let (lock_opt, _) = deps::ensure_synced(app_dir, manifest, false)?;
     let cfg = TranspileConfig {
         jsx_import_source: manifest.effective_jsx_import_source(),
+        app_dir: Some(app_dir.to_path_buf()),
     };
 
     let folder = sanitize_bundle_name(&manifest.name)
@@ -212,11 +214,7 @@ fn walk_and_finalize_js(
             Some("js") | Some("mjs")
         ) {
             let raw = fs::read_to_string(&path)?;
-            let mut updated = if ts_rewrites.is_empty() {
-                raw.clone()
-            } else {
-                rewrite_specifiers(&raw, ts_rewrites)
-            };
+            let mut updated = rewrite_js_module_specifiers_ast(&raw, ts_rewrites);
             if updated.contains("/__potto__/css?href=") {
                 let rel = path.strip_prefix(out_root).unwrap_or(Path::new(""));
                 let depth = rel.components().count().saturating_sub(1);
@@ -314,6 +312,37 @@ fn rewrite_script_ext(path: &str) -> String {
     path.to_string()
 }
 
+/// AST-safe rewrite of relative TS/TSX/JSX/MTS import specifiers to `.js` in exported static Web JS.
+fn rewrite_js_module_specifiers_ast(js: &str, _ts_rewrites: &[(String, String)]) -> String {
+    let spans = import_scan::extract_all_js_specifiers(js);
+    if spans.is_empty() {
+        return js.to_string();
+    }
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for (start, end, spec) in spans {
+        if !(spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/')) {
+            continue;
+        }
+        let (clean, qs) = match spec.find(['?', '#']) {
+            Some(i) => (&spec[..i], &spec[i..]),
+            None => (spec.as_str(), ""),
+        };
+        let rewritten = rewrite_script_ext(clean);
+        if rewritten != clean && end > start + 2 && end <= js.len() {
+            edits.push((start + 1, end - 1, format!("{rewritten}{qs}")));
+        }
+    }
+    if edits.is_empty() {
+        return js.to_string();
+    }
+    edits.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = js.to_string();
+    for (s, e, rep) in edits {
+        out.replace_range(s..e, &rep);
+    }
+    out
+}
+
 fn rewrite_specifiers(text: &str, rewrites: &[(String, String)]) -> String {
     let mut out = text.to_string();
     for (old, new) in rewrites {
@@ -339,7 +368,8 @@ mod tests {
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::write(dir.join("app.toml"), "id = \"dev.test.web\"\nname = \"Web Demo\"\nentry = \"src/main.ts\"\n").unwrap();
         fs::write(dir.join("src/style.css"), "body { color: green; }\n").unwrap();
-        fs::write(dir.join("src/main.ts"), "import \"./style.css\";\nexport const x: number = 1;\n").unwrap();
+        fs::write(dir.join("src/helper.ts"), "export const msg: string = 'hi';\n").unwrap();
+        fs::write(dir.join("src/main.ts"), "import \"./style.css\";\nimport { msg } from \"./helper\";\nexport const x: string = msg;\n").unwrap();
 
         let manifest = AppManifest::load_from_dir(&dir).unwrap();
         let res = pack_web(&dir, &manifest, &PackOptions {
@@ -355,6 +385,7 @@ mod tests {
         let main_js = fs::read_to_string(web_dir.join("src/main.js")).unwrap();
         assert!(!main_js.contains("/__potto__/css?href="));
         assert!(main_js.contains("../__potto__/css_"));
+        assert!(main_js.contains("\"./helper.js\""), "extensionless import should become .js: {main_js}");
         let bridge = fs::read_to_string(web_dir.join("__potto__/bridge.js")).unwrap();
         assert!(bridge.contains("env: \"web\""));
         let _ = fs::remove_dir_all(&dir);

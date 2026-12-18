@@ -1,7 +1,8 @@
 use anyhow::Result;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Declaration, Expression, ImportDeclarationSpecifier, ModuleExportName, Statement,
+    BindingPattern, Declaration, Expression, ImportDeclarationSpecifier, LogicalOperator,
+    ModuleExportName, Statement,
 };
 use oxc_ast_visit::Visit;
 use oxc_parser::Parser;
@@ -670,6 +671,7 @@ pub fn patch_missing_cjs_named_exports(js_modules: &mut HashMap<String, String>)
         has_default: bool,
         default_reexport_from: Option<String>,
         default_local_ident: Option<String>,
+        default_cjs_ns_ident: Option<String>,
     }
 
     let mut info: HashMap<String, ModExports> = HashMap::new();
@@ -679,9 +681,22 @@ pub fn patch_missing_cjs_named_exports(js_modules: &mut HashMap<String, String>)
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, src, SourceType::mjs()).parse();
         let mut me = ModExports::default();
+        let mut default_ns_map: HashMap<String, String> = HashMap::new();
 
         for stmt in &parsed.program.body {
             match stmt {
+                Statement::VariableDeclaration(var_decl) => {
+                    // Detect esm.sh CJS tail pattern: `var G = Te(qe()), ..., Kt = G.default ?? G;`
+                    // where `G` holds the full CJS `exports` object (including dynamic properties
+                    // omitted from static exports when `G.default` is a function like `getMiniDecimal`).
+                    for d in &var_decl.declarations {
+                        if let BindingPattern::BindingIdentifier(id) = &d.id {
+                            if let Some(ns) = extract_cjs_default_ns(d.init.as_ref()) {
+                                default_ns_map.insert(id.name.to_string(), ns);
+                            }
+                        }
+                    }
+                }
                 Statement::ImportDeclaration(decl) => {
                     if let Some(target) = decl.source.value.as_str().strip_prefix("/__pkg__/") {
                         if let Some(specs) = &decl.specifiers {
@@ -735,6 +750,11 @@ pub fn patch_missing_cjs_named_exports(js_modules: &mut HashMap<String, String>)
                 _ => {}
             }
         }
+        if let Some(ref local_def) = me.default_local_ident {
+            if let Some(ns) = default_ns_map.get(local_def) {
+                me.default_cjs_ns_ident = Some(ns.clone());
+            }
+        }
         info.insert(fname.clone(), me);
     }
 
@@ -775,6 +795,8 @@ pub fn patch_missing_cjs_named_exports(js_modules: &mut HashMap<String, String>)
         }
     }
 
+    let mut patched_inner_exports: HashMap<String, HashSet<String>> = HashMap::new();
+
     for (target, names) in demanded {
         let Some(me) = info.get(&target) else { continue };
         if !me.has_default {
@@ -789,26 +811,98 @@ pub fn patch_missing_cjs_named_exports(js_modules: &mut HashMap<String, String>)
         }
 
         if let Some(ref inner) = me.default_reexport_from {
-            if let Some(code) = js_modules.get_mut(&target) {
+            let inner_ns_info = if me.star_targets.iter().any(|s| s == inner) {
+                info.get(inner).and_then(|im| {
+                    im.default_cjs_ns_ident
+                        .as_ref()
+                        .map(|ns| (ns.clone(), im.default_local_ident.clone()))
+                })
+            } else {
+                None
+            };
+            if let Some((ns, local_def)) = inner_ns_info {
+                // Patch the inner CJS module directly using the true CJS namespace `G` (before
+                // `G.default ?? G` unwraps a function default!), so `export *` re-exports it cleanly.
+                let already = patched_inner_exports.entry(inner.clone()).or_default();
+                let to_add: Vec<String> = missing
+                    .into_iter()
+                    .filter(|n| already.insert(n.clone()))
+                    .collect();
+                if !to_add.is_empty() {
+                    if let Some(code) = js_modules.get_mut(inner) {
+                        let mut bridge = String::from("\n/* potto CJS named-export bridge (ns) */\n");
+                        for name in &to_add {
+                            if let Some(ref ld) = local_def {
+                                bridge.push_str(&format!(
+                                    "const __potto_cjs_exp_{name} = {ns}?.{name} ?? {ld}?.{name};\nexport {{ __potto_cjs_exp_{name} as {name} }};\n"
+                                ));
+                            } else {
+                                bridge.push_str(&format!(
+                                    "const __potto_cjs_exp_{name} = {ns}?.{name};\nexport {{ __potto_cjs_exp_{name} as {name} }};\n"
+                                ));
+                            }
+                        }
+                        code.push_str(&bridge);
+                        patched_count += to_add.len();
+                    }
+                }
+            } else if let Some(code) = js_modules.get_mut(&target) {
                 let mut bridge = format!("\n/* potto CJS named-export bridge */\nimport __potto_cjs_def from \"/__pkg__/{inner}\";\n");
                 for name in &missing {
-                    bridge.push_str(&format!("export const {name} = __potto_cjs_def?.{name};\n"));
+                    bridge.push_str(&format!(
+                        "const __potto_cjs_exp_{name} = __potto_cjs_def?.{name};\nexport {{ __potto_cjs_exp_{name} as {name} }};\n"
+                    ));
                 }
                 code.push_str(&bridge);
                 patched_count += missing.len();
             }
         } else if let Some(ref local_def) = me.default_local_ident {
-            if let Some(code) = js_modules.get_mut(&target) {
-                let mut bridge = String::from("\n/* potto CJS named-export bridge */\n");
-                for name in &missing {
-                    bridge.push_str(&format!("export const {name} = {local_def}?.{name};\n"));
+            let already = patched_inner_exports.entry(target.clone()).or_default();
+            let to_add: Vec<String> = missing
+                .into_iter()
+                .filter(|n| already.insert(n.clone()))
+                .collect();
+            if !to_add.is_empty() {
+                if let Some(code) = js_modules.get_mut(&target) {
+                    let mut bridge = String::from("\n/* potto CJS named-export bridge */\n");
+                    for name in &to_add {
+                        if let Some(ref ns) = me.default_cjs_ns_ident {
+                            bridge.push_str(&format!(
+                                "const __potto_cjs_exp_{name} = {ns}?.{name} ?? {local_def}?.{name};\nexport {{ __potto_cjs_exp_{name} as {name} }};\n"
+                            ));
+                        } else {
+                            bridge.push_str(&format!(
+                                "const __potto_cjs_exp_{name} = {local_def}?.{name};\nexport {{ __potto_cjs_exp_{name} as {name} }};\n"
+                            ));
+                        }
+                    }
+                    code.push_str(&bridge);
+                    patched_count += to_add.len();
                 }
-                code.push_str(&bridge);
-                patched_count += missing.len();
             }
         }
     }
     patched_count
+}
+
+fn extract_cjs_default_ns(init: Option<&Expression<'_>>) -> Option<String> {
+    let expr = init?.without_parentheses();
+    if let Expression::LogicalExpression(log) = expr {
+        if matches!(log.operator, LogicalOperator::Coalesce | LogicalOperator::Or) {
+            if let (Expression::StaticMemberExpression(mem), Expression::Identifier(rhs)) =
+                (log.left.without_parentheses(), log.right.without_parentheses())
+            {
+                if mem.property.name == "default" {
+                    if let Expression::Identifier(lhs) = mem.object.without_parentheses() {
+                        if lhs.name == rhs.name {
+                            return Some(lhs.name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn collect_decl_names(decl: &Declaration<'_>, out: &mut HashSet<String>) {
@@ -950,7 +1044,35 @@ export { o as BarChart, t as LineChart, e as PieChart, m as MapChart };
         );
         let patched = patch_missing_cjs_named_exports(&mut mods);
         assert_eq!(patched, 1);
-        assert!(mods["colors-wrap.mjs"].contains("export const presetPalettes = __potto_cjs_def?.presetPalettes;"));
-        assert!(!mods["colors-wrap.mjs"].contains("export const generate ="));
+        assert!(mods["colors-wrap.mjs"].contains("__potto_cjs_def?.presetPalettes"));
+        assert!(mods["colors-wrap.mjs"].contains("as presetPalettes"));
+        assert!(!mods["colors-wrap.mjs"].contains("as generate"));
+    }
+
+    #[test]
+    fn bridges_cjs_named_exports_via_full_namespace_when_default_is_function() {
+        // Models @rc-component/mini-decimal@1.1.4 (antd/es/input-number):
+        // `G` holds `{ default: fn, toFixed: fn }`, while `Kt = G.default ?? G` is just `fn`.
+        let mut mods = HashMap::new();
+        mods.insert(
+            "rc-input-number.mjs".into(),
+            "import getDec, { toFixed } from \"/__pkg__/mini-wrap.mjs\";\nconsole.log(getDec, toFixed);\n".into(),
+        );
+        mods.insert(
+            "mini-wrap.mjs".into(),
+            "export * from \"/__pkg__/mini-inner.mjs\";\nexport { default } from \"/__pkg__/mini-inner.mjs\";\n".into(),
+        );
+        mods.insert(
+            "mini-inner.mjs".into(),
+            "var G = { default: () => 1, toFixed: () => '1.0' }, Kt = G.default ?? G;\nexport { Kt as default };\n".into(),
+        );
+        let patched = patch_missing_cjs_named_exports(&mut mods);
+        assert_eq!(patched, 1);
+        assert!(
+            mods["mini-inner.mjs"].contains("G?.toFixed ?? Kt?.toFixed"),
+            "expected inner CJS namespace bridge, got: {}",
+            mods["mini-inner.mjs"]
+        );
+        assert!(mods["mini-inner.mjs"].contains("export { __potto_cjs_exp_toFixed as toFixed };"));
     }
 }

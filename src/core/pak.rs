@@ -74,7 +74,7 @@ impl PakArchive {
             .map(String::from)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "dev-cli"))]
     pub fn file_count(&self) -> usize {
         self.files.len()
     }
@@ -88,6 +88,7 @@ pub fn pack_directory(app_dir: &Path) -> Result<(Vec<u8>, String, usize)> {
     let (lock_opt, _) = deps::ensure_synced(app_dir, &manifest, false)?;
     let cfg = TranspileConfig {
         jsx_import_source: manifest.effective_jsx_import_source(),
+        app_dir: Some(app_dir.to_path_buf()),
     };
 
     let mut rel_files = Vec::new();

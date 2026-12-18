@@ -116,7 +116,7 @@ fn tool_check(args: &Value) -> Result<Value> {
     let dir = dir_arg(args);
     let m = AppManifest::load_from_dir(&dir)?;
     let _p = PermissionPolicy::from_config(&dir, &m.permissions)?;
-    let cfg = TranspileConfig { jsx_import_source: m.effective_jsx_import_source() };
+    let cfg = TranspileConfig { jsx_import_source: m.effective_jsx_import_source(), ..Default::default() };
     let diagnostics = transpiler::check_app_scripts(&dir, &cfg)?;
     Ok(json!({ "ok": diagnostics.is_empty(), "manifest": m, "diagnostics": diagnostics }))
 }
@@ -127,7 +127,7 @@ fn tool_eval(args: &Value) -> Result<Value> {
     let m = AppManifest::load_from_dir(&dir)?;
     let _p = PermissionPolicy::from_config(&dir, &m.permissions)?;
     let (_, sync_report) = deps::ensure_synced(&dir, &m, false)?;
-    let cfg = TranspileConfig { jsx_import_source: m.effective_jsx_import_source() };
+    let cfg = TranspileConfig { jsx_import_source: m.effective_jsx_import_source(), ..Default::default() };
     let diagnostics = transpiler::check_app_scripts(&dir, &cfg)?;
     if !diagnostics.is_empty() {
         return Ok(json!({ "ok": false, "stage": "syntax", "diagnostics": diagnostics }));
