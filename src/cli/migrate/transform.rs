@@ -271,7 +271,7 @@ pub(super) fn analyze_and_transform_script(
         });
     }
 
-    edits.sort_by(|a, b| b.0.cmp(&a.0));
+    edits.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut out = raw.to_string();
     let mut last_start = usize::MAX;
     for (s, e, rep) in edits {

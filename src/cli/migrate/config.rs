@@ -234,7 +234,7 @@ pub(super) fn discover_aliases(src_dir: &Path, todos: &mut Vec<MigrateTodo>) -> 
     }
 
     let mut list: Vec<(String, String)> = map.into_iter().collect();
-    list.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    list.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
     list
 }
 

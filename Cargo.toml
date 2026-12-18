@@ -7,7 +7,6 @@ description = "A minimal app builder and runtime (macOS, Windows & Web)"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/TseringYuu/potto"
-homepage = "https://github.com/TseringYuu/potto"
 documentation = "https://github.com/TseringYuu/potto#readme"
 keywords = ["desktop", "webview", "agent", "zero-node", "bundler"]
 categories = ["development-tools", "gui", "command-line-utilities"]

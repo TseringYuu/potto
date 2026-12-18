@@ -1,6 +1,8 @@
 #[cfg(feature = "dev-cli")]
 use crate::core::deps;
-use crate::core::manifest::{AppManifest, TitlebarStyle};
+use crate::core::manifest::AppManifest;
+#[cfg(target_os = "macos")]
+use crate::core::manifest::TitlebarStyle;
 use crate::core::pak::{PakArchive, StandaloneLock, LOCK_FILE_NAME};
 use crate::core::policy::PermissionPolicy;
 use crate::host::protocol::handle_protocol_request;
@@ -38,6 +40,8 @@ use tao::window::WindowBuilder;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 use wry::WebViewBuilder;
+#[cfg(target_os = "windows")]
+use wry::WebViewBuilderExtWindows;
 
 #[cfg(all(target_os = "macos", feature = "dev-cli"))]
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
@@ -237,6 +241,7 @@ fn run_event_loop(
         .enable_all()
         .build()?;
 
+    #[allow(unused_mut)]
     let mut event_loop = EventLoopBuilder::<HostEvent>::with_user_event().build();
     #[cfg(target_os = "macos")]
     if headless {

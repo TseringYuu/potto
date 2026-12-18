@@ -545,7 +545,7 @@ fn rewrite_js_specifiers(source: &str, base: &Url, map: &HashMap<String, String>
             }
         }
     }
-    edits.sort_by(|a, b| b.0.cmp(&a.0));
+    edits.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut out = source.to_string();
     for (s, e, replacement) in edits {
         out.replace_range(s..e, &replacement);
@@ -564,7 +564,7 @@ fn rewrite_css_assets(css: &str, base: &Url, map: &HashMap<String, String>) -> S
             }
         }
     }
-    edits.sort_by(|a, b| b.0.cmp(&a.0));
+    edits.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut out = css.to_string();
     for (s, e, replacement) in edits {
         out.replace_range(s..e, &replacement);

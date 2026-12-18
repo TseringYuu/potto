@@ -122,7 +122,7 @@ fn rewrite_extensionless_relative_imports(app_dir: &Path, importer_rel: &Path, j
     if edits.is_empty() {
         return js_code.to_string();
     }
-    edits.sort_by(|a, b| b.0.cmp(&a.0));
+    edits.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut out = js_code.to_string();
     for (s, e, rep) in edits {
         out.replace_range(s..e, &rep);
@@ -221,7 +221,7 @@ fn rewrite_css_imports(rel_path: &Path, js_code: &str) -> String {
     if edits.is_empty() {
         return js_code.to_string();
     }
-    edits.sort_by(|a, b| b.0.cmp(&a.0));
+    edits.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut out = js_code.to_string();
     for (s, e, rep) in edits {
         out.replace_range(s..e, &rep);

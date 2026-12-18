@@ -328,7 +328,7 @@ fn rewrite_js_module_specifiers_ast(js: &str, _ts_rewrites: &[(String, String)])
     if edits.is_empty() {
         return js.to_string();
     }
-    edits.sort_by(|a, b| b.0.cmp(&a.0));
+    edits.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut out = js.to_string();
     for (s, e, rep) in edits {
         out.replace_range(s..e, &rep);

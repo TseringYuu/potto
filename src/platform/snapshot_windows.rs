@@ -1,5 +1,4 @@
-use std::cell::RefCell;
-use std::io::SeekFrom;
+use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
 use webview2_com::CapturePreviewCompletedHandler;
@@ -39,10 +38,11 @@ pub fn capture_png(webview: &WebView, tx: oneshot::Sender<Result<Vec<u8>, String
         return;
     };
 
-    let sender = RefCell::new(Some(tx));
+    let sender = Arc::new(Mutex::new(Some(tx)));
+    let handler_sender = Arc::clone(&sender);
     let stream_clone = stream.clone();
     let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
-        let Some(tx) = sender.borrow_mut().take() else {
+        let Some(tx) = handler_sender.lock().ok().and_then(|mut g| g.take()) else {
             return Ok(());
         };
         if let Err(err) = hr {
@@ -60,12 +60,13 @@ pub fn capture_png(webview: &WebView, tx: oneshot::Sender<Result<Vec<u8>, String
             &handler,
         )
     } {
-        let _ = tx.send(Err(format!("CapturePreview call error: {err}")));
+        if let Some(tx) = sender.lock().ok().and_then(|mut g| g.take()) {
+            let _ = tx.send(Err(format!("CapturePreview call error: {err}")));
+        }
     }
 }
 
 fn read_istream_all(stream: &IStream) -> Result<Vec<u8>, String> {
-    let _ = SeekFrom::Start(0);
     unsafe {
         let mut stat = STATSTG::default();
         stream
