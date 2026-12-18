@@ -21,17 +21,17 @@
 
 ---
 
-Like Electron and Tauri, `potto` turns web code into cross-platform native desktop applications and static Web bundles — **without `Node.js`, without `node_modules`, without user-side Rust toolchains, and without injecting a single byte of CSS or DOM into your `<body>`**.
-
-Built from the ground up for both human developers and AI coding agents (Claude Code, Codex, Cursor, Windsurf, Antigravity, Pi).
+Build macOS, Windows, and Web apps with web tech like Electron or Tauri — **without `Node.js`, without `node_modules`, and without UI lock-in**.
 
 ## Why `potto`?
 
-- **~1.25 MB Standalone Runtime Stub (`potto-runtime`)**: Dual-binary Cargo split ships a 4.4 MB developer CLI (`potto`) and a 1.25 MB standalone runtime stub (`potto-runtime` — zero `oxc`, zero `reqwest`/`rustls`, system `libsqlite3` on macOS). Real React + ECharts / Ant Design / KaTeX apps bundle to **2.0–3.0 MB** signed macOS `.app`s in **~250 ms**.
-- **Zero-Node Open-Source Ecosystem with 5-Layer AST Tree-Shaking**: Use real npm packages (`react`, `preact`, `vue`, `antd`, `echarts`, `recharts`, `three`, `katex`, `highlight.js`, `marked`, `lucide-react`, `zustand`, `zod`, `date-fns`, `@tanstack/react-table`, `xlsx`, etc.) via `[deps]` + `potto add` / `potto sync`. Embedded `oxc` scans your TS/JS/JSX/TSX AST to mirror **only used subpaths & dynamic `import()` targets**, prunes pure & star barrels locally (**-50% to -98%** smaller bundles), bridges dynamic CJS named exports, mirrors CSS `.woff2` fonts offline, and locks everything with SHA-256 `potto.lock`.
-- **Same Codebase across macOS + Windows + Static Web**: Import `potto:sys` (`env`, `fs`, `db`, `dialog`, `clipboard`, `net`, `exec`, `win`, `drop`, `events`). Desktop enforces a strict deny-by-default Rust capability sandbox (`app.toml [permissions]`); `potto pack --target web` materializes static CSS shims and embeds a graceful browser bridge (`env === "web"`) with zero 404s.
-- **Deterministic Headless Agent Loop (CLI + MCP)**: `check → eval --headless → inspect --screenshot → act (click / type / key / mock-dialog / eval-js) → patch --atomic → pack`. Runs in a persistent non-focus-stealing session with a native 60 FPS Rust `rAF` clock, GPU compositor screenshots, and Shadow-piercing DOM/layout audits.
-- **Built-in Node.js + Vite + React Migration (`potto migrate` + Skill)**: Automatically converts `package.json`, `tsconfig`/`vite.config` `@/*` path aliases, `.env` `VITE_*` & `import.meta.env`, `.json` imports, static asset URLs, and `public/` assets, while emitting structured `todos[]` for bundler-only idioms (CSS Modules, `?raw`, `BrowserRouter`, Tailwind).
+- **End-to-end autonomous AI workflow**: Built-in headless preview, real screenshots, click/type/layout inspection, and auto-rollback let AI agents (Claude Code, Codex, Cursor, Windsurf, Antigravity) design, build, verify, and ship without stealing your window focus.
+- **Shrink multi-GB projects down to megabytes**: No `Node.js`, no `node_modules`, no local Rust toolchain. Heavy frontend repos typically drop **under 50 MB** after migration, and packaged desktop apps are just **2–3 MB** (built in **~250 ms**).
+- **Real npm ecosystem, zero bundler pain**: Use React, Vue, Ant Design, ECharts, Three.js, KaTeX, and TypeScript/TSX directly — `potto` mirrors only the code you actually import and locks it offline.
+- **One codebase for macOS, Windows & Web**: Ship signed `.app`, single-file `.exe`, and static Web from the same source, with sandboxed native filesystem, SQLite, dialogs, clipboard, and networking via `potto:sys`.
+- **Zero UI opinions + built-in Vite migration**: Never injects CSS or DOM into your `<body>`; includes `potto migrate` and an Agent Skill to port existing Node.js + Vite + React projects smoothly.
+
+<sub>Curious how the 1.25 MB runtime stub and AST tree-shaker work under the hood? See [Architecture](docs/architecture.md).</sub>
 
 ---
 

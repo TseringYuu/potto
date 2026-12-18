@@ -21,17 +21,17 @@
 
 ---
 
-和 Electron、Tauri 一样，`potto` 将 Web 代码构建为跨平台原生桌面应用与静态 Web 站点——但**完全不依赖 `Node.js`、`node_modules` 或用户侧 Rust 编译链**，也**绝不向用户页面 `<body>` 注入任何 CSS、组件库或 DOM**，将 UI 与交互自由度 100% 交还给开发者与 AI Agent。
-
-面向人类开发者与主流 AI 编程助手（Claude Code、Codex、Cursor、Windsurf、Antigravity、Pi）原生设计。
+和 Electron、Tauri 一样，用 Web 技术构建 macOS、Windows 与 Web 应用——但**无需 `Node.js`、告别 `node_modules`、零 UI 侵入**。
 
 ## 核心特性
 
-- **约 1.25 MB 极简独立运行时壳（`potto-runtime`）**：通过双二进制 Cargo 裁剪分离出全功能开发 CLI（`potto`，4.4 MB）与极简交付壳（`potto-runtime`，1.25 MB，零 `oxc`、零 `reqwest`/`rustls`、macOS 动态链接系统 `libsqlite3`）。真实 React + ECharts / Ant Design / KaTeX 应用打包为签名 macOS `.app` 仅 **2.0–3.0 MB**，打包耗时 **~250 ms**。
-- **零 Node 开源生态 + 5 层 AST 按需树剪枝**：通过 `[deps]` + `potto add` / `potto sync` 直接使用主流 npm ESM 开源库（`react`、`preact`、`vue`、`antd`、`echarts`、`recharts`、`three`、`katex`、`highlight.js`、`marked`、`lucide-react`、`zustand`、`zod`、`date-fns`、`@tanstack/react-table`、`xlsx` 等）。内置 `oxc` 扫描 TS/JS/JSX/TSX AST，仅镜像实际引用的子路径与动态 `import()`，本地裁剪纯导出与星号 Barrel（体积直降 **50%–98%**），自动桥接动态 CJS 具名导出并离线镜像 CSS `.woff2` 字体，全部锁定至 SHA-256 `potto.lock`。
-- **一套代码同构交付 macOS + Windows + 静态 Web**：统一引入 `potto:sys`（`env`、`fs`、`db`、`dialog`、`clipboard`、`net`、`exec`、`win`、`drop`、`events`）。桌面端由 Rust 默认拒绝能力沙箱（`app.toml [permissions]`）严格隔离；`potto pack --target web` 自动物化静态 CSS 加载器并嵌入浏览器降级桥（`env === "web"`），零 404 部署至任意静态托管。
-- **确定性无头 Agent 闭环（CLI + MCP）**：`check → eval --headless → inspect --screenshot → act (click / type / key / mock-dialog / eval-js) → patch --atomic → pack`。在零抢焦点常驻后台会话中提供原生 60 FPS Rust `rAF` 时钟、GPU 合成器离屏截图与穿透 Shadow DOM 的几何布局诊断。
-- **内置 Node.js + Vite + React 一键迁移（`potto migrate` + Skill）**：自动转换 `package.json` 依赖、`tsconfig`/`vite.config` `@/*` 路径别名、`.env` `VITE_*` 与 `import.meta.env`、`.json` 导入、静态资源 URL 导入与 `public/` 文件，同时为 CSS Modules、`?raw`、`BrowserRouter`、Tailwind 等打包器特性输出带行号与改写指引的结构化 `todos[]`。
+- **AI 全程自主设计、开发、验证与打包**：内置不抢焦点的无头运行、真实截图、自动点击/输入/布局诊断与出错自动回滚，让 Claude Code、Codex、Cursor、Windsurf、Antigravity 等 Agent 独立跑完闭环。
+- **数 GB 项目瘦身至几十 MB，极速出包**：彻底摆脱 `Node.js`、`node_modules` 与本机 Rust 编译链。原有数百 MB 到数 GB 的前端项目迁入后通常可压到 **50 MB 以内**，最终独立桌面包仅 **2–3 MB**，**~250 ms** 完成打包。
+- **直接复用开源生态，告别打包器配置**：照常用 React、Vue、Ant Design、ECharts、Three.js、KaTeX 与 TypeScript/TSX，`potto` 自动按需精简依赖并离线锁定。
+- **一套代码交付 macOS、Windows 与 Web**：同一份代码一键输出 macOS `.app`、Windows `.exe` 与静态 Web，通过 `potto:sys` 统一提供带权限沙箱的文件读写、SQLite、弹窗、剪贴板与网络能力。
+- **100% 保留 UI 自由度，支持存量 Vite 项目迁移**：绝不向页面注入任何样式或组件框架；内置 `potto migrate` 命令与专属 Agent Skill，辅助 AI 平滑迁移现有 Node.js + Vite + React 项目。
+
+<sub>想了解 1.25 MB 运行时裁剪与按需依赖分析的底层实现？查看 [架构文档](docs/architecture.md)。</sub>
 
 ---
 
