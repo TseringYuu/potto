@@ -19,6 +19,10 @@ pub fn spawn_socket_server(
     }
     let _enter = rt.enter();
     let listener = UnixListener::bind(&socket_path)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+    }
     rt.spawn(async move {
         loop {
             match listener.accept().await {

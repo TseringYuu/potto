@@ -57,6 +57,7 @@ pub fn run_standalone(pak: PakArchive) -> anyhow::Result<()> {
         .get_text("app.toml")
         .ok_or_else(|| anyhow!("embedded app.pak is missing app.toml"))?;
     let manifest: AppManifest = toml::from_str(&raw_toml)?;
+    manifest.validate_fields()?;
     let import_map = pak
         .get_text(LOCK_FILE_NAME)
         .and_then(|s| serde_json::from_str::<StandaloneLock>(&s).ok())
@@ -71,26 +72,22 @@ pub fn run_standalone(pak: PakArchive) -> anyhow::Result<()> {
     run_standalone_loop(app_dir, manifest, policy, import_map, Arc::new(pak))
 }
 
-fn run_standalone_loop(
-    app_dir: PathBuf,
-    manifest: AppManifest,
-    policy: PermissionPolicy,
-    import_map: BTreeMap<String, String>,
-    pak: Arc<PakArchive>,
-) -> anyhow::Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
-
-    let event_loop = EventLoopBuilder::<HostEvent>::with_user_event().build();
-    let proxy = event_loop.create_proxy();
-
+fn build_window_and_webview(
+    event_loop: &tao::event_loop::EventLoop<HostEvent>,
+    proxy: &tao::event_loop::EventLoopProxy<HostEvent>,
+    shared: &Arc<RwLock<SharedAppState>>,
+    manifest: &AppManifest,
+    headless: bool,
+    initial_url: &str,
+) -> anyhow::Result<(tao::window::Window, wry::WebView)> {
     let mut wb = WindowBuilder::new()
         .with_title(&manifest.name)
         .with_inner_size(LogicalSize::new(manifest.window.width, manifest.window.height))
         .with_min_inner_size(LogicalSize::new(manifest.window.min_width, manifest.window.min_height))
         .with_resizable(manifest.window.resizable);
+    if headless {
+        wb = wb.with_focused(false).with_focusable(false);
+    }
 
     #[cfg(target_os = "macos")]
     if manifest.window.titlebar == TitlebarStyle::Overlay {
@@ -100,22 +97,7 @@ fn run_standalone_loop(
             .with_title_hidden(true);
     }
 
-    let window = wb.build(&event_loop)?;
-    let events = Arc::new(EventBus::new());
-    let shared = Arc::new(RwLock::new(SharedAppState {
-        app_dir,
-        manifest,
-        policy,
-        events,
-        pak: Some(pak),
-        import_map,
-        session_token: Uuid::new_v4().simple().to_string(),
-        reload_epoch: 1,
-        headless: false,
-        #[cfg(feature = "dev-cli")]
-        mock_dialogs: Arc::new(Mutex::new(VecDeque::new())),
-    }));
-
+    let window = wb.build(event_loop)?;
     let proto_state = shared.clone();
     let ipc_proxy = proxy.clone();
     let drop_state = shared.clone();
@@ -144,7 +126,7 @@ fn run_standalone_loop(
             }
             false
         })
-        .with_url(format!("{}/", app_origin()));
+        .with_url(initial_url);
 
     #[cfg(target_os = "windows")]
     {
@@ -152,6 +134,47 @@ fn run_standalone_loop(
     }
 
     let webview = builder.build(&window)?;
+    Ok((window, webview))
+}
+
+fn run_standalone_loop(
+    app_dir: PathBuf,
+    manifest: AppManifest,
+    policy: PermissionPolicy,
+    import_map: BTreeMap<String, String>,
+    pak: Arc<PakArchive>,
+) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+
+    let event_loop = EventLoopBuilder::<HostEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let events = Arc::new(EventBus::new());
+    let shared = Arc::new(RwLock::new(SharedAppState {
+        app_dir,
+        manifest: manifest.clone(),
+        policy,
+        events,
+        pak: Some(pak),
+        import_map,
+        session_token: Uuid::new_v4().simple().to_string(),
+        reload_epoch: 1,
+        headless: false,
+        #[cfg(feature = "dev-cli")]
+        mock_dialogs: Arc::new(Mutex::new(VecDeque::new())),
+    }));
+
+    let (window, webview) = build_window_and_webview(
+        &event_loop,
+        &proxy,
+        &shared,
+        &manifest,
+        false,
+        &format!("{}/", app_origin()),
+    )?;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -225,27 +248,10 @@ fn run_event_loop(
         spawn_dev_watcher(&rt, app_dir.clone(), proxy.clone());
     }
 
-    let mut wb = WindowBuilder::new()
-        .with_title(&manifest.name)
-        .with_inner_size(LogicalSize::new(manifest.window.width, manifest.window.height))
-        .with_min_inner_size(LogicalSize::new(manifest.window.min_width, manifest.window.min_height))
-        .with_resizable(manifest.window.resizable)
-        .with_focused(!headless)
-        .with_focusable(!headless);
-
-    #[cfg(target_os = "macos")]
-    if manifest.window.titlebar == TitlebarStyle::Overlay {
-        wb = wb
-            .with_titlebar_transparent(true)
-            .with_fullsize_content_view(true)
-            .with_title_hidden(true);
-    }
-
-    let window = wb.build(&event_loop)?;
     let events = Arc::new(EventBus::new());
     let shared = Arc::new(RwLock::new(SharedAppState {
         app_dir: app_dir.clone(),
-        manifest,
+        manifest: manifest.clone(),
         policy,
         events: events.clone(),
         pak,
@@ -256,42 +262,14 @@ fn run_event_loop(
         mock_dialogs: Arc::new(Mutex::new(VecDeque::new())),
     }));
 
-    let proto_state = shared.clone();
-    let ipc_proxy = proxy.clone();
-    let drop_state = shared.clone();
-    let drop_proxy = proxy.clone();
-
-    #[allow(unused_mut)]
-    let mut builder = WebViewBuilder::new()
-        .with_asynchronous_custom_protocol(PROTOCOL_SCHEME.into(), move |_id, req, resp| {
-            handle_protocol_request(proto_state.clone(), req, resp);
-        })
-        .with_ipc_handler(move |req| {
-            let _ = ipc_proxy.send_event(HostEvent::WebViewIpc { raw: req.into_body() });
-        })
-        .with_drag_drop_handler(move |ev| {
-            if let wry::DragDropEvent::Drop { paths, position } = ev {
-                if let Ok(mut guard) = drop_state.write() {
-                    guard.policy.grant_dropped_paths(&paths);
-                }
-                let path_strs: Vec<String> =
-                    paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-                let payload = json!({ "paths": path_strs, "pos": [position.0, position.1] });
-                let script = format!(
-                    "window.__pottoInternal && window.__pottoInternal.dispatchDrop({payload}.paths, {payload}.pos);"
-                );
-                let _ = drop_proxy.send_event(HostEvent::EvalScript { script });
-            }
-            false
-        })
-        .with_url(format!("{}/?__potto_reload=1", app_origin()));
-
-    #[cfg(target_os = "windows")]
-    {
-        builder = builder.with_https_scheme(true);
-    }
-
-    let webview = builder.build(&window)?;
+    let (window, webview) = build_window_and_webview(
+        &event_loop,
+        &proxy,
+        &shared,
+        &manifest,
+        headless,
+        &format!("{}/?__potto_reload=1", app_origin()),
+    )?;
     if headless {
         platform::apply_headless_window_style(&webview);
     }
@@ -320,9 +298,10 @@ fn run_event_loop(
             }
             Event::UserEvent(HostEvent::DevReload) => {
                 if let Ok((m, p, imap)) = reload_manifest_and_policy(&app_dir) {
-                    let epoch = update_shared(&shared, m.clone(), p, imap);
-                    window.set_title(&m.name);
-                    let _ = webview.load_url(&format!("{}/?__potto_reload={epoch}", app_origin()));
+                    if let Ok(epoch) = update_shared(&shared, m.clone(), p, imap) {
+                        window.set_title(&m.name);
+                        let _ = webview.load_url(&format!("{}/?__potto_reload={epoch}", app_origin()));
+                    }
                 }
             }
             Event::UserEvent(HostEvent::WebViewIpc { raw }) => {
@@ -393,17 +372,19 @@ fn run_event_loop(
                     let _ = reply.send(SessionReply::ok(info.unwrap_or(Value::Null)));
                 }
                 SessionCommand::Eval => match reload_manifest_and_policy(&app_dir) {
-                    Ok((m, p, imap)) => {
-                        let epoch = update_shared(&shared, m.clone(), p, imap);
-                        window.set_title(&m.name);
-                        window.set_inner_size(LogicalSize::new(m.window.width, m.window.height));
-                        pending_eval = Some((Instant::now(), reply));
-                        if let Err(e) = webview.load_url(&format!("{}/?__potto_reload={epoch}", app_origin())) {
-                            if let Some((_, tx)) = pending_eval.take() {
-                                let _ = tx.send(SessionReply::err(format!("load_url failed: {e}")));
+                    Ok((m, p, imap)) => match update_shared(&shared, m.clone(), p, imap) {
+                        Ok(epoch) => {
+                            window.set_title(&m.name);
+                            window.set_inner_size(LogicalSize::new(m.window.width, m.window.height));
+                            pending_eval = Some((Instant::now(), reply));
+                            if let Err(e) = webview.load_url(&format!("{}/?__potto_reload={epoch}", app_origin())) {
+                                if let Some((_, tx)) = pending_eval.take() {
+                                    let _ = tx.send(SessionReply::err(format!("load_url failed: {e}")));
+                                }
                             }
                         }
-                    }
+                        Err(e) => { let _ = reply.send(SessionReply::err(e)); }
+                    },
                     Err(e) => { let _ = reply.send(SessionReply::err(e)); }
                 },
                 SessionCommand::Inspect { screenshot } => {
@@ -550,13 +531,15 @@ fn update_shared(
     m: AppManifest,
     p: PermissionPolicy,
     imap: BTreeMap<String, String>,
-) -> u64 {
-    let mut g = shared.write().unwrap();
+) -> Result<u64, String> {
+    let mut g = shared
+        .write()
+        .map_err(|_| "shared app state lock poisoned".to_string())?;
     g.manifest = m;
     g.policy = p;
     g.import_map = imap;
     g.reload_epoch += 1;
-    g.reload_epoch
+    Ok(g.reload_epoch)
 }
 
 #[cfg(feature = "dev-cli")]

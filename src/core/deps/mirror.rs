@@ -1,211 +1,27 @@
+use super::{compute_deps_digest, LockedFile, PottoLock, LOCK_FILE, PKG_SUBDIR};
 use crate::core::import_scan::{
     analyze_and_prune_barrel, extract_all_js_specifiers, extract_css_asset_spans,
-    is_bare_specifier, match_dep_for_specifier, patch_missing_cjs_named_exports,
-    scan_app_imports, AppImportScan, BarrelAction,
+    is_bare_specifier, match_dep_for_specifier, patch_missing_cjs_named_exports, AppImportScan,
+    BarrelAction,
 };
 use crate::core::manifest::AppManifest;
-use anyhow::{anyhow, bail, Context, Result};
-use serde::{Deserialize, Serialize};
+use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::task::JoinSet;
 use url::Url;
 
-pub const LOCK_FILE: &str = "potto.lock";
-pub const PKG_SUBDIR: &str = ".potto/pkg";
 const MAX_MIRROR_MODULES: usize = 2500;
 const FETCH_CONCURRENCY: usize = 16;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PottoLock {
-    pub schema: u32,
-    pub registry: String,
-    pub deps_digest: String,
-    pub imports: BTreeMap<String, String>,
-    pub files: BTreeMap<String, LockedFile>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LockedFile {
-    pub url: String,
-    pub sha256: String,
-    pub bytes: usize,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct SyncReport {
-    pub synced: bool,
-    pub from_cache: bool,
-    pub duration_ms: u128,
-    pub dep_count: usize,
-    pub on_demand_entries: usize,
-    pub pruned_barrels: usize,
-    pub module_count: usize,
-    pub total_bytes: usize,
-}
-
-pub fn compute_deps_digest(manifest: &AppManifest, scan: &AppImportScan) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"potto-deps-v2\n");
-    hasher.update(manifest.effective_registry().as_bytes());
-    hasher.update(b"\n");
-    for (k, v) in &manifest.deps {
-        hasher.update(k.as_bytes());
-        hasher.update(b"=");
-        hasher.update(v.as_bytes());
-        hasher.update(b"\n");
-    }
-    hasher.update(if scan.has_jsx { b"jsx=1\n" } else { b"jsx=0\n" });
-    for (spec, usage) in &scan.imports {
-        if match_dep_for_specifier(spec, &manifest.deps).is_some() {
-            hasher.update(spec.as_bytes());
-            hasher.update(b":");
-            hasher.update(if usage.needs_full { b"*" } else { b"n" });
-            hasher.update(if usage.is_css { &b"c:"[..] } else { &b":"[..] });
-            for n in &usage.named {
-                hasher.update(n.as_bytes());
-                hasher.update(b",");
-            }
-            hasher.update(b"\n");
-        }
-    }
-    hex::encode(hasher.finalize())
-}
-
-pub fn load_lock(app_dir: &Path) -> Option<PottoLock> {
-    let raw = fs::read(app_dir.join(LOCK_FILE)).ok()?;
-    serde_json::from_slice(&raw).ok()
-}
-
-pub fn is_lock_fresh(app_dir: &Path, manifest: &AppManifest, scan: &AppImportScan) -> bool {
-    if manifest.deps.is_empty() {
-        return true;
-    }
-    let Some(lock) = load_lock(app_dir) else {
-        return false;
-    };
-    if lock.deps_digest != compute_deps_digest(manifest, scan) {
-        return false;
-    }
-    let pkg_dir = app_dir.join(PKG_SUBDIR);
-    lock.files.keys().all(|name| pkg_dir.join(name).is_file())
-}
-
-pub fn ensure_synced(
-    app_dir: &Path,
-    manifest: &AppManifest,
-    force: bool,
-) -> Result<(Option<PottoLock>, SyncReport)> {
-    let started = Instant::now();
-    if manifest.deps.is_empty() {
-        return Ok((
-            None,
-            SyncReport {
-                synced: false,
-                from_cache: true,
-                duration_ms: 0,
-                dep_count: 0,
-                on_demand_entries: 0,
-                pruned_barrels: 0,
-                module_count: 0,
-                total_bytes: 0,
-            },
-        ));
-    }
-    let scan = scan_app_imports(app_dir).unwrap_or_default();
-    if !force && is_lock_fresh(app_dir, manifest, &scan) {
-        let lock = load_lock(app_dir).unwrap();
-        let total_bytes: usize = lock.files.values().map(|f| f.bytes).sum();
-        return Ok((
-            Some(lock.clone()),
-            SyncReport {
-                synced: true,
-                from_cache: true,
-                duration_ms: started.elapsed().as_millis(),
-                dep_count: manifest.deps.len(),
-                on_demand_entries: lock.imports.len(),
-                pruned_barrels: 0,
-                module_count: lock.files.len(),
-                total_bytes,
-            },
-        ));
-    }
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()?;
-    let (lock, pruned_barrels) = rt.block_on(mirror_all(app_dir, manifest, &scan))?;
-    let total_bytes: usize = lock.files.values().map(|f| f.bytes).sum();
-    Ok((
-        Some(lock.clone()),
-        SyncReport {
-            synced: true,
-            from_cache: false,
-            duration_ms: started.elapsed().as_millis(),
-            dep_count: manifest.deps.len(),
-            on_demand_entries: lock.imports.len(),
-            pruned_barrels,
-            module_count: lock.files.len(),
-            total_bytes,
-        },
-    ))
-}
-
-/// Adds `pkg[@ver]` entries to `app.toml [deps]` and runs `ensure_synced`.
-pub fn add_deps_to_manifest(app_dir: &Path, specs: &[String]) -> Result<(Vec<(String, String)>, SyncReport)> {
-    if specs.is_empty() {
-        bail!("potto add requires at least one package spec (e.g. three@0.172.0 or preact)");
-    }
-    let manifest_path = app_dir.join("app.toml");
-    let raw = fs::read_to_string(&manifest_path)
-        .with_context(|| format!("failed to read {}", manifest_path.display()))?;
-    let mut doc: toml::Value = toml::from_str(&raw)?;
-    let manifest_before = AppManifest::load_for_deps(app_dir)?;
-    let registry = manifest_before.effective_registry();
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let client = build_http_client()?;
-
-    let mut added = Vec::new();
-    let table = doc
-        .as_table_mut()
-        .ok_or_else(|| anyhow!("app.toml root must be a TOML table"))?;
-    let deps_val = table
-        .entry("deps")
-        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
-    let deps_tbl = deps_val
-        .as_table_mut()
-        .ok_or_else(|| anyhow!("[deps] in app.toml must be a table"))?;
-
-    for spec in specs {
-        let (pkg, ver) = match split_pkg_spec(spec) {
-            (p, Some(v)) => (p, v),
-            (p, None) => {
-                let resolved = rt.block_on(resolve_latest_version(&client, &registry, &p))?;
-                (p, resolved)
-            }
-        };
-        deps_tbl.insert(pkg.clone(), toml::Value::String(ver.clone()));
-        added.push((pkg, ver));
-    }
-
-    fs::write(&manifest_path, toml::to_string_pretty(&doc)?)?;
-    let manifest_after = AppManifest::load_for_deps(app_dir)?;
-    let (_, report) = ensure_synced(app_dir, &manifest_after, true)?;
-    Ok((added, report))
-}
-
 #[derive(Clone)]
-struct RootEntry {
-    spec: String,
-    url: String,
-    wanted: Option<BTreeSet<String>>,
+pub(super) struct RootEntry {
+    pub spec: String,
+    pub url: String,
+    pub wanted: Option<BTreeSet<String>>,
 }
 
 fn collect_externals(manifest: &AppManifest) -> Vec<String> {
@@ -239,13 +55,12 @@ fn externals_for_spec(spec: &str, all_externals: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn build_on_demand_roots(manifest: &AppManifest, scan: &AppImportScan) -> Vec<RootEntry> {
+pub(super) fn build_on_demand_roots(manifest: &AppManifest, scan: &AppImportScan) -> Vec<RootEntry> {
     let registry = manifest.effective_registry();
     let all_ext = collect_externals(manifest);
     let mut roots: Vec<RootEntry> = Vec::new();
     let mut seen_specs: BTreeSet<String> = BTreeSet::new();
 
-    // Group user-imported specifiers by declared [deps] package.
     let mut used_by_dep: HashMap<&str, Vec<&str>> = HashMap::new();
     for spec in scan.imports.keys() {
         if let Some((dep_key, _)) = match_dep_for_specifier(spec, &manifest.deps) {
@@ -270,7 +85,6 @@ fn build_on_demand_roots(manifest: &AppManifest, scan: &AppImportScan) -> Vec<Ro
     for (dep_key, ver) in &manifest.deps {
         let matched = used_by_dep.get(dep_key.as_str());
         if let Some(specs) = matched {
-            // On-demand: ONLY mirror the exact root/subpath entries imported by user code!
             for &spec in specs {
                 let usage = &scan.imports[spec];
                 let wanted = if !usage.needs_full && !usage.is_css && !usage.named.is_empty() {
@@ -281,11 +95,9 @@ fn build_on_demand_roots(manifest: &AppManifest, scan: &AppImportScan) -> Vec<Ro
                 push_root(spec.to_string(), ver, wanted, usage.is_css);
             }
         } else {
-            // No source imports for this dep yet (e.g. right after `potto add`) -> mirror root entry.
             push_root(dep_key.clone(), ver, None, false);
         }
 
-        // Auto-register runtime helper subpaths needed by JSX/DOM frameworks.
         if dep_key == "react" {
             if scan.has_jsx || matched.is_none() {
                 push_root("react/jsx-runtime".into(), ver, None, false);
@@ -309,7 +121,7 @@ fn build_on_demand_roots(manifest: &AppManifest, scan: &AppImportScan) -> Vec<Ro
     roots
 }
 
-async fn mirror_all(
+pub(super) async fn mirror_all(
     app_dir: &Path,
     manifest: &AppManifest,
     scan: &AppImportScan,
@@ -433,7 +245,6 @@ async fn mirror_all(
                                 queue.push_back(child_url);
                             }
                         } else if is_bare_specifier(&spec) && !root_spec_set.contains(&spec) {
-                            // Automatic bare-specifier closure for externalized deps (e.g. react-dom/client).
                             if let Some((_, dep_ver)) = match_dep_for_specifier(&spec, &manifest.deps) {
                                 root_spec_set.insert(spec.clone());
                                 let ext = externals_for_spec(&spec, &all_ext);
@@ -468,8 +279,6 @@ async fn mirror_all(
         }
     }
 
-    // Rewrite module & CSS asset specifiers locally, run generic CJS named-export bridge,
-    // and write `.potto/pkg/` + lock entries.
     let mut rewritten_js: HashMap<String, String> = HashMap::new();
     let mut final_entries: Vec<(String, Url, Option<Vec<u8>>)> = Vec::new();
     for (local_name, (final_url, bytes, content_type)) in raw_modules {
@@ -544,7 +353,7 @@ fn merge_wanted(
             map.insert(url.to_string(), incoming);
         }
         Some(existing) => match (existing, incoming) {
-            (slot @ Some(_), None) => *slot = None, // another consumer needs full module
+            (slot @ Some(_), None) => *slot = None,
             (Some(set), Some(more)) => set.extend(more),
             (None, _) => {}
         },
@@ -616,7 +425,11 @@ async fn fetch_cached(
     Ok((final_url, bytes, content_type))
 }
 
-async fn resolve_latest_version(client: &reqwest::Client, registry: &str, pkg: &str) -> Result<String> {
+pub(super) async fn resolve_latest_version(
+    client: &reqwest::Client,
+    registry: &str,
+    pkg: &str,
+) -> Result<String> {
     let url = format!("{registry}/{pkg}?target=es2022");
     let resp = client.get(&url).send().await?;
     if !resp.status().is_success() {
@@ -647,7 +460,7 @@ fn parse_version_from_esm_path(text: &str, pkg: &str) -> Option<String> {
     if ver.is_empty() { None } else { Some(ver) }
 }
 
-fn split_pkg_spec(spec: &str) -> (String, Option<String>) {
+pub(super) fn split_pkg_spec(spec: &str) -> (String, Option<String>) {
     let trimmed = spec.trim();
     if let Some(rest) = trimmed.strip_prefix('@') {
         if let Some((scope_name, ver)) = rest.rsplit_once('@') {
@@ -713,7 +526,6 @@ fn resolve_remote_spec(base: &Url, spec: &str) -> Option<String> {
 fn resolve_css_remote_url(base: &Url, raw_ref: &str) -> Option<String> {
     if raw_ref.starts_with("http://") || raw_ref.starts_with("https://") {
         let parsed = Url::parse(raw_ref).ok()?;
-        // Mirror only same-host CDN assets (e.g. esm.sh) to avoid scraping external websites.
         if parsed.host_str() == base.host_str() {
             return Some(parsed.to_string());
         }
@@ -810,10 +622,10 @@ fn is_css_content(filename: &str, content_type: &str) -> bool {
     filename.ends_with(".css") || content_type.contains("text/css")
 }
 
-fn build_http_client() -> Result<reqwest::Client> {
+pub(super) fn build_http_client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
-        .user_agent("potto/0.2")
+        .user_agent(concat!("potto/", env!("CARGO_PKG_VERSION")))
         .build()?)
 }
 
@@ -898,8 +710,8 @@ import "katex/dist/katex.min.css";
         );
         let roots = build_on_demand_roots(&manifest, &scan);
         let specs: Vec<&str> = roots.iter().map(|r| r.spec.as_str()).collect();
-        assert!(!specs.contains(&"echarts")); // monolithic root skipped!
-        assert!(!specs.contains(&"katex")); // root skipped when only CSS imported!
+        assert!(!specs.contains(&"echarts"));
+        assert!(!specs.contains(&"katex"));
         assert!(specs.contains(&"echarts/core"));
         assert!(specs.contains(&"echarts/charts"));
         assert!(specs.contains(&"katex/dist/katex.min.css"));

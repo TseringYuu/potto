@@ -152,18 +152,36 @@ pub fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &Value)
                 .policy
                 .check_fs_read(Path::new(path))
                 .map_err(|e| ("PERMISSION_DENIED", e.to_string()))?;
-            let clean = canon.to_string_lossy();
-            let stripped = clean.trim_start_matches('/');
-            let encoded: String = stripped
-                .split('/')
-                .map(|seg| utf8_percent_encode(seg, NON_ALPHANUMERIC).to_string())
-                .collect::<Vec<_>>()
-                .join("/");
-            Ok(Value::String(format!(
-                "/__fs__/{}/{}",
-                guard.session_token, encoded
-            )))
+            Ok(Value::String(encode_scoped_fs_url(&guard.session_token, &canon)))
         }
         _ => Err(("UNKNOWN_METHOD", format!("unknown fs method '{method}'"))),
+    }
+}
+
+/// Encodes a canonical local path into a `/__fs__/<token>/...` URL consistently across macOS and Windows.
+pub fn encode_scoped_fs_url(session_token: &str, canon: &Path) -> String {
+    let raw = canon.to_string_lossy();
+    let no_verbatim = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let normalized = no_verbatim.replace('\\', "/");
+    let stripped = normalized.trim_start_matches('/');
+    let encoded: String = stripped
+        .split('/')
+        .map(|seg| utf8_percent_encode(seg, NON_ALPHANUMERIC).to_string())
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("/__fs__/{session_token}/{encoded}")
+}
+
+#[cfg(test)]
+mod fs_url_tests {
+    use super::*;
+
+    #[test]
+    fn encodes_unix_and_windows_verbatim_paths_cleanly() {
+        let unix = encode_scoped_fs_url("tok", Path::new("/Users/a b/report.csv"));
+        assert_eq!(unix, "/__fs__/tok/Users/a%20b/report%2Ecsv");
+
+        let win = encode_scoped_fs_url("tok", Path::new(r"\\?\C:\Users\Alice\out.png"));
+        assert_eq!(win, "/__fs__/tok/C%3A/Users/Alice/out%2Epng");
     }
 }

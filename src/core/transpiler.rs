@@ -11,17 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const IGNORED_DIRS: &[&str] = &[
-    ".potto",
-    ".git",
-    "target",
-    "dist",
-    "node_modules",
-    "screenshots",
-    "tests",
-    "__tests__",
-    "exports",
-];
+use crate::core::IGNORED_DIRS;
 
 #[derive(Debug, Clone, Default)]
 pub struct TranspileConfig {

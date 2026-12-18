@@ -2,18 +2,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[cfg(feature = "dev-cli")]
 use std::fs;
+use std::path::Path;
 #[cfg(feature = "dev-cli")]
-use std::path::{Path, PathBuf};
-#[cfg(feature = "dev-cli")]
+use std::path::PathBuf;
 use thiserror::Error;
 
 pub const CURRENT_SCHEMA: u32 = 1;
 
-#[cfg(feature = "dev-cli")]
 #[derive(Debug, Error)]
 pub enum ManifestError {
+    #[cfg(feature = "dev-cli")]
     #[error("manifest not found at {0}")]
     NotFound(PathBuf),
+    #[cfg(feature = "dev-cli")]
     #[error("failed to read manifest {path}: {source}")]
     Io {
         path: PathBuf,
@@ -176,12 +177,9 @@ impl AppManifest {
         Ok(manifest)
     }
 
-    #[cfg(feature = "dev-cli")]
-    fn validate_with_options(
-        &self,
-        app_dir: &Path,
-        require_entry_exists: bool,
-    ) -> Result<(), ManifestError> {
+    /// Validates all manifest fields without touching disk — runs in BOTH dev CLI
+    /// and standalone `potto-runtime` to block tampered `app.pak` path traversal (`manifest.id`, `entry`, etc.).
+    pub fn validate_fields(&self) -> Result<(), ManifestError> {
         if self.schema != CURRENT_SCHEMA {
             return Err(ManifestError::Validation(format!(
                 "unsupported schema {}, expected {}",
@@ -219,13 +217,6 @@ impl AppManifest {
                 self.entry
             )));
         }
-        if require_entry_exists && !app_dir.join(entry_path).exists() {
-            return Err(ManifestError::Validation(format!(
-                "entry file '{}' does not exist in {}",
-                self.entry,
-                app_dir.display()
-            )));
-        }
         if let Some(ref icon_rel) = self.icon {
             let icon_path = Path::new(icon_rel);
             if icon_rel.trim().is_empty()
@@ -237,13 +228,6 @@ impl AppManifest {
                 return Err(ManifestError::Validation(format!(
                     "icon '{}' must be a safe relative path inside the app directory",
                     icon_rel
-                )));
-            }
-            if require_entry_exists && !app_dir.join(icon_path).is_file() {
-                return Err(ManifestError::Validation(format!(
-                    "icon file '{}' does not exist in {}",
-                    icon_rel,
-                    app_dir.display()
                 )));
             }
         }
@@ -260,6 +244,32 @@ impl AppManifest {
                 return Err(ManifestError::Validation(format!(
                     "net permission '{}' must be a host pattern like 'api.github.com' or '*.example.com'",
                     host
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "dev-cli")]
+    fn validate_with_options(
+        &self,
+        app_dir: &Path,
+        require_entry_exists: bool,
+    ) -> Result<(), ManifestError> {
+        self.validate_fields()?;
+        if require_entry_exists && !app_dir.join(Path::new(&self.entry)).exists() {
+            return Err(ManifestError::Validation(format!(
+                "entry file '{}' does not exist in {}",
+                self.entry,
+                app_dir.display()
+            )));
+        }
+        if let Some(ref icon_rel) = self.icon {
+            if require_entry_exists && !app_dir.join(Path::new(icon_rel)).is_file() {
+                return Err(ManifestError::Validation(format!(
+                    "icon file '{}' does not exist in {}",
+                    icon_rel,
+                    app_dir.display()
                 )));
             }
         }
@@ -301,8 +311,7 @@ impl AppManifest {
     }
 }
 
-#[cfg(feature = "dev-cli")]
-fn is_valid_app_id(id: &str) -> bool {
+pub fn is_valid_app_id(id: &str) -> bool {
     if id.is_empty() || id.len() > 128 {
         return false;
     }
@@ -312,6 +321,24 @@ fn is_valid_app_id(id: &str) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     })
+}
+
+#[cfg(test)]
+mod standalone_manifest_tests {
+    use super::*;
+
+    #[test]
+    fn standalone_validation_rejects_id_traversal_and_unsafe_fields() {
+        let bad_id: AppManifest = toml::from_str("id = \"../../Desktop\"\nname = \"Evil\"\n").unwrap();
+        assert!(bad_id.validate_fields().is_err());
+
+        let bad_entry: AppManifest =
+            toml::from_str("id = \"dev.potto.ok\"\nname = \"Ok\"\nentry = \"../pwn.html\"\n").unwrap();
+        assert!(bad_entry.validate_fields().is_err());
+
+        let good: AppManifest = toml::from_str("id = \"dev.potto.ok\"\nname = \"Ok\"\n").unwrap();
+        assert!(good.validate_fields().is_ok());
+    }
 }
 
 #[cfg(all(test, feature = "dev-cli"))]

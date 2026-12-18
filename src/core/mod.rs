@@ -10,3 +10,18 @@ pub mod policy;
 pub mod snapshot;
 #[cfg(feature = "dev-cli")]
 pub mod transpiler;
+
+/// Single source of truth for workspace directories skipped by packing, snapshotting,
+/// AST checking, and import scanning.
+#[cfg(feature = "dev-cli")]
+pub const IGNORED_DIRS: &[&str] = &[
+    ".potto",
+    ".git",
+    "target",
+    "dist",
+    "node_modules",
+    "screenshots",
+    "tests",
+    "__tests__",
+    "exports",
+];

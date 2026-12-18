@@ -132,22 +132,35 @@ fn serve_scoped_fs(state: &Arc<RwLock<SharedAppState>>, path: &str) -> Response<
     if token != guard.session_token {
         return err_resp(StatusCode::FORBIDDEN, "invalid session token");
     }
-    let target = if cfg!(unix) && !rel_or_abs.starts_with('/') && !rel_or_abs.starts_with('.') {
-        let as_rel = Path::new(rel_or_abs);
-        if guard.policy.check_fs_read(as_rel).is_ok() {
-            as_rel.to_path_buf()
-        } else {
-            PathBuf::from(format!("/{rel_or_abs}"))
-        }
-    } else {
-        PathBuf::from(rel_or_abs)
-    };
+    let target = decode_scoped_fs_target(rel_or_abs, &guard.policy);
     match guard.policy.check_fs_read(&target) {
         Ok(canon) => match fs::read(&canon) {
             Ok(bytes) => ok_bytes(bytes, mime_for_path(&canon), false),
             Err(e) => err_resp(StatusCode::NOT_FOUND, &format!("read error: {e}")),
         },
         Err(e) => err_resp(StatusCode::FORBIDDEN, &e.to_string()),
+    }
+}
+
+fn decode_scoped_fs_target(
+    rel_or_abs: &str,
+    policy: &crate::core::policy::PermissionPolicy,
+) -> PathBuf {
+    let is_win_drive = rel_or_abs.len() >= 2
+        && rel_or_abs.as_bytes()[0].is_ascii_alphabetic()
+        && rel_or_abs.as_bytes()[1] == b':';
+    if is_win_drive {
+        return PathBuf::from(rel_or_abs);
+    }
+    if cfg!(unix) && !rel_or_abs.starts_with('/') && !rel_or_abs.starts_with('.') {
+        let as_rel = Path::new(rel_or_abs);
+        if policy.check_fs_read(as_rel).is_ok() {
+            as_rel.to_path_buf()
+        } else {
+            PathBuf::from(format!("/{rel_or_abs}"))
+        }
+    } else {
+        PathBuf::from(rel_or_abs)
     }
 }
 

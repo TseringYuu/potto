@@ -4,8 +4,12 @@ use percent_encoding::percent_decode_str;
 use serde_json::json;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+
+const MAX_HTTP_HEAD_BYTES: usize = 16 * 1024;
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Zero-Node static HTTP/1.1 preview server (`potto serve [dir] [--port 4173]`).
 /// If `dir` contains `app.toml`, exports a fresh static Web build into `.potto/web-preview`
@@ -59,12 +63,8 @@ pub fn run_serve(dir: PathBuf, host: String, port: u16, json_mode: bool) -> Resu
             let (mut stream, _) = listener.accept().await?;
             let root = serve_root.clone();
             tokio::spawn(async move {
-                let mut buf = [0u8; 8192];
-                let Ok(n) = stream.read(&mut buf).await else { return };
-                if n == 0 {
-                    return;
-                }
-                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let Ok(Some(req_bytes)) = read_http_head(&mut stream).await else { return };
+                let req_str = String::from_utf8_lossy(&req_bytes);
                 let first_line = req_str.lines().next().unwrap_or("");
                 let mut parts = first_line.split_whitespace();
                 let method = parts.next().unwrap_or("GET");
@@ -92,6 +92,26 @@ pub fn run_serve(dir: PathBuf, host: String, port: u16, json_mode: bool) -> Resu
     })
 }
 
+async fn read_http_head<R: AsyncRead + Unpin>(stream: &mut R) -> Result<Option<Vec<u8>>> {
+    let mut out = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 2048];
+    loop {
+        let n = tokio::time::timeout(HTTP_READ_TIMEOUT, stream.read(&mut chunk))
+            .await
+            .map_err(|_| anyhow::anyhow!("HTTP header read timeout"))??;
+        if n == 0 {
+            return Ok(if out.is_empty() { None } else { Some(out) });
+        }
+        out.extend_from_slice(&chunk[..n]);
+        if out.windows(4).any(|w| w == b"\r\n\r\n") {
+            return Ok(Some(out));
+        }
+        if out.len() >= MAX_HTTP_HEAD_BYTES {
+            return Ok(Some(out));
+        }
+    }
+}
+
 fn resolve_static(root: &Path, req_path: &str) -> (&'static str, &'static str, Vec<u8>) {
     let trimmed = req_path.trim_start_matches('/');
     let rel = if trimmed.is_empty() {
@@ -114,8 +134,19 @@ fn resolve_static(root: &Path, req_path: &str) -> (&'static str, &'static str, V
         return ("404 Not Found", "text/plain; charset=utf-8", b"not found".to_vec());
     };
 
-    match fs::read(&target) {
-        Ok(bytes) => ("200 OK", mime_for(&target), bytes),
+    // Canonicalize both root and target to defeat symlink escapes outside the static root.
+    let Ok(canon_root) = root.canonicalize() else {
+        return ("500 Internal Server Error", "text/plain; charset=utf-8", b"root error".to_vec());
+    };
+    let Ok(canon_target) = target.canonicalize() else {
+        return ("404 Not Found", "text/plain; charset=utf-8", b"not found".to_vec());
+    };
+    if !canon_target.starts_with(&canon_root) {
+        return ("403 Forbidden", "text/plain; charset=utf-8", b"forbidden".to_vec());
+    }
+
+    match fs::read(&canon_target) {
+        Ok(bytes) => ("200 OK", mime_for(&canon_target), bytes),
         Err(_) => ("500 Internal Server Error", "text/plain; charset=utf-8", b"read error".to_vec()),
     }
 }
@@ -144,5 +175,43 @@ fn mime_for(path: &Path) -> &'static str {
         "ttf" => "font/ttf",
         "txt" | "md" | "csv" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn resolve_static_blocks_symlink_escape_and_supports_spa_fallback() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("potto-serve-test-{nanos}"));
+        let root = base.join("public");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("index.html"), "<h1>SPA</h1>").unwrap();
+        let secret = base.join("secret.txt");
+        fs::write(&secret, "TOP_SECRET").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret, root.join("leak.txt")).unwrap();
+            let (status, _, _) = resolve_static(&root, "/leak.txt");
+            assert_eq!(status, "403 Forbidden");
+        }
+
+        let (st_ok, mime_ok, body_ok) = resolve_static(&root, "/index.html");
+        assert_eq!(st_ok, "200 OK");
+        assert!(mime_ok.starts_with("text/html"));
+        assert_eq!(body_ok, b"<h1>SPA</h1>");
+
+        let (st_spa, _, body_spa) = resolve_static(&root, "/dashboard/settings");
+        assert_eq!(st_spa, "200 OK");
+        assert_eq!(body_spa, b"<h1>SPA</h1>");
+
+        let (st_trav, _, _) = resolve_static(&root, "/../secret.txt");
+        assert_eq!(st_trav, "403 Forbidden");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

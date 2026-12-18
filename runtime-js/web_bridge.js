@@ -173,10 +173,17 @@
       stat: async (path) => {
         if (pickedFiles.has(path)) {
           const f = pickedFiles.get(path);
-          return { exists: true, is_dir: false, size: f.size };
+          return { path: String(path), is_dir: false, is_file: true, size: f.size };
         }
-        const v = localStorage.getItem(LS_PREFIX + path) ?? localStorage.getItem(LS_PREFIX + "b64:" + path);
-        return { exists: v !== null, is_dir: false, size: v ? v.length : 0 };
+        const textVal = localStorage.getItem(LS_PREFIX + path);
+        if (textVal !== null) {
+          return { path: String(path), is_dir: false, is_file: true, size: textVal.length };
+        }
+        const b64Val = localStorage.getItem(LS_PREFIX + "b64:" + path);
+        if (b64Val !== null) {
+          return { path: String(path), is_dir: false, is_file: true, size: base64ToBytes(b64Val).length };
+        }
+        throw webErr("NOT_FOUND", `File not found in browser storage: ${path}`);
       },
       mkdir: async () => ({ ok: true }),
       remove: async (path) => {

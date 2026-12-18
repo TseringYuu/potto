@@ -16,17 +16,7 @@ use std::time::Instant;
 
 const WEB_BRIDGE_JS: &str = include_str!("../../runtime-js/web_bridge.js");
 
-const IGNORED_DIRS: &[&str] = &[
-    ".potto",
-    ".git",
-    "target",
-    "dist",
-    "node_modules",
-    "screenshots",
-    "tests",
-    "__tests__",
-    "exports",
-];
+use crate::core::IGNORED_DIRS;
 
 pub fn pack_web(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> Result<Value> {
     let started = Instant::now();

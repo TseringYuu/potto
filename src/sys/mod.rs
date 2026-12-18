@@ -40,11 +40,32 @@ async fn execute_async(
     params: &Value,
 ) -> SysResult {
     match method {
-        m if m.starts_with("fs.") => fs::handle(state, m, params),
-        m if m.starts_with("db.") => db::handle(state, m, params),
+        m if m.starts_with("fs.") => {
+            let st = state.clone();
+            let meth = m.to_string();
+            let p = params.clone();
+            tokio::task::spawn_blocking(move || fs::handle(&st, &meth, &p))
+                .await
+                .map_err(|e| ("INTERNAL", format!("blocking task failed: {e}")))?
+        }
+        m if m.starts_with("db.") => {
+            let st = state.clone();
+            let meth = m.to_string();
+            let p = params.clone();
+            tokio::task::spawn_blocking(move || db::handle(&st, &meth, &p))
+                .await
+                .map_err(|e| ("INTERNAL", format!("blocking task failed: {e}")))?
+        }
         m if m.starts_with("exec.") => exec::handle(state, m, params).await,
         m if m.starts_with("net.") => net::handle(state, m, params).await,
-        m if m.starts_with("clipboard.") => dialog_clip::handle_clipboard(state, m, params),
+        m if m.starts_with("clipboard.") => {
+            let st = state.clone();
+            let meth = m.to_string();
+            let p = params.clone();
+            tokio::task::spawn_blocking(move || dialog_clip::handle_clipboard(&st, &meth, &p))
+                .await
+                .map_err(|e| ("INTERNAL", format!("blocking task failed: {e}")))?
+        }
         m if m.starts_with("events.") => events::handle(state, m, params),
         "win.setTitle" => {
             let title = required_str(params, "title")?.to_string();

@@ -29,17 +29,7 @@ pub struct StandaloneLock {
     pub imports: BTreeMap<String, String>,
 }
 #[cfg(feature = "dev-cli")]
-const IGNORED_DIRS: &[&str] = &[
-    ".potto",
-    ".git",
-    "target",
-    "dist",
-    "node_modules",
-    "screenshots",
-    "tests",
-    "__tests__",
-    "exports",
-];
+use crate::core::IGNORED_DIRS;
 
 #[derive(Debug, Clone)]
 pub struct PakArchive {

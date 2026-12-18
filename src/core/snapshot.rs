@@ -7,17 +7,7 @@ use thiserror::Error;
 
 const SNAPSHOT_DIR: &str = ".potto/snapshots";
 const MAX_SNAPSHOTS: usize = 10;
-const IGNORED_DIRS: &[&str] = &[
-    ".potto",
-    ".git",
-    "target",
-    "dist",
-    "node_modules",
-    "screenshots",
-    "tests",
-    "__tests__",
-    "exports",
-];
+use crate::core::IGNORED_DIRS;
 
 #[derive(Debug, Error)]
 pub enum SnapshotError {
@@ -127,6 +117,14 @@ impl SnapshotStore {
     }
 
     pub fn restore(&self, id: &str) -> Result<SnapshotMeta, SnapshotError> {
+        if id.is_empty()
+            || id.contains('/')
+            || id.contains('\\')
+            || id.contains("..")
+            || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(SnapshotError::NotFound(id.to_string()));
+        }
         let snap_dir = self.store_dir.join(id);
         let meta_path = snap_dir.join("meta.json");
         if !meta_path.is_file() {
@@ -217,6 +215,7 @@ mod tests {
         store.restore(&s1.id).unwrap();
         assert_eq!(fs::read_to_string(dir.join("index.html")).unwrap(), "<h1>v1</h1>");
         assert!(!dir.join("extra.js").exists());
+        assert!(store.restore("../escape").is_err());
 
         let _ = fs::remove_dir_all(dir);
     }

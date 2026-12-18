@@ -90,7 +90,7 @@ pub async fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &
         req = req.body(body.to_string());
     }
 
-    let resp = req
+    let mut resp = req
         .send()
         .await
         .map_err(|e| ("NET_ERROR", e.to_string()))?;
@@ -102,9 +102,17 @@ pub async fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &
             resp_headers.insert(k.to_string(), Value::String(s.to_string()));
         }
     }
-    let bytes = resp.bytes().await.map_err(|e| ("NET_ERROR", e.to_string()))?;
-    if bytes.len() > MAX_BODY_BYTES {
-        return Err(("TOO_LARGE", "response body exceeds 8MB limit".into()));
+    if let Some(cl) = resp.content_length() {
+        if cl as usize > MAX_BODY_BYTES {
+            return Err(("TOO_LARGE", "response body exceeds 8MB limit".into()));
+        }
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| ("NET_ERROR", e.to_string()))? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
+            return Err(("TOO_LARGE", "response body exceeds 8MB limit".into()));
+        }
+        bytes.extend_from_slice(&chunk);
     }
     let body = String::from_utf8_lossy(&bytes).into_owned();
 
@@ -180,27 +188,83 @@ pub async fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &
             .map_err(|e| ("PERMISSION_DENIED", e.to_string()))?;
 
         let mut cmd = tokio::process::Command::new(curl_bin);
-        cmd.args(["--silent", "--show-error", "--include", "--max-redirs", "0"])
-            .args(["--max-time", &format!("{timeout_secs:.2}")])
-            .args(["-X", &method_now]);
+        cmd.args([
+            "--silent",
+            "--show-error",
+            "--include",
+            "--max-redirs",
+            "0",
+            "--max-filesize",
+            &MAX_BODY_BYTES.to_string(),
+        ])
+        .args(["--max-time", &format!("{timeout_secs:.2}")])
+        .args(["-X", &method_now]);
         for h in &header_args {
             cmd.args(["-H", h]);
         }
-        if let Some(ref b) = body_now {
-            cmd.args(["--data-raw", b]);
+        if body_now.is_some() {
+            // Pass request body via stdin pipe rather than argv (avoids ps leaks and E2BIG limits).
+            cmd.args(["--data-binary", "@-"]);
+            cmd.stdin(std::process::Stdio::piped());
+        } else {
+            cmd.stdin(std::process::Stdio::null());
         }
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
         cmd.arg("--").arg(current_url.as_str());
 
-        let out = cmd
-            .output()
-            .await
+        let mut child = cmd
+            .spawn()
             .map_err(|e| ("NET_ERROR", format!("failed to run system curl: {e}")))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+
+        if let Some(body_str) = body_now.clone() {
+            if let Some(mut stdin) = child.stdin.take() {
+                // Write stdin concurrently so large uploads never deadlock with early server responses.
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let _ = stdin.write_all(body_str.as_bytes()).await;
+                    let _ = stdin.shutdown().await;
+                });
+            }
+        }
+
+        // Stream stdout with a hard cap (8MB body + 64KB header headroom) to prevent OOM.
+        let mut stdout_buf = Vec::new();
+        let max_capture = MAX_BODY_BYTES + 64 * 1024;
+        if let Some(mut stdout) = child.stdout.take() {
+            use tokio::io::AsyncReadExt;
+            let mut chunk = [0u8; 8192];
+            loop {
+                let n = stdout
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|e| ("NET_ERROR", format!("curl read error: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                if stdout_buf.len().saturating_add(n) > max_capture {
+                    let _ = child.kill().await;
+                    return Err(("TOO_LARGE", "response body exceeds 8MB limit".into()));
+                }
+                stdout_buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+        let mut stderr_buf = Vec::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            use tokio::io::AsyncReadExt;
+            let _ = stderr.read_to_end(&mut stderr_buf).await;
+        }
+        let exit_status = child
+            .wait()
+            .await
+            .map_err(|e| ("NET_ERROR", format!("curl wait error: {e}")))?;
+        if !exit_status.success() {
+            let err = String::from_utf8_lossy(&stderr_buf).trim().to_string();
             return Err(("NET_ERROR", if err.is_empty() { "HTTP request failed".into() } else { err }));
         }
 
-        let (status, resp_headers, body_bytes) = parse_http_response(&out.stdout)?;
+        let (status, resp_headers, body_bytes) = parse_http_response(&stdout_buf)?;
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if hop == 8 {
                 return Err(("NET_ERROR", "too many redirects".into()));

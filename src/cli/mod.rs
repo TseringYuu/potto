@@ -28,6 +28,10 @@ pub fn run(args: Vec<String>) -> Result<()> {
 
     let sub = args[0].as_str();
     let rest = &args[1..];
+    if rest.iter().any(|a| a == "-h" || a == "--help") {
+        print_subcommand_help(sub);
+        return Ok(());
+    }
     match sub {
         "add" => cmd_add(rest),
         "sync" => cmd_sync(rest),
@@ -380,6 +384,31 @@ fn parse_dir_and_json(args: &[String]) -> Result<(PathBuf, bool)> {
 
 fn emit(value: &Value, json_mode: bool) {
     println!("{}", if json_mode { serde_json::to_string(value).unwrap_or_default() } else { serde_json::to_string_pretty(value).unwrap_or_default() });
+}
+
+fn print_subcommand_help(sub: &str) {
+    let usage = match sub {
+        "add" => "USAGE: potto add [--dir <dir>] <pkg[@ver]> ... [--json]\nAdd npm ESM packages to app.toml [deps] and mirror them offline to .potto/pkg + potto.lock.",
+        "sync" => "USAGE: potto sync [dir] [--force] [--json]\nSync app.toml [deps] with on-demand AST tree-shaking into .potto/pkg + potto.lock.",
+        "check" => "USAGE: potto check [dir] [--json]\nValidate app.toml schema, permissions, and JS/JSX/TS/TSX syntax via embedded oxc.",
+        "eval" => "USAGE: potto eval [dir] [--headless|--visible] [--json]\nSnapshot and hot-reload app in a persistent non-focus-stealing WebView session.",
+        "inspect" => "USAGE: potto inspect [dir] [--screenshot <png>] [--json]\nRun Shadow-piercing DOM/ARIA/layout audit and optional native GPU PNG screenshot.",
+        "act" => "USAGE:\n  potto act [--dir <dir>] click <@ref|css> [--json]\n  potto act [--dir <dir>] type <@ref|css> <text> [--json]\n  potto act [--dir <dir>] key <key|chord> [target] [--hold-ms <ms>] [--json]\n  potto act [--dir <dir>] scroll <dx> <dy> [target] [--json]\n  potto act [--dir <dir>] resize <w> <h> [--json]\n  potto act [--dir <dir>] mock-dialog (<path> | --cancel) [--json]\n  potto act [--dir <dir>] eval-js <expr-or-async-body> [--json]",
+        "patch" => "USAGE: potto patch [dir] --file <rel> (--target <s> --replace <s> | --content <s> | --content-file <p>) [--atomic|--no-atomic] [--inspect] [--json]\nAtomically edit a file with optional hot-reload/inspect and automatic rollback on failure.",
+        "rollback" => "USAGE: potto rollback [dir] [snapshot_id] [--json]\nRestore a previous snapshot and hot-reload.",
+        "events" => "USAGE: potto events [dir] [--wait-ms <ms> | --push <json>] [--json]\nDrain GUI -> Agent events or push an Agent -> GUI event.",
+        "pack" => "USAGE: potto pack [dir] --target <macos|windows|web> [-o <dir>] [--runtime <bin>] [--sign <id>] [--json]\nZero-compiler packaging into standalone macOS .app, Windows .exe, or static Web.",
+        "serve" => "USAGE: potto serve [dir] [--port <4173>] [--host <127.0.0.1>] [--json]\nZero-Node local HTTP/1.1 static Web preview server with SPA fallback.",
+        "migrate" => "USAGE: potto migrate [src-dir] [--out <dst-dir>] [--dry-run] [--no-sync] [--json]\nMigrate a Node.js + Vite + React/Preact/Vue app to zero-Node potto and emit structured todos.",
+        "mcp" => "USAGE: potto mcp\nStart the JSON-RPC 2.0 MCP server over stdio.",
+        "dev" => "USAGE: potto dev [dir]\nLaunch a visible native window with automatic file-change hot-reload.",
+        "stop" => "USAGE: potto stop [dir] [--json]\nStop the background potto __host session daemon for this app directory.",
+        _ => {
+            print_help();
+            return;
+        }
+    };
+    println!("{usage}");
 }
 
 fn print_help() {

@@ -84,6 +84,10 @@ fn open_conn(path: &Path, read_only: bool) -> Result<Connection, String> {
     let conn = Connection::open_with_flags(path, flags).map_err(|e| e.to_string())?;
     conn.busy_timeout(Duration::from_millis(3000))
         .map_err(|e| e.to_string())?;
+    if !read_only {
+        // WAL mode eliminates reader/writer lock stalls under concurrent JS async calls.
+        let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+    }
     Ok(conn)
 }
 

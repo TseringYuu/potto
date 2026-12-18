@@ -25,23 +25,7 @@ pub fn handle_dialog(
         "dialog.openFile" => {
             let picked = match mocked {
                 Some(m) => m,
-                None => {
-                    let mut dlg = rfd::FileDialog::new().set_title(title);
-                    if let Some(filters) = params.get("filters").and_then(Value::as_array) {
-                        for f in filters {
-                            if let (Some(name), Some(exts)) = (
-                                f.get("name").and_then(Value::as_str),
-                                f.get("extensions").and_then(Value::as_array),
-                            ) {
-                                let list: Vec<&str> = exts.iter().filter_map(Value::as_str).collect();
-                                if !list.is_empty() {
-                                    dlg = dlg.add_filter(name, &list);
-                                }
-                            }
-                        }
-                    }
-                    dlg.pick_file()
-                }
+                None => apply_dialog_filters(rfd::FileDialog::new().set_title(title), params).pick_file(),
             };
             if let Some(ref p) = picked {
                 if let Ok(mut guard) = state.write() {
@@ -70,7 +54,7 @@ pub fn handle_dialog(
             let picked = match mocked {
                 Some(m) => m,
                 None => {
-                    let mut dlg = rfd::FileDialog::new().set_title(title);
+                    let mut dlg = apply_dialog_filters(rfd::FileDialog::new().set_title(title), params);
                     if let Some(name) = params.get("defaultName").and_then(Value::as_str) {
                         dlg = dlg.set_file_name(name);
                     }
@@ -88,6 +72,23 @@ pub fn handle_dialog(
         }
         _ => Err(("UNKNOWN_METHOD", format!("unknown dialog method '{method}'"))),
     }
+}
+
+fn apply_dialog_filters(mut dlg: rfd::FileDialog, params: &Value) -> rfd::FileDialog {
+    if let Some(filters) = params.get("filters").and_then(Value::as_array) {
+        for f in filters {
+            if let (Some(name), Some(exts)) = (
+                f.get("name").and_then(Value::as_str),
+                f.get("extensions").and_then(Value::as_array),
+            ) {
+                let list: Vec<&str> = exts.iter().filter_map(Value::as_str).collect();
+                if !list.is_empty() {
+                    dlg = dlg.add_filter(name, &list);
+                }
+            }
+        }
+    }
+    dlg
 }
 
 pub fn handle_clipboard(
