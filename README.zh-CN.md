@@ -8,7 +8,7 @@
   </picture>
 </p>
 
-**零 Node.js、100% 内容无关的 Agent-Native 应用运行时与构建工具（macOS · Windows · 静态 Web）**
+**极小的应用构建工具与运行时（mac & windows & web）**
 
 [![CI](https://github.com/TseringYuu/potto/actions/workflows/ci.yml/badge.svg)](https://github.com/TseringYuu/potto/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/TseringYuu/potto?include_prereleases&color=2563eb)](https://github.com/TseringYuu/potto/releases)

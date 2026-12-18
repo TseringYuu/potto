@@ -8,7 +8,7 @@
   </picture>
 </p>
 
-**Zero-Node, 100% content-agnostic Agent-Native runtime & builder for macOS, Windows, and Static Web**
+**A minimal app builder and runtime (macOS, Windows & Web)**
 
 [![CI](https://github.com/TseringYuu/potto/actions/workflows/ci.yml/badge.svg)](https://github.com/TseringYuu/potto/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/TseringYuu/potto?include_prereleases&color=2563eb)](https://github.com/TseringYuu/potto/releases)

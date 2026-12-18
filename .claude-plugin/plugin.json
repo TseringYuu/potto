@@ -1,7 +1,7 @@
 {
   "name": "potto",
   "version": "0.3.1",
-  "description": "Zero-Node, content-agnostic Agent-Native desktop (macOS/Windows) & static Web app runtime, builder, and Vite migration skills.",
+  "description": "A minimal app builder and runtime (macOS, Windows & Web) — zero Node.js, headless verification, and Vite migration skills.",
   "author": {
     "name": "Tsering Yuu",
     "url": "https://github.com/TseringYuu"

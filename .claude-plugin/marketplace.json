@@ -5,7 +5,7 @@
     "url": "https://github.com/TseringYuu"
   },
   "metadata": {
-    "description": "Zero-Node, content-agnostic Agent-Native desktop & static Web app runtime, builder, and Vite migration toolkit.",
+    "description": "A minimal app builder and runtime (macOS, Windows & Web) — zero Node.js, headless verification, and Vite migration.",
     "version": "0.3.1"
   },
   "plugins": [
