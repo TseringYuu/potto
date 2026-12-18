@@ -43,7 +43,14 @@ Paste this straight into your AI agent:
 Build a Hello World app using potto (https://github.com/TseringYuu/potto)
 ```
 
-If your AI service is fast enough, you can go from zero to a running app in **seconds**.
+Measured end-to-end times for that TypeScript Hello World app on Apple Silicon macOS:
+
+| Step | Command | Time | Result |
+| :--- | :--- | :---: | :--- |
+| Syntax & manifest check | `potto check` | **7 ms** | TS & schema validated |
+| Headless launch | `potto eval --headless` | **386 ms** (**43 ms** hot reload) | Live WebView session ready |
+| Verify + screenshot | `potto inspect --screenshot` | **37 ms** | DOM/layout audit + PNG capture |
+| Build & package | `potto pack --target macos` / `web` | **30 ms** / **6 ms** | **1.21 MB** signed `.app` / **18 KB** Web |
 
 ---
 

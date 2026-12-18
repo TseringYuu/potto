@@ -43,7 +43,14 @@
 使用 potto「https://github.com/TseringYuu/potto」构建一个 Hello World 应用
 ```
 
-如果你的 AI 服务足够快，你甚至可以在**数秒内**完成。
+该 TypeScript Hello World 应用在 Apple Silicon macOS 上的实测端到端耗时：
+
+| 阶段 | 命令 | 耗时 | 产出 |
+| :--- | :--- | :---: | :--- |
+| 语法与配置检查 | `potto check` | **7 ms** | TS 与配置校验通过 |
+| 无头启动 | `potto eval --headless` | **386 ms**（热重载 **43 ms**） | 后台 WebView 加载就绪 |
+| 验证 + 真实截图 | `potto inspect --screenshot` | **37 ms** | DOM / 布局诊断 + PNG 截图 |
+| 构建打包 | `potto pack --target macos` / `web` | **30 ms** / **6 ms** | **1.21 MB** 签名 `.app` / **18 KB** 静态 Web |
 
 ---
 
