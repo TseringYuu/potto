@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.1; ignored when publish=false)"
+        description: "Release tag (e.g. v0.4.0; ignored when publish=false)"
         required: false
         default: ""
         type: string
@@ -45,12 +45,19 @@ jobs:
         if: matrix.target == 'aarch64-apple-darwin'
         run: |
           cargo test --bin potto
+          cargo test --bin potto-tailwind
           cargo test --no-default-features --bin potto-runtime
 
-      - name: Build potto + potto-runtime (${{ matrix.target }})
+      - name: Build potto + potto-runtime + potto-tailwind (${{ matrix.target }})
         run: |
-          cargo build --release --target ${{ matrix.target }} --bin potto
+          cargo build --release --target ${{ matrix.target }} --bin potto --bin potto-tailwind
           cargo build --release --target ${{ matrix.target }} --no-default-features --bin potto-runtime
+
+      - name: Enforce macOS potto-runtime size budget (<= 1.6 MB)
+        run: |
+          SIZE=$(stat -f%z "target/${{ matrix.target }}/release/potto-runtime")
+          echo "potto-runtime (${{ matrix.target }}) = ${SIZE} bytes"
+          test "$SIZE" -le 1600000
 
       - name: Package release archive
         env:
@@ -59,9 +66,10 @@ jobs:
           mkdir -p release-out
           cp "target/${{ matrix.target }}/release/potto" release-out/potto
           cp "target/${{ matrix.target }}/release/potto-runtime" release-out/potto-runtime
+          cp "target/${{ matrix.target }}/release/potto-tailwind" release-out/potto-tailwind
           cp LICENSE README.md release-out/
           tar -czf "release-out/potto-${RELEASE_TAG}-${{ matrix.target }}.tar.gz" \
-            -C release-out potto potto-runtime LICENSE README.md
+            -C release-out potto potto-runtime potto-tailwind LICENSE README.md
           cp "target/${{ matrix.target }}/release/potto-runtime" \
             "release-out/potto-runtime-${RELEASE_TAG}-${{ matrix.target }}"
           ls -lh release-out/
@@ -89,11 +97,12 @@ jobs:
       - name: Run unit tests
         run: |
           cargo test --bin potto
+          cargo test --bin potto-tailwind
           cargo test --no-default-features --features sqlite-bundled --bin potto-runtime
 
-      - name: Build potto.exe + potto-runtime.exe
+      - name: Build potto.exe + potto-runtime.exe + potto-tailwind.exe
         run: |
-          cargo build --release --bin potto
+          cargo build --release --bin potto --bin potto-tailwind
           cargo build --release --no-default-features --features sqlite-bundled --bin potto-runtime
 
       - name: Package Windows release archive & standalone stub
@@ -104,8 +113,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path release-out | Out-Null
           Copy-Item target\release\potto.exe release-out\potto.exe
           Copy-Item target\release\potto-runtime.exe release-out\potto-runtime.exe
+          Copy-Item target\release\potto-tailwind.exe release-out\potto-tailwind.exe
           Copy-Item LICENSE, README.md release-out\
-          Compress-Archive -Path release-out\potto.exe, release-out\potto-runtime.exe, release-out\LICENSE, release-out\README.md `
+          Compress-Archive -Path release-out\potto.exe, release-out\potto-runtime.exe, release-out\potto-tailwind.exe, release-out\LICENSE, release-out\README.md `
             -DestinationPath "release-out\potto-$($env:RELEASE_TAG)-x86_64-pc-windows-msvc.zip" -Force
           Copy-Item target\release\potto-runtime.exe "release-out\potto-runtime-$($env:RELEASE_TAG)-x86_64-pc-windows-msvc.exe"
           Get-ChildItem release-out\

@@ -17,6 +17,13 @@ use url::Url;
 const MAX_MIRROR_MODULES: usize = 2500;
 const FETCH_CONCURRENCY: usize = 16;
 
+#[derive(Default)]
+pub(super) struct MirrorStats {
+    pub pruned_barrels: usize,
+    pub global_cache_hits: usize,
+    pub network_fetches: usize,
+}
+
 #[derive(Clone)]
 pub(super) struct RootEntry {
     pub spec: String,
@@ -125,7 +132,7 @@ pub(super) async fn mirror_all(
     app_dir: &Path,
     manifest: &AppManifest,
     scan: &AppImportScan,
-) -> Result<(PottoLock, usize)> {
+) -> Result<(PottoLock, MirrorStats)> {
     let registry = manifest.effective_registry();
     let all_ext = collect_externals(manifest);
     let client = build_http_client()?;
@@ -136,6 +143,11 @@ pub(super) async fn mirror_all(
     fs::create_dir_all(&pkg_dir)?;
     let global_cache = global_cache_dir();
     let _ = fs::create_dir_all(&global_cache);
+    let bypass_cache = env_flag_enabled("POTTO_NO_CACHE");
+    let fallback_reg = std::env::var("POTTO_FALLBACK_REGISTRY")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
 
     let mut roots = build_on_demand_roots(manifest, scan);
     let mut url_to_local: HashMap<String, String> = HashMap::new();
@@ -145,7 +157,7 @@ pub(super) async fn mirror_all(
     let mut raw_modules: HashMap<String, (Url, Vec<u8>, String)> = HashMap::new();
     let mut root_urls: Vec<(String, String)> = Vec::new();
     let mut root_spec_set: BTreeSet<String> = BTreeSet::new();
-    let mut pruned_barrels = 0usize;
+    let mut stats = MirrorStats::default();
 
     for r in roots.drain(..) {
         root_spec_set.insert(r.spec.clone());
@@ -176,15 +188,30 @@ pub(super) async fn mirror_all(
         for req_url in batch {
             let c = client.clone();
             let cache = global_cache.clone();
+            let primary_reg = registry.clone();
+            let fb_reg = fallback_reg.clone();
             join_set.spawn(async move {
-                let res = fetch_cached(&c, &cache, &req_url).await;
+                let res = fetch_cached(
+                    &c,
+                    &cache,
+                    &req_url,
+                    bypass_cache,
+                    &primary_reg,
+                    fb_reg.as_deref(),
+                )
+                .await;
                 (req_url, res)
             });
         }
 
         while let Some(joined) = join_set.join_next().await {
             let (req_url, res) = joined?;
-            let (mut final_url, mut bytes, mut content_type) = res?;
+            let (mut final_url, mut bytes, mut content_type, from_global_cache) = res?;
+            if from_global_cache {
+                stats.global_cache_hits += 1;
+            } else {
+                stats.network_fetches += 1;
+            }
             let wanted = wanted_by_url.get(&req_url).cloned().flatten();
 
             let mut local_name = local_filename_for(&final_url, &content_type, wanted.as_ref());
@@ -207,16 +234,30 @@ pub(super) async fn mirror_all(
                             }
                             BarrelAction::Pruned(pruned_js) => {
                                 bytes = pruned_js.into_bytes();
-                                pruned_barrels += 1;
+                                stats.pruned_barrels += 1;
                             }
                             BarrelAction::MassiveStarBarrel => {
                                 let tree_url = append_exports_query(&final_url, wanted_set);
-                                if let Ok((tfu, tbytes, tct)) = fetch_cached(&client, &global_cache, &tree_url).await {
+                                if let Ok((tfu, tbytes, tct, tcached)) = fetch_cached(
+                                    &client,
+                                    &global_cache,
+                                    &tree_url,
+                                    bypass_cache,
+                                    &registry,
+                                    fallback_reg.as_deref(),
+                                )
+                                .await
+                                {
+                                    if tcached {
+                                        stats.global_cache_hits += 1;
+                                    } else {
+                                        stats.network_fetches += 1;
+                                    }
                                     final_url = tfu;
                                     bytes = tbytes;
                                     content_type = tct;
                                     local_name = local_filename_for(&final_url, &content_type, Some(wanted_set));
-                                    pruned_barrels += 1;
+                                    stats.pruned_barrels += 1;
                                 }
                             }
                             BarrelAction::None => {}
@@ -340,7 +381,7 @@ pub(super) async fn mirror_all(
         files: locked_files,
     };
     fs::write(app_dir.join(LOCK_FILE), serde_json::to_vec_pretty(&lock)?)?;
-    Ok((lock, pruned_barrels))
+    Ok((lock, stats))
 }
 
 fn merge_wanted(
@@ -373,41 +414,42 @@ async fn fetch_cached(
     client: &reqwest::Client,
     cache_dir: &Path,
     url: &str,
-) -> Result<(Url, Vec<u8>, String)> {
+    bypass_cache: bool,
+    primary_registry: &str,
+    fallback_registry: Option<&str>,
+) -> Result<(Url, Vec<u8>, String, bool)> {
     let key = hex::encode(Sha256::digest(url.as_bytes()));
     let meta_path = cache_dir.join(format!("{key}.meta.json"));
     let body_path = cache_dir.join(format!("{key}.body"));
-    if meta_path.is_file() && body_path.is_file() {
+    if !bypass_cache && meta_path.is_file() && body_path.is_file() {
         if let (Ok(meta_raw), Ok(body)) = (fs::read(&meta_path), fs::read(&body_path)) {
-            if let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&meta_raw) {
-                if let (Some(fu), Some(ct)) = (
-                    meta.get("final_url").and_then(|v| v.as_str()),
-                    meta.get("content_type").and_then(|v| v.as_str()),
-                ) {
-                    if let Ok(parsed) = Url::parse(fu) {
-                        return Ok((parsed, body, ct.to_string()));
+            if !body.is_empty() {
+                if let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&meta_raw) {
+                    if let (Some(fu), Some(ct)) = (
+                        meta.get("final_url").and_then(|v| v.as_str()),
+                        meta.get("content_type").and_then(|v| v.as_str()),
+                    ) {
+                        if let Ok(parsed) = Url::parse(fu) {
+                            return Ok((parsed, body, ct.to_string(), true));
+                        }
                     }
                 }
             }
         }
     }
 
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .with_context(|| format!("failed to fetch {url}"))?;
-    if !resp.status().is_success() {
-        bail!("HTTP {} fetching dependency {}", resp.status(), url);
-    }
-    let final_url = resp.url().clone();
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/javascript")
-        .to_string();
-    let bytes = resp.bytes().await?.to_vec();
+    let (final_url, bytes, content_type) = match fetch_with_retry(client, url).await {
+        Ok(ok) => ok,
+        Err(primary_err) => {
+            if let Some(fb_url) = rewrite_to_fallback_registry(url, primary_registry, fallback_registry) {
+                fetch_with_retry(client, &fb_url)
+                    .await
+                    .with_context(|| format!("primary fetch failed ({primary_err}); fallback {fb_url} also failed"))?
+            } else {
+                return Err(primary_err);
+            }
+        }
+    };
 
     let meta = serde_json::json!({
         "final_url": final_url.as_str(),
@@ -422,7 +464,66 @@ async fn fetch_cached(
     if fs::write(&tmp_meta, serde_json::to_vec(&meta).unwrap_or_default()).is_ok() {
         let _ = fs::rename(&tmp_meta, &meta_path);
     }
-    Ok((final_url, bytes, content_type))
+    Ok((final_url, bytes, content_type, false))
+}
+
+async fn fetch_with_retry(client: &reqwest::Client, url: &str) -> Result<(Url, Vec<u8>, String)> {
+    const MAX_ATTEMPTS: usize = 3;
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        if attempt > 0 {
+            let backoff_ms = 300u64 * (1u64 << (attempt - 1));
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        }
+        match client.get(url).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    let final_url = resp.url().clone();
+                    let content_type = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("application/javascript")
+                        .to_string();
+                    match resp.bytes().await {
+                        Ok(b) => return Ok((final_url, b.to_vec(), content_type)),
+                        Err(e) => {
+                            last_err = Some(anyhow::Error::new(e).context(format!("failed reading body of {url}")));
+                        }
+                    }
+                } else if status.as_u16() == 429 || status.is_server_error() {
+                    last_err = Some(anyhow::anyhow!("HTTP {status} fetching dependency {url}"));
+                } else {
+                    bail!("HTTP {status} fetching dependency {url}");
+                }
+            }
+            Err(e) => {
+                last_err = Some(anyhow::Error::new(e).context(format!("failed to fetch {url}")));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to fetch {url}")))
+}
+
+fn rewrite_to_fallback_registry(
+    url: &str,
+    primary_registry: &str,
+    fallback_registry: Option<&str>,
+) -> Option<String> {
+    let fb = fallback_registry?.trim_end_matches('/');
+    let primary = primary_registry.trim_end_matches('/');
+    if fb.is_empty() || fb == primary {
+        return None;
+    }
+    url.strip_prefix(primary).map(|rest| format!("{fb}{rest}"))
+}
+
+fn env_flag_enabled(name: &str) -> bool {
+    matches!(
+        std::env::var(name).ok().as_deref().map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
 }
 
 pub(super) async fn resolve_latest_version(
@@ -430,23 +531,65 @@ pub(super) async fn resolve_latest_version(
     registry: &str,
     pkg: &str,
 ) -> Result<String> {
+    match resolve_latest_from_registry(client, registry, pkg).await {
+        Ok(ver) => Ok(ver),
+        Err(primary_err) => {
+            if let Ok(fb) = std::env::var("POTTO_FALLBACK_REGISTRY") {
+                let fb = fb.trim().trim_end_matches('/');
+                if !fb.is_empty() && fb != registry.trim_end_matches('/') {
+                    return resolve_latest_from_registry(client, fb, pkg)
+                        .await
+                        .with_context(|| {
+                            format!("primary registry failed ({primary_err}); fallback {fb} also failed")
+                        });
+                }
+            }
+            Err(primary_err)
+        }
+    }
+}
+
+async fn resolve_latest_from_registry(
+    client: &reqwest::Client,
+    registry: &str,
+    pkg: &str,
+) -> Result<String> {
     let url = format!("{registry}/{pkg}?target=es2022");
-    let resp = client.get(&url).send().await?;
-    if !resp.status().is_success() {
-        bail!("failed to resolve latest version for '{pkg}' (HTTP {})", resp.status());
-    }
-    if let Some(esm_path) = resp.headers().get("x-esm-path").and_then(|v| v.to_str().ok()) {
-        if let Some(ver) = parse_version_from_esm_path(esm_path, pkg) {
-            return Ok(ver);
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(300u64 * (1u64 << (attempt - 1)))).await;
+        }
+        match client.get(&url).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    if let Some(esm_path) = resp.headers().get("x-esm-path").and_then(|v| v.to_str().ok()) {
+                        if let Some(ver) = parse_version_from_esm_path(esm_path, pkg) {
+                            return Ok(ver);
+                        }
+                    }
+                    let body = resp.text().await?;
+                    if let Some(first_line) = body.lines().next() {
+                        if let Some(ver) = parse_version_from_esm_path(first_line, pkg) {
+                            return Ok(ver);
+                        }
+                    }
+                    return Ok("latest".into());
+                } else if status.as_u16() == 429 || status.is_server_error() {
+                    last_err = Some(anyhow::anyhow!(
+                        "failed to resolve latest version for '{pkg}' (HTTP {status})"
+                    ));
+                } else {
+                    bail!("failed to resolve latest version for '{pkg}' (HTTP {status})");
+                }
+            }
+            Err(e) => {
+                last_err = Some(anyhow::Error::new(e).context(format!("failed to resolve '{pkg}'")));
+            }
         }
     }
-    let body = resp.text().await?;
-    if let Some(first_line) = body.lines().next() {
-        if let Some(ver) = parse_version_from_esm_path(first_line, pkg) {
-            return Ok(ver);
-        }
-    }
-    Ok("latest".into())
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to resolve latest version for '{pkg}'")))
 }
 
 fn parse_version_from_esm_path(text: &str, pkg: &str) -> Option<String> {
@@ -630,6 +773,12 @@ pub(super) fn build_http_client() -> Result<reqwest::Client> {
 }
 
 fn global_cache_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("POTTO_CACHE_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("potto")
@@ -717,5 +866,25 @@ import "katex/dist/katex.min.css";
         assert!(specs.contains(&"katex/dist/katex.min.css"));
         let charts = roots.iter().find(|r| r.spec == "echarts/charts").unwrap();
         assert_eq!(charts.wanted.as_ref().unwrap(), &BTreeSet::from(["BarChart".into()]));
+    }
+
+    #[test]
+    fn rewrites_url_to_fallback_registry_only_when_prefix_matches() {
+        assert_eq!(
+            rewrite_to_fallback_registry(
+                "https://esm.sh/react@19.0.0?target=es2022",
+                "https://esm.sh",
+                Some("https://esm.mirror.example/")
+            ),
+            Some("https://esm.mirror.example/react@19.0.0?target=es2022".into())
+        );
+        assert_eq!(
+            rewrite_to_fallback_registry(
+                "https://esm.sh/react@19.0.0",
+                "https://esm.sh",
+                Some("https://esm.sh")
+            ),
+            None
+        );
     }
 }

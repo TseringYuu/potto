@@ -345,6 +345,22 @@
       0,
       Math.round((document.documentElement?.scrollWidth || vw) - vw)
     );
+    const nav = performance.getEntriesByType?.("navigation")?.[0];
+    const paints = performance.getEntriesByType?.("paint") || [];
+    const fp =
+      paints.find((p) => p.name === "first-contentful-paint") ||
+      paints.find((p) => p.name === "first-paint");
+    const mem = performance.memory;
+    const perf = {
+      dom_nodes: document.querySelectorAll("*").length,
+      load_ms: nav ? Math.round(nav.loadEventEnd || nav.duration || 0) : null,
+      dom_content_loaded_ms: nav ? Math.round(nav.domContentLoadedEventEnd || 0) : null,
+      first_paint_ms: fp ? Math.round(fp.startTime) : null,
+      js_heap_mb:
+        mem && Number.isFinite(mem.usedJSHeapSize)
+          ? Math.round((mem.usedJSHeapSize / (1024 * 1024)) * 100) / 100
+          : null,
+    };
     const report = {
       ok: errors.length === 0 && !hasFatalLayout,
       window: {
@@ -354,6 +370,7 @@
         title: document.title || "",
         viewport_overflow_x: viewportOverflowX,
       },
+      perf,
       errors,
       layout_issues: layoutIssues,
       canvases,

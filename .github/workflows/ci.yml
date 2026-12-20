@@ -27,39 +27,76 @@ jobs:
         if: runner.os == 'macOS'
         run: sh -n install.sh
 
-      - name: Lint CLI with clippy
-        run: cargo clippy --bin potto -- -D warnings
-
-      - name: Run CLI unit tests
-        run: cargo test --bin potto --verbose
-
-      - name: Build release CLI
-        run: cargo build --release --bin potto
-
-      - name: Smoke-check bundled examples
+      - name: Lint all binaries with clippy
         shell: bash
         run: |
-          BIN="./target/release/potto"
-          [ "$RUNNER_OS" = "Windows" ] && BIN="./target/release/potto.exe"
-          "$BIN" --version
-          "$BIN" check examples/minimal --json
-          "$BIN" check examples/data-studio --json
-          "$BIN" check examples/ts-starter --json
+          cargo clippy --bin potto --bin potto-tailwind -- -D warnings
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            cargo clippy --no-default-features --bin potto-runtime -- -D warnings
+          else
+            cargo clippy --no-default-features --features sqlite-bundled --bin potto-runtime -- -D warnings
+          fi
 
-      - name: Test and build ultra-lean standalone runtime stub
+      - name: Run unit tests across all binaries
         shell: bash
         run: |
+          cargo test --bin potto --verbose
+          cargo test --bin potto-tailwind --verbose
           if [ "$RUNNER_OS" = "macOS" ]; then
             cargo test --no-default-features --bin potto-runtime --verbose
-            cargo build --release --no-default-features --bin potto-runtime
           else
             cargo test --no-default-features --features sqlite-bundled --bin potto-runtime --verbose
+          fi
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          cargo build --release --bin potto --bin potto-tailwind
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            cargo build --release --no-default-features --bin potto-runtime
+          else
             cargo build --release --no-default-features --features sqlite-bundled --bin potto-runtime
           fi
 
-      - name: Verify binary sizes
+      - name: Smoke-test CLI, init templates, examples, and static verify
         shell: bash
-        run: ls -lh target/release/potto target/release/potto-runtime* 2>/dev/null || ls -lh target/release/potto*
+        run: |
+          set -euo pipefail
+          BIN="./target/release/potto"
+          TW="./target/release/potto-tailwind"
+          [ "$RUNNER_OS" = "Windows" ] && BIN="./target/release/potto.exe" && TW="./target/release/potto-tailwind.exe"
+          "$BIN" --version
+          "$TW" --version
+          "$BIN" check examples/minimal --json
+          "$BIN" check examples/data-studio --json
+          "$BIN" check examples/ts-starter --json
+          "$BIN" verify examples/minimal --static-only --json
+          "$BIN" verify examples/ts-starter --static-only --json
+
+          TMP_DIR="$(mktemp -d)"
+          "$BIN" init "$TMP_DIR/min-app" --template minimal --json
+          "$BIN" verify "$TMP_DIR/min-app" --static-only --json
+          "$BIN" init "$TMP_DIR/ts-app" --template ts --json
+          "$BIN" verify "$TMP_DIR/ts-app" --static-only --json
+          rm -rf "$TMP_DIR"
+
+      - name: Enforce potto-runtime binary size budget
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh target/release/potto*
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            SIZE=$(stat -f%z target/release/potto-runtime)
+            LIMIT=1600000
+          else
+            SIZE=$(wc -c < target/release/potto-runtime.exe)
+            LIMIT=3200000
+          fi
+          echo "potto-runtime size = ${SIZE} bytes (budget <= ${LIMIT} bytes)"
+          if [ "$SIZE" -gt "$LIMIT" ]; then
+            echo "ERROR: potto-runtime exceeded size budget (${SIZE} > ${LIMIT})" >&2
+            exit 1
+          fi
 
       - name: Upload potto-runtime stub artifact
         uses: actions/upload-artifact@v4

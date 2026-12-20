@@ -76,20 +76,6 @@ pub fn sanitize_exec_name(name: &str, app_id: &str) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preserves_unicode_bundle_names_and_clean_ascii_exec() {
-        assert_eq!(sanitize_bundle_name("WPS 表格"), "WPS 表格");
-        assert_eq!(sanitize_bundle_name("跑跑卡丁车 Classic"), "跑跑卡丁车 Classic");
-        assert_eq!(sanitize_bundle_name("Bad/Name:Test"), "Bad-Name-Test");
-        assert_eq!(sanitize_exec_name("WPS 表格 - 电子表格", "dev.wps.excel"), "WPS");
-        assert_eq!(sanitize_exec_name("跑跑卡丁车", "dev.kart.classic"), "classic");
-    }
-}
-
 pub fn resolve_runtime_bin(
     explicit: Option<&PathBuf>,
     stub_filename: &str,
@@ -118,4 +104,18 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_unicode_bundle_names_and_clean_ascii_exec() {
+        assert_eq!(sanitize_bundle_name("WPS 表格"), "WPS 表格");
+        assert_eq!(sanitize_bundle_name("跑跑卡丁车 Classic"), "跑跑卡丁车 Classic");
+        assert_eq!(sanitize_bundle_name("Bad/Name:Test"), "Bad-Name-Test");
+        assert_eq!(sanitize_exec_name("WPS 表格 - 电子表格", "dev.wps.excel"), "WPS");
+        assert_eq!(sanitize_exec_name("跑跑卡丁车", "dev.kart.classic"), "classic");
+    }
 }

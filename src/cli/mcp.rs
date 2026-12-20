@@ -1,4 +1,5 @@
 use crate::cli::client;
+use crate::cli::init::{run_init, InitOptions, InitTemplate};
 use crate::cli::migrate::{run_migrate, MigrateOptions};
 use crate::cli::patch::{apply_patch, PatchRequest};
 use crate::cli::verify::{self, VerifyOptions};
@@ -73,6 +74,7 @@ pub fn handle_jsonrpc(req: &Value) -> Option<Value> {
 
 fn call_tool(name: &str, args: &Value) -> Value {
     let outcome = match name {
+        "potto_init" => tool_init(args),
         "potto_add" => tool_add(args),
         "potto_sync" => tool_sync(args),
         "potto_check" => tool_check(args),
@@ -95,6 +97,21 @@ fn call_tool(name: &str, args: &Value) -> Value {
 
 fn dir_arg(args: &Value) -> PathBuf {
     PathBuf::from(args.get("dir").and_then(Value::as_str).unwrap_or("."))
+}
+
+fn tool_init(args: &Value) -> Result<Value> {
+    let template = match args.get("template").and_then(Value::as_str) {
+        Some(raw) => InitTemplate::parse(raw)?,
+        None => InitTemplate::Minimal,
+    };
+    run_init(InitOptions {
+        dir: dir_arg(args),
+        template,
+        name: args.get("name").and_then(Value::as_str).map(String::from),
+        app_id: args.get("id").and_then(Value::as_str).map(String::from),
+        force: args.get("force").and_then(Value::as_bool).unwrap_or(false),
+        no_sync: args.get("no_sync").and_then(Value::as_bool).unwrap_or(false),
+    })
 }
 
 fn tool_add(args: &Value) -> Result<Value> {
@@ -133,6 +150,9 @@ fn tool_verify(args: &Value) -> Result<Value> {
         fuzz_steps: args.get("fuzz").and_then(Value::as_u64).map(|n| n as usize),
         fuzz_seed: args.get("seed").and_then(Value::as_u64),
         screenshot: args.get("screenshot").and_then(Value::as_str).map(String::from),
+        baseline: args.get("baseline").and_then(Value::as_str).map(PathBuf::from),
+        max_diff_pct: args.get("max_diff_pct").and_then(Value::as_f64),
+        diff_out: args.get("diff_out").and_then(Value::as_str).map(PathBuf::from),
         verdict_out: args.get("verdict").and_then(Value::as_str).map(PathBuf::from),
     })?;
     Ok(serde_json::to_value(verdict)?)
@@ -282,10 +302,11 @@ fn text_result(val: &Value, is_error: bool) -> Value {
 
 fn tool_definitions() -> Value {
     json!([
+        { "name": "potto_init", "description": "Scaffold a new zero-Node potto app (minimal|ts|react) using native CSS, starter potto.verify.toml, and auto-generated .potto/potto-sys.d.ts.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "template": { "type": "string", "enum": ["minimal", "ts", "react"] }, "name": { "type": "string" }, "id": { "type": "string" }, "no_sync": { "type": "boolean" }, "force": { "type": "boolean" } } } },
         { "name": "potto_add", "description": "Add npm ESM packages to app.toml [deps] and mirror them offline to .potto/pkg + potto.lock (zero Node.js).", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "packages": { "type": "array", "items": { "type": "string" } } }, "required": ["packages"] } },
         { "name": "potto_sync", "description": "Sync app.toml [deps] into offline .potto/pkg + potto.lock.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "force": { "type": "boolean" } } } },
         { "name": "potto_check", "description": "Validate app.toml schema, permissions, and JS/JSX/TS/TSX syntax.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" } } } },
-        { "name": "potto_verify", "description": "Run contract-first static + headless runtime verification (profiles: migrated|standard|strict), evaluate potto.verify.toml [[contract]] assertions, optionally fuzz interactive targets, and emit a source-bound .potto/verdict.json receipt.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "profile": { "type": "string", "enum": ["migrated", "standard", "strict"] }, "static_only": { "type": "boolean" }, "fuzz": { "type": "integer" }, "seed": { "type": "integer" }, "screenshot": { "type": "string" }, "verdict": { "type": "string" } } } },
+        { "name": "potto_verify", "description": "Run contract-first static + headless runtime verification (profiles: migrated|standard|strict), perf probes, optional visual diff against a baseline PNG, behavioral [[contract]] assertions, and emit a source-bound .potto/verdict.json receipt.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "profile": { "type": "string", "enum": ["migrated", "standard", "strict"] }, "static_only": { "type": "boolean" }, "fuzz": { "type": "integer" }, "seed": { "type": "integer" }, "screenshot": { "type": "string" }, "baseline": { "type": "string" }, "max_diff_pct": { "type": "number" }, "diff_out": { "type": "string" }, "verdict": { "type": "string" } } } },
         { "name": "potto_eval", "description": "Snapshot and hot-reload app in a persistent non-focus-stealing native WebView session.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "headless": { "type": "boolean" } } } },
         { "name": "potto_inspect", "description": "Run content-agnostic Shadow-piercing DOM/ARIA/geometry inspection and optional native GPU PNG screenshot.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "screenshot": { "type": "string" }, "include_image": { "type": "boolean" } } } },
         { "name": "potto_act", "description": "Drive UI interaction (click, type, key, scroll, resize, mock_dialog, eval_js) using @e refs or CSS selectors.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "action": { "type": "object" } }, "required": ["action"] } },
@@ -307,6 +328,6 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "potto");
 
         let list = handle_jsonrpc(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 13);
     }
 }

@@ -375,7 +375,7 @@ mod tests {
         // Dynamic dropped file grant
         let secret = root.join("secret.txt");
         assert!(policy.check_fs_read(&secret).is_err());
-        policy.grant_dropped_paths(&[secret.clone()]);
+        policy.grant_dropped_paths(std::slice::from_ref(&secret));
         assert!(policy.check_fs_read(&secret).is_ok());
 
         let _ = fs::remove_dir_all(root);

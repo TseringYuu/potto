@@ -61,6 +61,14 @@ pub struct VerifySection {
     #[serde(default)]
     pub fuzz_seed: Option<u64>,
     #[serde(default)]
+    pub max_dom_nodes: Option<usize>,
+    #[serde(default)]
+    pub max_load_ms: Option<u64>,
+    #[serde(default)]
+    pub baseline: Option<String>,
+    #[serde(default)]
+    pub max_diff_pct: Option<f64>,
+    #[serde(default)]
     pub allow: Vec<AllowRule>,
 }
 
@@ -204,6 +212,19 @@ pub struct VerifySummary {
     pub fuzz_steps: usize,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PerfMetrics {
+    pub dom_nodes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dom_content_loaded_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_paint_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub js_heap_mb: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Verdict {
     pub schema: u32,
@@ -215,6 +236,10 @@ pub struct Verdict {
     pub timestamp_unix: u64,
     pub duration_ms: u128,
     pub summary: VerifySummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub perf: Option<PerfMetrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visual_diff: Option<crate::cli::verify::visual_diff::VisualDiffOutcome>,
     pub blockers: Vec<Finding>,
     pub advisories: Vec<Finding>,
     pub exempted: Vec<ExemptedFinding>,
@@ -478,6 +503,8 @@ mod tests {
                 contracts_passed: 0,
                 fuzz_steps: 0,
             },
+            perf: None,
+            visual_diff: None,
             blockers: vec![],
             advisories: vec![],
             exempted: vec![],

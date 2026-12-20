@@ -6,9 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
-## [Unreleased]
+## [0.4.0] - 2026-12-21
 
 ### Added
+- **Zero-Node app scaffolder (`potto init` & `potto_init` MCP tool)**:
+  - Scaffolds clean `minimal`, `ts`, and `react` projects using native CSS + CSS custom properties (zero Tailwind), `[window] background`, `potto.verify.toml` starter contracts, `tsconfig.json`, and auto-generated `.potto/potto-sys.d.ts`.
+- **Auto-generated TypeScript declarations (`.potto/potto-sys.d.ts`)**:
+  - Automatically written and kept fresh by `potto init`, `potto add`, `potto sync`, `potto check`, and `potto migrate` so AI agents and IDEs always know the exact parameter and return types of `"potto:sys"` and `window.potto`.
+- **Native macOS menu bar & zero-flash window background (`potto-runtime` stays `1.3 MB`)**:
+  - Installs standard macOS `App` / `Edit` / `Window` menus in standalone `.app` and visible `potto dev` windows so native `Cmd+C/V/X/A/Z/Shift+Z/M/W/H/Q` responders work out of the box inside `WKWebView`.
+  - Adds optional `[window] background = "#0b0d12"` hex color applied natively to `NSWindow` and `wry` (`WKWebView` / WebView2) to eliminate dark-mode first-frame white flashes with zero CSS injection.
+  - Adds `Event::LoopDestroyed` child-process cleanup safety net and Windows `CREATE_NO_WINDOW` (`0x0800_0000`) + `PATHEXT` hardening across `exec.run`, `exec.spawn`, and standalone `net.fetch`.
+- **Resilient cross-project offline package cache & mirror fallback**:
+  - Reports `global_cache_hits` and `network_fetches` in `SyncReport`, supports `POTTO_CACHE_DIR`, `POTTO_NO_CACHE`, `POTTO_REGISTRY`, and `POTTO_FALLBACK_REGISTRY`, and adds automatic 3-attempt exponential-backoff retry on transient network / HTTP 429 / 5xx errors.
+- **Performance probes & pure-Rust PNG visual regression diff in `potto verify`**:
+  - Collects `perf` telemetry (`dom_nodes`, `load_ms`, `dom_content_loaded_ms`, `first_paint_ms`, `js_heap_mb`) with optional `max_dom_nodes` / `max_load_ms` budgets in `potto.verify.toml`.
+  - Adds `--baseline <png>`, `--max-diff-pct <f64>`, and `--diff-out <png>` (CLI, MCP, and `potto.verify.toml`) powered by a zero-bloat `dev-cli`-only PNG decoder/encoder and red-highlight diff renderer.
+- **Automated 16-package open-source compatibility matrix (`scripts/run-compat-matrix.py` & `docs/compatibility.md`)**:
+  - Measured 16/16 end-to-end passes (React 19, Preact, Vue 3, Zustand, Lucide, ECharts, Three.js, Marked, highlight.js, KaTeX, Zod, date-fns, D3, Immer, clsx, `@tanstack/react-table`) across `sync` -> headless `verify` -> `--verified` macOS `.app` (`1.27–1.60 MB`) & static Web packing.
+- **Distribution & CI hardening**:
+  - Updated CI & Release workflows and `install.sh` / `install.ps1` to build, clippy-lint, test, and package all 3 binaries (`potto`, `potto-runtime`, `potto-tailwind`) with a hard CI size budget on `potto-runtime` (`<= 1.6 MB` macOS).
+  - Added Homebrew tap formula template (`packaging/homebrew/potto.rb`) and MCP Registry manifest (`packaging/mcp-server.json`).
 - **Contract-first verification (`potto verify` CLI & `potto_verify` MCP tool)**:
   - Layer 1 static proofs via embedded `oxc`: `syntax.oxc`, `csp.no_dynamic_eval` (third-party `.potto/pkg/` is always non-blocking Advisory), `permissions.undeclared_api`, and `deps.unlocked_import`.
   - Layer 2 overlay-aware headless runtime invariants (`runtime-js/inspect.js` now distinguishes intentional `fixed`/`sticky`/elevated `z-index`/dialog/popover overlays via `intentional_overlay: true`, adds `selectors`, `viewport_overflow_x`, and 2D/WebGL `canvas` non-blank probing).

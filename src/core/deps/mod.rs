@@ -42,6 +42,8 @@ pub struct SyncReport {
     pub pruned_barrels: usize,
     pub module_count: usize,
     pub total_bytes: usize,
+    pub global_cache_hits: usize,
+    pub network_fetches: usize,
 }
 
 pub fn compute_deps_digest(manifest: &AppManifest, scan: &AppImportScan) -> String {
@@ -114,6 +116,8 @@ pub fn ensure_synced(
                 pruned_barrels: 0,
                 module_count: 0,
                 total_bytes: 0,
+                global_cache_hits: 0,
+                network_fetches: 0,
             },
         ));
     }
@@ -134,6 +138,8 @@ pub fn ensure_synced(
                     pruned_barrels: 0,
                     module_count,
                     total_bytes,
+                    global_cache_hits: 0,
+                    network_fetches: 0,
                 },
             ));
         }
@@ -143,7 +149,7 @@ pub fn ensure_synced(
         .worker_threads(4)
         .enable_all()
         .build()?;
-    let (lock, pruned_barrels) = rt.block_on(mirror_all(app_dir, manifest, &scan))?;
+    let (lock, stats) = rt.block_on(mirror_all(app_dir, manifest, &scan))?;
     let total_bytes: usize = lock.files.values().map(|f| f.bytes).sum();
     let on_demand_entries = lock.imports.len();
     let module_count = lock.files.len();
@@ -155,9 +161,11 @@ pub fn ensure_synced(
             duration_ms: started.elapsed().as_millis(),
             dep_count: manifest.deps.len(),
             on_demand_entries,
-            pruned_barrels,
+            pruned_barrels: stats.pruned_barrels,
             module_count,
             total_bytes,
+            global_cache_hits: stats.global_cache_hits,
+            network_fetches: stats.network_fetches,
         },
     ))
 }
@@ -203,6 +211,7 @@ pub fn add_deps_to_manifest(app_dir: &Path, specs: &[String]) -> Result<(Vec<(St
     }
 
     fs::write(&manifest_path, toml::to_string_pretty(&doc)?)?;
+    let _ = crate::core::types_gen::ensure_sys_types(app_dir);
     let manifest_after = AppManifest::load_for_deps(app_dir)?;
     let (_, report) = ensure_synced(app_dir, &manifest_after, true)?;
     Ok((added, report))

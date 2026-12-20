@@ -4,7 +4,7 @@
 #
 # Usage:
 #   sh install.sh                          # Install latest release binaries + Agent Skills
-#   sh install.sh --version v0.3.1         # Install a specific release tag
+#   sh install.sh --version v0.4.0         # Install a specific release tag
 #   sh install.sh --from-source            # Build potto + potto-runtime from local Cargo repo
 #   sh install.sh --skills-only            # Install Agent Skills only (no binary download)
 #   sh install.sh --no-skills              # Install binaries only
@@ -23,7 +23,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --version)
       shift
-      VERSION="${1:?--version requires a tag such as v0.3.1}"
+      VERSION="${1:?--version requires a tag such as v0.4.0}"
       ;;
     --dir)
       shift
@@ -181,7 +181,13 @@ install_from_release() {
   cp "$tmp_dir/potto" "$INSTALL_DIR/potto"
   cp "$tmp_dir/potto-runtime" "$INSTALL_DIR/potto-runtime"
   chmod 755 "$INSTALL_DIR/potto" "$INSTALL_DIR/potto-runtime"
-  info "Installed potto ${VERSION} + potto-runtime -> $INSTALL_DIR"
+  if [ -f "$tmp_dir/potto-tailwind" ]; then
+    cp "$tmp_dir/potto-tailwind" "$INSTALL_DIR/potto-tailwind"
+    chmod 755 "$INSTALL_DIR/potto-tailwind"
+    info "Installed potto ${VERSION} + potto-runtime + potto-tailwind -> $INSTALL_DIR"
+  else
+    info "Installed potto ${VERSION} + potto-runtime -> $INSTALL_DIR"
+  fi
 
   # Optionally cache Windows runtime stub for macOS -> Windows cross-packing if published
   win_stub="potto-runtime-${VERSION}-x86_64-pc-windows-msvc.exe"

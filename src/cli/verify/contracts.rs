@@ -851,10 +851,10 @@ fn parse_cmp_op(s: &str) -> Option<(CmpOp, &str)> {
 
 fn unquote(s: &str) -> String {
     let t = s.trim();
-    if (t.starts_with('\'') && t.ends_with('\'')) || (t.starts_with('"') && t.ends_with('"')) {
-        if t.len() >= 2 {
-            return t[1..t.len() - 1].to_string();
-        }
+    if t.len() >= 2
+        && ((t.starts_with('\'') && t.ends_with('\'')) || (t.starts_with('"') && t.ends_with('"')))
+    {
+        return t[1..t.len() - 1].to_string();
     }
     t.to_string()
 }

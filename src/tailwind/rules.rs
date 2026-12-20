@@ -1023,7 +1023,7 @@ fn resolve_spacing(raw: &str, neg: bool) -> Option<String> {
         return Some(negate_css(normalize_arbitrary_expr(arb), neg));
     }
     let n: f64 = raw.parse().ok()?;
-    if n < 0.0 || n > 1000.0 {
+    if !(0.0..=1000.0).contains(&n) {
         return None;
     }
     if n == 0.0 {

@@ -20,7 +20,7 @@ const WEB_BRIDGE_JS: &str = include_str!("../../runtime-js/web_bridge.js");
 pub fn pack_web(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> Result<Value> {
     let started = Instant::now();
     let (lock_opt, _) = deps::ensure_synced(app_dir, manifest, false)?;
-    let cfg = TranspileConfig::from_manifest(app_dir, &manifest);
+    let cfg = TranspileConfig::from_manifest(app_dir, manifest);
 
     let folder = sanitize_bundle_name(&manifest.name)
         .replace(' ', "-")

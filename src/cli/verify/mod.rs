@@ -1,6 +1,7 @@
 pub mod contracts;
 pub mod spec;
 pub mod static_audit;
+pub mod visual_diff;
 
 use crate::cli::client;
 use crate::core::deps;
@@ -12,8 +13,8 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use spec::{
     compute_source_sha256, load_verdict, match_allow, parse_viewport, resolve_profile,
-    save_verdict, ExemptedFinding, Finding, Severity, Verdict, VerifyProfile, VerifySpecFile,
-    VerifySummary,
+    save_verdict, ExemptedFinding, Finding, PerfMetrics, Severity, Verdict, VerifyProfile,
+    VerifySpecFile, VerifySummary,
 };
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -28,6 +29,9 @@ pub struct VerifyOptions {
     pub fuzz_steps: Option<usize>,
     pub fuzz_seed: Option<u64>,
     pub screenshot: Option<String>,
+    pub baseline: Option<PathBuf>,
+    pub max_diff_pct: Option<f64>,
+    pub diff_out: Option<PathBuf>,
     pub verdict_out: Option<PathBuf>,
 }
 
@@ -53,6 +57,23 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
     let mut snapshot_id: Option<String> = None;
     let mut contract_outcomes = Vec::new();
     let mut fuzz_outcome = None;
+    let mut perf_metrics: Option<PerfMetrics> = None;
+    let mut visual_diff_outcome: Option<visual_diff::VisualDiffOutcome> = None;
+
+    let baseline_path: Option<PathBuf> = opts.baseline.clone().or_else(|| {
+        spec_file.verify.baseline.as_deref().map(|b| {
+            let p = PathBuf::from(b);
+            if p.is_absolute() { p } else { app_dir.join(p) }
+        })
+    });
+    let effective_screenshot: Option<String> = opts.screenshot.clone().or_else(|| {
+        baseline_path.as_ref().map(|_| {
+            app_dir
+                .join(".potto/verify-latest.png")
+                .to_string_lossy()
+                .into_owned()
+        })
+    });
 
     // Layer 1: Static AST / CSP / Permissions / Offline Dependency Proofs
     let static_res = static_audit::run_static_audit(&app_dir, &manifest, profile)?;
@@ -107,7 +128,7 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                     )?;
                 }
                 let shot_arg = if vp_idx == 0 && spec_file.contract.is_empty() {
-                    opts.screenshot.clone()
+                    effective_screenshot.clone()
                 } else {
                     None
                 };
@@ -118,13 +139,32 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                         screenshot: shot_arg.clone(),
                     },
                 )?;
-                if vp_idx == 0 && shot_arg.is_some() && insp_rep.ok {
+                if vp_idx == 0
+                    && shot_arg.is_some()
+                    && insp_rep.ok
+                    && insp_rep.data.get("screenshot_error").is_none()
+                {
                     saved_screenshot = insp_rep
                         .data
-                        .get("screenshot")
+                        .get("screenshot_path")
+                        .or_else(|| insp_rep.data.get("screenshot"))
                         .and_then(Value::as_str)
                         .map(String::from)
                         .or(shot_arg);
+                }
+                if vp_idx == 0 && insp_rep.ok {
+                    if let Some(pv) = insp_rep.data.get("perf") {
+                        if let Ok(parsed) = serde_json::from_value::<PerfMetrics>(pv.clone()) {
+                            evaluate_perf_budgets(
+                                &parsed,
+                                spec_file.verify.max_dom_nodes,
+                                spec_file.verify.max_load_ms,
+                                &mut checks_total,
+                                &mut raw_findings,
+                            );
+                            perf_metrics = Some(parsed);
+                        }
+                    }
                 }
                 let vp_label = format!("{vw}x{vh}");
                 // 5 core runtime checks per viewport: runtime errors, resource loads, empty root, overlaps, overflow/clipping
@@ -210,9 +250,9 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                 }
             }
 
-            // Capture post-contract screenshot so --screenshot shows the verified interactive UI
+            // Capture post-contract screenshot so --screenshot / --baseline shows the verified interactive UI
             if !spec_file.contract.is_empty() {
-                if let Some(ref shot) = opts.screenshot {
+                if let Some(ref shot) = effective_screenshot {
                     if let Ok((shot_rep, _)) = client::ensure_session_and_send(
                         &app_dir,
                         true,
@@ -220,15 +260,90 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                             screenshot: Some(shot.clone()),
                         },
                     ) {
-                        if shot_rep.ok {
+                        if shot_rep.ok && shot_rep.data.get("screenshot_error").is_none() {
                             saved_screenshot = shot_rep
                                 .data
-                                .get("screenshot")
+                                .get("screenshot_path")
+                                .or_else(|| shot_rep.data.get("screenshot"))
                                 .and_then(Value::as_str)
                                 .map(String::from)
                                 .or_else(|| Some(shot.clone()));
                         }
                     }
+                }
+            }
+
+            // Optional Layer 3.2: Screenshot Visual Regression Diff against `--baseline`
+            if let Some(ref base_png) = baseline_path {
+                checks_total += 1;
+                let max_pct = opts
+                    .max_diff_pct
+                    .or(spec_file.verify.max_diff_pct)
+                    .unwrap_or(1.0);
+                if !base_png.is_file() {
+                    raw_findings.push(Finding {
+                        rule: "ui.visual_baseline_missing".into(),
+                        severity: Severity::Blocker,
+                        layer: "runtime".into(),
+                        file: Some(base_png.to_string_lossy().into_owned()),
+                        line: None,
+                        col: None,
+                        selector: None,
+                        viewport: None,
+                        message: format!("Visual baseline PNG does not exist: {}", base_png.display()),
+                        hint: Some(format!(
+                            "Capture a baseline first with: potto verify --screenshot {}",
+                            base_png.display()
+                        )),
+                    });
+                } else if let Some(ref actual_png) = saved_screenshot {
+                    let diff_res = visual_diff::compare_png_files(
+                        base_png,
+                        std::path::Path::new(actual_png),
+                        max_pct,
+                        opts.diff_out.as_deref(),
+                    )?;
+                    if !diff_res.ok {
+                        raw_findings.push(Finding {
+                            rule: "ui.visual_regression".into(),
+                            severity: Severity::Blocker,
+                            layer: "runtime".into(),
+                            file: Some(actual_png.clone()),
+                            line: None,
+                            col: None,
+                            selector: None,
+                            viewport: None,
+                            message: if !diff_res.dimensions_match {
+                                format!(
+                                    "Screenshot dimensions changed: baseline {}x{} vs actual {}x{}",
+                                    diff_res.baseline_width,
+                                    diff_res.baseline_height,
+                                    diff_res.actual_width,
+                                    diff_res.actual_height
+                                )
+                            } else {
+                                format!(
+                                    "Visual diff {:.2}% ({} changed px) exceeded max_diff_pct {:.2}%",
+                                    diff_res.diff_pct, diff_res.changed_pixels, diff_res.max_diff_pct
+                                )
+                            },
+                            hint: Some("Inspect screenshot or pass --diff-out <png>, or update the baseline PNG if this visual change is intentional.".into()),
+                        });
+                    }
+                    visual_diff_outcome = Some(diff_res);
+                } else {
+                    raw_findings.push(Finding {
+                        rule: "ui.visual_capture_failed".into(),
+                        severity: Severity::Blocker,
+                        layer: "runtime".into(),
+                        file: None,
+                        line: None,
+                        col: None,
+                        selector: None,
+                        viewport: None,
+                        message: "Failed to capture current PNG screenshot for visual baseline comparison".into(),
+                        hint: Some("Ensure headless WebView rendered cleanly before comparing against --baseline.".into()),
+                    });
                 }
             }
 
@@ -308,6 +423,8 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
             contracts_passed,
             fuzz_steps: fuzz_outcome.as_ref().map(|f| f.steps_executed).unwrap_or(0),
         },
+        perf: perf_metrics,
+        visual_diff: visual_diff_outcome,
         blockers,
         advisories,
         exempted,
@@ -539,6 +656,63 @@ fn collect_runtime_findings(
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+fn evaluate_perf_budgets(
+    perf: &PerfMetrics,
+    max_dom_nodes: Option<usize>,
+    max_load_ms: Option<u64>,
+    checks_total: &mut usize,
+    out: &mut Vec<Finding>,
+) {
+    if let Some(limit) = max_dom_nodes {
+        *checks_total += 1;
+        if perf.dom_nodes > limit {
+            out.push(Finding {
+                rule: "perf.dom_budget".into(),
+                severity: Severity::Blocker,
+                layer: "runtime".into(),
+                file: None,
+                line: None,
+                col: None,
+                selector: None,
+                viewport: None,
+                message: format!("DOM node count {} exceeded max_dom_nodes budget {limit}", perf.dom_nodes),
+                hint: Some("Virtualize long lists or increase [verify] max_dom_nodes in potto.verify.toml.".into()),
+            });
+        }
+    } else if perf.dom_nodes > 5000 {
+        out.push(Finding {
+            rule: "perf.dom_nodes_high".into(),
+            severity: Severity::Advisory,
+            layer: "runtime".into(),
+            file: None,
+            line: None,
+            col: None,
+            selector: None,
+            viewport: None,
+            message: format!("High DOM node count ({}) may affect frame times", perf.dom_nodes),
+            hint: Some("Consider list virtualization if scrolling feels heavy (Advisory only).".into()),
+        });
+    }
+
+    if let (Some(limit), Some(load_ms)) = (max_load_ms, perf.load_ms) {
+        *checks_total += 1;
+        if load_ms > limit {
+            out.push(Finding {
+                rule: "perf.load_budget".into(),
+                severity: Severity::Blocker,
+                layer: "runtime".into(),
+                file: None,
+                line: None,
+                col: None,
+                selector: None,
+                viewport: None,
+                message: format!("Initial page load {load_ms}ms exceeded max_load_ms budget {limit}ms"),
+                hint: Some("Reduce synchronous boot work or adjust [verify] max_load_ms in potto.verify.toml.".into()),
+            });
         }
     }
 }

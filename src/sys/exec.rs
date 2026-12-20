@@ -83,6 +83,7 @@ async fn handle_run(state: &Arc<RwLock<SharedAppState>>, params: &Value) -> SysR
         .current_dir(&cwd)
         .env("PATH", &enriched_path)
         .kill_on_drop(true);
+    configure_no_window(&mut cmd);
     apply_extra_env(&mut cmd, params);
 
     let output = tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output())
@@ -143,6 +144,7 @@ async fn handle_spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    configure_no_window(&mut cmd);
     apply_extra_env(&mut cmd, params);
 
     let mut child = cmd
@@ -361,6 +363,14 @@ fn parse_args(params: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn configure_no_window(_cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        _cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
 fn apply_extra_env(cmd: &mut Command, params: &Value) {
     if let Some(map) = params.get("env").and_then(Value::as_object) {
         for (k, v) in map {
@@ -409,6 +419,24 @@ fn extra_bin_dirs() -> Vec<PathBuf> {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let p = PathBuf::from(appdata).join("npm");
+            if p.is_dir() {
+                dirs_list.push(p);
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let base = PathBuf::from(local);
+            for rel in ["pnpm", "Programs\\nodejs", "potto\\bin"] {
+                let p = base.join(rel);
+                if p.is_dir() {
+                    dirs_list.push(p);
+                }
+            }
+        }
+    }
     #[cfg(not(target_os = "windows"))]
     for sys in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
         let p = PathBuf::from(sys);
@@ -421,16 +449,28 @@ fn extra_bin_dirs() -> Vec<PathBuf> {
 
 fn resolve_bare_program(program: &str) -> Option<PathBuf> {
     for dir in extra_bin_dirs() {
+        #[cfg(target_os = "windows")]
+        {
+            let exts: Vec<String> = std::env::var("PATHEXT")
+                .ok()
+                .map(|v| {
+                    v.split(';')
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .collect()
+                })
+                .filter(|v: &Vec<String>| !v.is_empty())
+                .unwrap_or_else(|| vec![".exe".into(), ".cmd".into(), ".bat".into(), ".com".into()]);
+            for ext in &exts {
+                let c = dir.join(format!("{program}{ext}"));
+                if c.is_file() {
+                    return Some(c);
+                }
+            }
+        }
         let cand = dir.join(program);
         if cand.is_file() {
             return Some(cand);
-        }
-        #[cfg(target_os = "windows")]
-        for ext in [".exe", ".cmd", ".bat"] {
-            let c = dir.join(format!("{program}{ext}"));
-            if c.is_file() {
-                return Some(c);
-            }
         }
     }
     None

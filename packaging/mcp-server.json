@@ -1,0 +1,36 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
+  "name": "io.github.tseringyuu/potto",
+  "description": "Zero-Node cross-platform app builder, headless WebView verifier, Vite migrator, and packager (macOS .app, Windows .exe, Static Web).",
+  "repository": {
+    "url": "https://github.com/TseringYuu/potto",
+    "source": "github"
+  },
+  "version": "0.4.0",
+  "homepage": "https://potto.aiware.store",
+  "license": "MIT",
+  "transport": {
+    "type": "stdio",
+    "command": "potto",
+    "args": ["mcp"]
+  },
+  "install": {
+    "macos": "curl -fsSL https://raw.githubusercontent.com/TseringYuu/potto/main/install.sh | sh",
+    "windows": "irm https://raw.githubusercontent.com/TseringYuu/potto/main/install.ps1 | iex"
+  },
+  "tools": [
+    "potto_init",
+    "potto_add",
+    "potto_sync",
+    "potto_check",
+    "potto_verify",
+    "potto_eval",
+    "potto_inspect",
+    "potto_act",
+    "potto_patch",
+    "potto_rollback",
+    "potto_events",
+    "potto_pack",
+    "potto_migrate"
+  ]
+}

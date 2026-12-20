@@ -20,6 +20,7 @@
   <a href="#quickstart">Quickstart</a> ·
   <a href="#everyday-usage">Everyday Usage</a> ·
   <a href="https://potto.aiware.store/llms.txt">llms.txt</a> ·
+  <a href="docs/compatibility.md">Compatibility (16/16)</a> ·
   <a href="docs/architecture.md">Architecture</a> ·
   <a href="README.zh-CN.md" lang="zh-CN">简体中文</a>
 </p>
@@ -81,4 +82,4 @@ Build a <your app> using potto
 
 ---
 
-[Website](https://potto.aiware.store) · [llms.txt](https://potto.aiware.store/llms.txt) · [Architecture](docs/architecture.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md) · [MIT License](LICENSE) © 2026 Tsering Yuu
+[Website](https://potto.aiware.store) · [llms.txt](https://potto.aiware.store/llms.txt) · [Compatibility](docs/compatibility.md) · [Architecture](docs/architecture.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md) · [MIT License](LICENSE) © 2026 Tsering Yuu

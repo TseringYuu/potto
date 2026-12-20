@@ -1,4 +1,5 @@
 pub mod client;
+pub mod init;
 pub mod mcp;
 pub mod migrate;
 pub mod patch;
@@ -34,6 +35,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
         return Ok(());
     }
     match sub {
+        "init" => cmd_init(rest),
         "add" => cmd_add(rest),
         "sync" => cmd_sync(rest),
         "check" => cmd_check(rest),
@@ -53,6 +55,49 @@ pub fn run(args: Vec<String>) -> Result<()> {
         "__host" => cmd_internal_host(rest),
         other => bail!("unknown command '{other}'. Run 'potto --help'."),
     }
+}
+
+fn cmd_init(args: &[String]) -> Result<()> {
+    let (mut dir, mut dir_set, mut template, mut name, mut app_id) =
+        (PathBuf::from("."), false, init::InitTemplate::Minimal, None, None);
+    let (mut force, mut no_sync, mut json_mode, mut i) = (false, false, false, 0);
+    while i < args.len() {
+        match args[i].as_str() {
+            "--template" | "-t" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| anyhow!("--template needs minimal|ts|react"))?;
+                template = init::InitTemplate::parse(raw)?;
+            }
+            "--name" => {
+                i += 1;
+                name = Some(args.get(i).ok_or_else(|| anyhow!("--name needs value"))?.clone());
+            }
+            "--id" => {
+                i += 1;
+                app_id = Some(args.get(i).ok_or_else(|| anyhow!("--id needs value"))?.clone());
+            }
+            "--force" => force = true,
+            "--no-sync" => no_sync = true,
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => bail!("unknown flag '{s}' for init"),
+            s if !dir_set => {
+                dir = PathBuf::from(s);
+                dir_set = true;
+            }
+            s => bail!("unexpected argument '{s}'"),
+        }
+        i += 1;
+    }
+    let out = init::run_init(init::InitOptions {
+        dir,
+        template,
+        name,
+        app_id,
+        force,
+        no_sync,
+    })?;
+    emit(&out, json_mode);
+    Ok(())
 }
 
 fn cmd_add(args: &[String]) -> Result<()> {
@@ -86,6 +131,7 @@ fn cmd_sync(args: &[String]) -> Result<()> {
         }
     }
     let manifest = AppManifest::load_for_deps(&dir)?;
+    let _ = crate::core::types_gen::ensure_sys_types(&dir);
     let (_, report) = deps::ensure_synced(&dir, &manifest, force)?;
     emit(&json!({ "ok": true, "sync": report }), json_mode);
     Ok(())
@@ -94,6 +140,7 @@ fn cmd_sync(args: &[String]) -> Result<()> {
 fn cmd_check(args: &[String]) -> Result<()> {
     let (dir, json_mode) = parse_dir_and_json(args)?;
     let manifest = AppManifest::load_from_dir(&dir)?;
+    let _ = crate::core::types_gen::ensure_sys_types(&dir);
     crate::core::tailwind_hook::ensure_compiled(&dir, &manifest)?;
     let _policy = PermissionPolicy::from_config(&dir, &manifest.permissions)?;
     let cfg = TranspileConfig::from_manifest(&dir, &manifest);
@@ -116,6 +163,7 @@ fn cmd_verify(args: &[String]) -> Result<()> {
         (PathBuf::from("."), false, false, false);
     let (mut profile, mut fuzz_steps, mut fuzz_seed, mut screenshot, mut verdict_out) =
         (None, None, None, None, None);
+    let (mut baseline, mut max_diff_pct, mut diff_out) = (None, None, None);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -135,6 +183,18 @@ fn cmd_verify(args: &[String]) -> Result<()> {
             "--screenshot" => {
                 i += 1;
                 screenshot = Some(args.get(i).ok_or_else(|| anyhow!("--screenshot needs path"))?.clone());
+            }
+            "--baseline" => {
+                i += 1;
+                baseline = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--baseline needs PNG path"))?));
+            }
+            "--max-diff-pct" => {
+                i += 1;
+                max_diff_pct = Some(args.get(i).ok_or_else(|| anyhow!("--max-diff-pct needs float percentage"))?.parse()?);
+            }
+            "--diff-out" => {
+                i += 1;
+                diff_out = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--diff-out needs PNG path"))?));
             }
             "--verdict" => {
                 i += 1;
@@ -157,6 +217,9 @@ fn cmd_verify(args: &[String]) -> Result<()> {
         fuzz_steps,
         fuzz_seed,
         screenshot,
+        baseline,
+        max_diff_pct,
+        diff_out,
         verdict_out,
     })?;
     emit(&serde_json::to_value(&verdict)?, json_mode);
@@ -449,10 +512,11 @@ fn emit(value: &Value, json_mode: bool) {
 
 fn print_subcommand_help(sub: &str) {
     let usage = match sub {
+        "init" => "USAGE: potto init [dir] [--template <minimal|ts|react>] [--name <title>] [--id <reverse.dns>] [--no-sync] [--force] [--json]\nScaffold a zero-Node potto app with native CSS, potto.verify.toml, and .potto/potto-sys.d.ts.",
         "add" => "USAGE: potto add [--dir <dir>] <pkg[@ver]> ... [--json]\nAdd npm ESM packages to app.toml [deps] and mirror them offline to .potto/pkg + potto.lock.",
         "sync" => "USAGE: potto sync [dir] [--force] [--json]\nSync app.toml [deps] with on-demand AST tree-shaking into .potto/pkg + potto.lock.",
         "check" => "USAGE: potto check [dir] [--json]\nValidate app.toml schema, permissions, and JS/JSX/TS/TSX syntax via embedded oxc.",
-        "verify" => "USAGE: potto verify [dir] [--profile <migrated|standard|strict>] [--static-only] [--fuzz <n>] [--seed <u64>] [--screenshot <png>] [--verdict <path>] [--json]\nRun contract-first static + headless runtime verification, behavioral [[contract]] assertions, and optional seeded fuzzing; writes source-bound .potto/verdict.json.",
+        "verify" => "USAGE: potto verify [dir] [--profile <migrated|standard|strict>] [--static-only] [--fuzz <n>] [--seed <u64>] [--screenshot <png>] [--baseline <png>] [--max-diff-pct <f64>] [--diff-out <png>] [--verdict <path>] [--json]\nRun contract-first static + headless runtime verification, perf probes, optional visual diff against a baseline PNG, and behavioral [[contract]] assertions; writes source-bound .potto/verdict.json.",
         "eval" => "USAGE: potto eval [dir] [--headless|--visible] [--json]\nSnapshot and hot-reload app in a persistent non-focus-stealing WebView session.",
         "inspect" => "USAGE: potto inspect [dir] [--screenshot <png>] [--json]\nRun Shadow-piercing DOM/ARIA/layout audit and optional native GPU PNG screenshot.",
         "act" => "USAGE:\n  potto act [--dir <dir>] click <@ref|css> [--json]\n  potto act [--dir <dir>] type <@ref|css> <text> [--json]\n  potto act [--dir <dir>] key <key|chord> [target] [--hold-ms <ms>] [--json]\n  potto act [--dir <dir>] scroll <dx> <dy> [target] [--json]\n  potto act [--dir <dir>] resize <w> <h> [--json]\n  potto act [--dir <dir>] mock-dialog (<path> | --cancel) [--json]\n  potto act [--dir <dir>] eval-js <expr-or-async-body> [--json]",
@@ -478,6 +542,7 @@ fn print_help() {
         "potto {} — Zero-Node, content-agnostic Agent-Native desktop runtime
 
 USAGE:
+  potto init     [dir] [--template <minimal|ts|react>] [--name <title>] [--json]
   potto add      [--dir <dir>] <pkg[@ver]> ... [--json]
   potto sync     [dir] [--force] [--json]
   potto check    [dir] [--json]

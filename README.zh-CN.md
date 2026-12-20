@@ -20,6 +20,7 @@
   <a href="#快速开始">快速开始</a> ·
   <a href="#日常使用">日常使用</a> ·
   <a href="https://potto.aiware.store/llms.txt">llms.txt</a> ·
+  <a href="docs/compatibility.md">生态兼容矩阵 (16/16)</a> ·
   <a href="docs/architecture.md">架构文档</a> ·
   <a href="README.md">English</a>
 </p>
@@ -81,4 +82,4 @@
 
 ---
 
-[官网](https://potto.aiware.store/zh/) · [llms.txt](https://potto.aiware.store/llms.txt) · [架构文档](docs/architecture.md) · [更新日志](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [第三方许可声明](THIRD_PARTY_NOTICES.md) · [MIT 协议](LICENSE) © 2026 Tsering Yuu
+[官网](https://potto.aiware.store/zh/) · [llms.txt](https://potto.aiware.store/llms.txt) · [生态兼容矩阵](docs/compatibility.md) · [架构文档](docs/architecture.md) · [更新日志](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [第三方许可声明](THIRD_PARTY_NOTICES.md) · [MIT 协议](LICENSE) © 2026 Tsering Yuu

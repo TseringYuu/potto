@@ -1,5 +1,9 @@
+#![cfg_attr(feature = "dev-cli", allow(dead_code))]
+
 mod core;
 mod host;
+#[cfg(feature = "dev-cli")]
+mod platform;
 mod sys;
 
 fn main() {

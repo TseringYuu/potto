@@ -95,6 +95,10 @@ pub struct WindowConfig {
     pub titlebar: TitlebarStyle,
     #[serde(default = "default_true")]
     pub resizable: bool,
+    /// Optional native window & WebView first-frame background hex color (e.g. `"#0b0c0e"`),
+    /// eliminating white startup flash on dark-themed desktop apps without injecting CSS.
+    #[serde(default)]
+    pub background: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -141,6 +145,7 @@ impl Default for WindowConfig {
             min_height: default_min_height(),
             titlebar: default_titlebar(),
             resizable: true,
+            background: None,
         }
     }
 }
@@ -251,6 +256,13 @@ impl AppManifest {
                 "window min_width/min_height cannot exceed initial width/height".into(),
             ));
         }
+        if let Some(ref bg) = self.window.background {
+            if parse_hex_rgba(bg).is_none() {
+                return Err(ManifestError::Validation(format!(
+                    "window.background '{bg}' must be a hex color like '#0b0c0e' or '#0b0c0eff'"
+                )));
+            }
+        }
         let entry_path = Path::new(&self.entry);
         if self.entry.trim().is_empty()
             || entry_path.is_absolute()
@@ -322,6 +334,13 @@ impl AppManifest {
         Ok(())
     }
 
+    pub fn window_background_rgba(&self) -> Option<(u8, u8, u8, u8)> {
+        self.window
+            .background
+            .as_deref()
+            .and_then(parse_hex_rgba)
+    }
+
     pub fn is_js_entry(&self) -> bool {
         let lower = self.entry.to_ascii_lowercase();
         lower.ends_with(".js")
@@ -348,12 +367,52 @@ impl AppManifest {
 
     #[cfg(feature = "dev-cli")]
     pub fn effective_registry(&self) -> String {
-        self.build
-            .registry
-            .as_deref()
-            .unwrap_or("https://esm.sh")
-            .trim_end_matches('/')
-            .to_string()
+        if let Some(ref reg) = self.build.registry {
+            if !reg.trim().is_empty() {
+                return reg.trim().trim_end_matches('/').to_string();
+            }
+        }
+        if let Ok(env_reg) = std::env::var("POTTO_REGISTRY") {
+            if !env_reg.trim().is_empty() {
+                return env_reg.trim().trim_end_matches('/').to_string();
+            }
+        }
+        "https://esm.sh".to_string()
+    }
+}
+
+pub fn parse_hex_rgba(raw: &str) -> Option<(u8, u8, u8, u8)> {
+    let hex_str = raw.trim().strip_prefix('#')?;
+    let bytes = hex_str.as_bytes();
+    match bytes.len() {
+        3 | 4 => {
+            let r = hex_nibble(bytes[0])?;
+            let g = hex_nibble(bytes[1])?;
+            let b = hex_nibble(bytes[2])?;
+            let a = if bytes.len() == 4 { hex_nibble(bytes[3])? } else { 0xF };
+            Some((r * 17, g * 17, b * 17, a * 17))
+        }
+        6 | 8 => {
+            let r = u8::from_str_radix(&hex_str[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex_str[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex_str[4..6], 16).ok()?;
+            let a = if bytes.len() == 8 {
+                u8::from_str_radix(&hex_str[6..8], 16).ok()?
+            } else {
+                255
+            };
+            Some((r, g, b, a))
+        }
+        _ => None,
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -384,6 +443,21 @@ mod standalone_manifest_tests {
 
         let good: AppManifest = toml::from_str("id = \"dev.potto.ok\"\nname = \"Ok\"\n").unwrap();
         assert!(good.validate_fields().is_ok());
+
+        let with_bg: AppManifest = toml::from_str(
+            "id = \"dev.potto.ok\"\nname = \"Ok\"\n[window]\nbackground = \"#0b0c0e\"\n",
+        )
+        .unwrap();
+        assert!(with_bg.validate_fields().is_ok());
+        assert_eq!(with_bg.window_background_rgba(), Some((0x0b, 0x0c, 0x0e, 0xff)));
+        assert_eq!(parse_hex_rgba("#abc"), Some((0xaa, 0xbb, 0xcc, 0xff)));
+        assert_eq!(parse_hex_rgba("#12345680"), Some((0x12, 0x34, 0x56, 0x80)));
+
+        let bad_bg: AppManifest = toml::from_str(
+            "id = \"dev.potto.ok\"\nname = \"Ok\"\n[window]\nbackground = \"not-a-color\"\n",
+        )
+        .unwrap();
+        assert!(bad_bg.validate_fields().is_err());
     }
 }
 

@@ -4,7 +4,7 @@
 
 .EXAMPLE
   .\install.ps1
-  .\install.ps1 -Version v0.3.1
+  .\install.ps1 -Version v0.4.0
   .\install.ps1 -FromSource
   .\install.ps1 -SkillsOnly
 #>
@@ -70,13 +70,14 @@ function Install-FromSource {
   }
   Push-Location $ScriptDir
   try {
-    Write-Info "Building potto.exe + potto-runtime.exe from source..."
-    cargo build --release --bin potto
+    Write-Info "Building potto.exe + potto-runtime.exe + potto-tailwind.exe from source..."
+    cargo build --release --bin potto --bin potto-tailwind
     cargo build --release --no-default-features --features sqlite-bundled --bin potto-runtime
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Copy-Item -Force "target\release\potto.exe" (Join-Path $InstallDir "potto.exe")
     Copy-Item -Force "target\release\potto-runtime.exe" (Join-Path $InstallDir "potto-runtime.exe")
-    Write-Info "Installed potto.exe + potto-runtime.exe -> $InstallDir"
+    Copy-Item -Force "target\release\potto-tailwind.exe" (Join-Path $InstallDir "potto-tailwind.exe")
+    Write-Info "Installed potto.exe + potto-runtime.exe + potto-tailwind.exe -> $InstallDir"
   } finally {
     Pop-Location
   }
@@ -131,7 +132,13 @@ function Install-FromRelease {
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Copy-Item -Force (Join-Path $tmpDir "potto.exe") (Join-Path $InstallDir "potto.exe")
     Copy-Item -Force (Join-Path $tmpDir "potto-runtime.exe") (Join-Path $InstallDir "potto-runtime.exe")
-    Write-Info "Installed potto $Version + potto-runtime.exe -> $InstallDir"
+    $twExe = Join-Path $tmpDir "potto-tailwind.exe"
+    if (Test-Path $twExe) {
+      Copy-Item -Force $twExe (Join-Path $InstallDir "potto-tailwind.exe")
+      Write-Info "Installed potto $Version + potto-runtime.exe + potto-tailwind.exe -> $InstallDir"
+    } else {
+      Write-Info "Installed potto $Version + potto-runtime.exe -> $InstallDir"
+    }
   } finally {
     if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir }
   }

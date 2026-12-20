@@ -14,6 +14,8 @@ pub mod snapshot;
 pub mod tailwind_hook;
 #[cfg(feature = "dev-cli")]
 pub mod transpiler;
+#[cfg(feature = "dev-cli")]
+pub mod types_gen;
 
 /// Single source of truth for workspace directories skipped by packing, snapshotting,
 /// AST checking, and import scanning.

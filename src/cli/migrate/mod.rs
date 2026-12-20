@@ -343,6 +343,7 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
 
     if !opts.dry_run {
         fs::write(dst_dir.join("app.toml"), &app_toml_str)?;
+        let _ = crate::core::types_gen::ensure_sys_types(&dst_dir);
     }
 
     // 9. Optional automatic `potto sync` + `potto check`

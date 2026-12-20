@@ -174,7 +174,21 @@ fn build_window_and_webview(
         builder = builder.with_https_scheme(true);
     }
 
+    let bg_rgba = manifest.window_background_rgba();
+    if let Some(rgba) = bg_rgba {
+        builder = builder.with_background_color(rgba);
+    }
+
     let webview = builder.build(&window)?;
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(rgba) = bg_rgba {
+            crate::host::macos_menu::apply_window_background(&webview, rgba);
+        }
+        if !headless {
+            crate::host::macos_menu::install_default_menu(&manifest.name);
+        }
+    }
     Ok((window, webview))
 }
 
@@ -286,6 +300,9 @@ fn run_standalone_loop(
                     }
                     _ => {}
                 }
+            }
+            Event::LoopDestroyed => {
+                crate::sys::exec::kill_all_blocking();
             }
             _ => {}
         }
@@ -649,6 +666,12 @@ fn run_event_loop(
                     *control_flow = ControlFlow::Exit;
                 }
             },
+            Event::LoopDestroyed => {
+                crate::sys::exec::kill_all_blocking();
+                if let Some(ref p) = cleanup_sock {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
             _ => {}
         }
     });

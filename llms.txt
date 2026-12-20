@@ -4,7 +4,7 @@ Official site: https://potto.aiware.store/
 Canonical llms.txt: https://potto.aiware.store/llms.txt
 Repository: https://github.com/TseringYuu/potto
 License: MIT
-Current version: 0.3.1
+Current version: 0.4.0
 Targets: macOS (`.app`), Windows (`.exe`), Static Web (CSR/SPA)
 
 ## What potto is
@@ -12,7 +12,7 @@ Targets: macOS (`.app`), Windows (`.exe`), Static Web (CSR/SPA)
 `potto` is a minimal, zero-Node, 100% content-agnostic application builder and runtime for macOS, Windows, and Static Web. Like Electron and Tauri, it turns standard web code (HTML, CSS, JS, TS, JSX, TSX) into native desktop applications and static web bundles — without `Node.js`, without `node_modules`, without user-side Rust toolchains, and without injecting any CSS or DOM into `<body>`.
 
 It ships two core native binaries (plus one optional zero-Node migration companion):
-- `potto` (~4.6 MB): developer & AI-agent CLI + MCP server (`add`, `sync`, `check`, `verify`, `eval`, `inspect`, `act`, `patch`, `rollback`, `events`, `pack`, `migrate`, `serve`, `dev`, `stop`, `mcp`).
+- `potto` (~4.7 MB): developer & AI-agent CLI + MCP server (`init`, `add`, `sync`, `check`, `verify`, `eval`, `inspect`, `act`, `patch`, `rollback`, `events`, `pack`, `migrate`, `serve`, `dev`, `stop`, `mcp`).
 - `potto-runtime` (~1.3 MB): ultra-lean standalone runtime stub embedded into packaged macOS `.app` and Windows `.exe` bundles.
 - `potto-tailwind` (~410 KB, optional): standalone zero-Node Tailwind CSS utility compiler ONLY for migrated Tailwind projects whose owner declined refactoring CSS to native stylesheets.
 
@@ -40,8 +40,8 @@ irm https://raw.githubusercontent.com/TseringYuu/potto/main/install.ps1 | iex
 ```
 
 Installer options:
-- macOS/Unix `install.sh`: `--version v0.3.1`, `--dir <bin_dir>`, `--from-source`, `--skills-only`, `--no-skills`.
-- Windows `install.ps1`: `-Version v0.3.1`, `-InstallDir <bin_dir>`, `-FromSource`, `-SkillsOnly`, `-NoSkills`.
+- macOS/Unix `install.sh`: `--version v0.4.0`, `--dir <bin_dir>`, `--from-source`, `--skills-only`, `--no-skills`.
+- Windows `install.ps1`: `-Version v0.4.0`, `-InstallDir <bin_dir>`, `-FromSource`, `-SkillsOnly`, `-NoSkills`.
 - On macOS, `install.sh` also caches the Windows runtime stub (when published on GitHub Releases) at `~/Library/Caches/potto/runtimes/potto-runtime-windows-x64.exe` to enable macOS -> Windows `.exe` cross-packing.
 
 ### 2. Build from source (Offline / Pre-release, requires Rust stable)
@@ -107,7 +107,11 @@ potto --help
 
 Always prefer `--json` for structured machine-readable output.
 
-1. Scaffold or edit `app.toml` + `index.html` (or `.js`/`.ts`/`.tsx` entry) + styles.
+1. Scaffold a new zero-Node app (native CSS + starter `potto.verify.toml` + auto-generated `.potto/potto-sys.d.ts`):
+   ```bash
+   potto init my-app --template minimal --json   # or --template ts | --template react
+   ```
+   (Type declarations for `"potto:sys"` and `window.potto` are written automatically to `.potto/potto-sys.d.ts` by `init`, `add`, `sync`, `check`, and `migrate` — read it anytime for exact IPC signatures.)
 2. Add npm dependencies if needed (zero Node.js; mirrored offline to `.potto/pkg/` + SHA-256 `potto.lock`):
    ```bash
    potto add --dir my-app react@19.0.0 react-dom@19.0.0 lucide-react@0.468.0 --json
@@ -120,11 +124,12 @@ Always prefer `--json` for structured machine-readable output.
 4. Contract-first headless verification (`potto verify`, recommended one-shot check):
    ```bash
    potto verify my-app --screenshot screenshots/verify.png --json
+   potto verify my-app --baseline screenshots/base.png --max-diff-pct 1.0 --diff-out screenshots/diff.png --json
    potto verify my-app --fuzz 12 --seed 42 --json            # deterministic seeded interactive explorer
    potto verify my-app --profile migrated --json             # zero-false-positive profile for migrated apps
    potto verify my-app --static-only --json                  # <10 ms static AST/CSP/permission/deps check
    ```
-   Writes a source-hash-bound receipt at `.potto/verdict.json` (never packaged into `.app`/`.exe`/Web) and flags `regression: true` with a `potto rollback` hint if a previously passing verdict regresses.
+   Writes a source-hash-bound receipt at `.potto/verdict.json` (including runtime `perf` metrics and optional `visual_diff`; never packaged into `.app`/`.exe`/Web) and flags `regression: true` with a `potto rollback` hint if a previously passing verdict regresses.
 5. Granular headless launch, inspect, and interaction (when debugging or driving custom flows):
    ```bash
    potto eval my-app --headless --json
@@ -176,6 +181,10 @@ Optional `potto.verify.toml` example (never bundled into `.app`/`.exe`/Web):
 [verify]
 profile = "standard"              # "migrated" | "standard" | "strict"
 viewports = ["1280x800"]          # optional; defaults to app.toml [window] size
+# max_dom_nodes = 3000            # optional hard DOM node budget
+# max_load_ms = 1500              # optional initial load-time budget
+# baseline = "screenshots/base.png"
+# max_diff_pct = 1.0
 
 [[allow]]
 rule = "ui.no_overlap"
@@ -225,6 +234,7 @@ min_width = 640
 min_height = 480
 resizable = true
 titlebar = "native"               # "native" | "overlay"
+background = "#0b0d12"            # optional: native first-frame backdrop (zero white flash on dark themes)
 
 [build]
 jsx_import_source = "react"       # optional: auto-detected from [deps] ("react" | "preact")
@@ -271,7 +281,8 @@ Permission tokens:
 
 ## Zero-Node Open-Source Ecosystem (`[deps]`)
 
-- Use standard npm packages (`react`, `preact`, `vue`, `antd`, `echarts`, `recharts`, `three`, `katex`, `highlight.js`, `marked`, `lucide-react`, `zustand`, `zod`, `date-fns`, `@tanstack/react-table`, `xlsx`, etc.) by declaring them in `[deps]` or running `potto add`.
+- Use standard npm packages (`react`, `preact`, `vue`, `antd`, `echarts`, `recharts`, `three`, `katex`, `highlight.js`, `marked`, `lucide-react`, `zustand`, `zod`, `date-fns`, `@tanstack/react-table`, `d3`, `immer`, `clsx`, `xlsx`, etc.) by declaring them in `[deps]` or running `potto add`. See `docs/compatibility.md` for the live-measured 16/16 compatibility matrix.
+- Downloaded ESM modules are cached globally across projects (`~/Library/Caches/potto/pkg` on macOS, `%LOCALAPPDATA%\potto\pkg` on Windows; override via `POTTO_CACHE_DIR`, disable via `POTTO_NO_CACHE=1`, customize registries via `POTTO_REGISTRY` / `POTTO_FALLBACK_REGISTRY`).
 - Embedded `oxc` parses JS/JSX/TS/TSX ASTs to mirror only actually imported subpaths and dynamic `import()` targets, prunes pure and star barrels locally, bridges dynamic CJS named exports, mirrors CSS `.woff2` fonts offline, and records SHA-256 hashes in `potto.lock`.
 - CSS imports (`import "./style.css"` or `import "katex/dist/katex.min.css"`) work natively in both desktop runtime and `potto pack --target web`.
 
@@ -352,10 +363,11 @@ Every CLI subcommand supports `-h` / `--help` and `--json`.
 
 | CLI Command | MCP Tool | Purpose |
 | :--- | :--- | :--- |
+| `potto init [dir] [--template minimal\|ts\|react] [--name <t>]` | `potto_init` | Scaffold a zero-Node app with native CSS, `potto.verify.toml`, and `.potto/potto-sys.d.ts` |
 | `potto add [--dir <d>] <pkg[@ver]...>` | `potto_add` | Add npm ESM package(s) to `[deps]` and mirror offline to `.potto/pkg/` + `potto.lock` |
-| `potto sync [dir] [--force]` | `potto_sync` | Sync `[deps]` with AST on-demand tree-shaking |
+| `potto sync [dir] [--force]` | `potto_sync` | Sync `[deps]` with AST on-demand tree-shaking and cross-project offline cache |
 | `potto check [dir]` | `potto_check` | Validate `app.toml` schema, permissions, and JS/JSX/TS/TSX syntax |
-| `potto verify [dir] [--profile <p>] [--static-only] [--fuzz <n>] [--seed <s>] [--screenshot <png>]` | `potto_verify` | Contract-first static + headless runtime verification, `[[contract]]` assertions, seeded fuzzing, and `.potto/verdict.json` |
+| `potto verify [dir] [--profile <p>] [--static-only] [--fuzz <n>] [--screenshot <png>] [--baseline <png>] [--max-diff-pct <f>] [--diff-out <png>]` | `potto_verify` | Contract-first static + headless runtime verification, perf probes, visual diff, `[[contract]]`, and `.potto/verdict.json` |
 | `potto eval [dir] [--headless\|--visible]` | `potto_eval` | Snapshot + launch or hot-reload persistent WebView session |
 | `potto inspect [dir] [--screenshot <png>]` | `potto_inspect` | Shadow-piercing DOM/ARIA/geometry audit + native GPU PNG screenshot |
 | `potto act [--dir <d>] <op> ...` | `potto_act` | `click`, `type`, `key [--hold-ms]`, `scroll`, `resize`, `mock-dialog`, `eval-js` |
@@ -374,6 +386,7 @@ Every CLI subcommand supports `-h` / `--help` and `--json`.
 ## Repository Files & Further Reading
 
 - `README.md` / `README.zh-CN.md`: Project overview, Quickstart, and everyday usage.
+- `docs/compatibility.md`: Live-measured 16/16 open-source npm compatibility matrix (`scripts/run-compat-matrix.py`).
 - `docs/architecture.md`: Layered architecture, dual-binary split, and headless loop sequence diagram.
 - `skills/potto/SKILL.md`: Primary Agent Skill for building, verifying, and packaging `potto` apps.
 - `skills/potto-migrate/SKILL.md`: Agent Skill for migrating Node.js + Vite + React projects.
