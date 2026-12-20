@@ -118,17 +118,52 @@ fn build_window_and_webview(
             let _ = ipc_proxy.send_event(HostEvent::WebViewIpc { raw: req.into_body() });
         })
         .with_drag_drop_handler(move |ev| {
-            if let wry::DragDropEvent::Drop { paths, position } = ev {
-                if let Ok(mut guard) = drop_state.write() {
-                    guard.policy.grant_dropped_paths(&paths);
+            match ev {
+                wry::DragDropEvent::Enter { paths, position } => {
+                    let path_strs: Vec<String> =
+                        paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                    let payload = json!({
+                        "type": "enter",
+                        "paths": path_strs,
+                        "position": { "x": position.0, "y": position.1 },
+                    });
+                    let script = format!(
+                        "window.__pottoInternal && window.__pottoInternal.dispatchDragEvent({payload});"
+                    );
+                    let _ = drop_proxy.send_event(HostEvent::EvalScript { script });
                 }
-                let path_strs: Vec<String> =
-                    paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-                let payload = json!({ "paths": path_strs, "pos": [position.0, position.1] });
-                let script = format!(
-                    "window.__pottoInternal && window.__pottoInternal.dispatchDrop({payload}.paths, {payload}.pos);"
-                );
-                let _ = drop_proxy.send_event(HostEvent::EvalScript { script });
+                wry::DragDropEvent::Over { position } => {
+                    let payload = json!({
+                        "type": "over",
+                        "position": { "x": position.0, "y": position.1 },
+                    });
+                    let script = format!(
+                        "window.__pottoInternal && window.__pottoInternal.dispatchDragEvent({payload});"
+                    );
+                    let _ = drop_proxy.send_event(HostEvent::EvalScript { script });
+                }
+                wry::DragDropEvent::Drop { paths, position } => {
+                    if let Ok(mut guard) = drop_state.write() {
+                        guard.policy.grant_dropped_paths(&paths);
+                    }
+                    let path_strs: Vec<String> =
+                        paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                    let payload = json!({
+                        "type": "drop",
+                        "paths": path_strs,
+                        "pos": [position.0, position.1],
+                        "position": { "x": position.0, "y": position.1 },
+                    });
+                    let script = format!(
+                        "window.__pottoInternal && (window.__pottoInternal.dispatchDrop({payload}.paths, {payload}.pos), window.__pottoInternal.dispatchDragEvent({payload}));"
+                    );
+                    let _ = drop_proxy.send_event(HostEvent::EvalScript { script });
+                }
+                wry::DragDropEvent::Leave => {
+                    let script = "window.__pottoInternal && window.__pottoInternal.dispatchDragEvent({type:'leave'});".to_string();
+                    let _ = drop_proxy.send_event(HostEvent::EvalScript { script });
+                }
+                _ => {}
             }
             false
         })
@@ -182,11 +217,31 @@ fn run_standalone_loop(
         &format!("{}/", app_origin()),
     )?;
 
+    let mut close_guard = false;
+    let mut last_fullscreen = window.fullscreen().is_some();
+
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                *control_flow = ControlFlow::Exit;
+                if close_guard {
+                    let _ = webview.evaluate_script(
+                        "window.__pottoInternal && window.__pottoInternal.dispatchWindowEvent({type:'close_requested'});",
+                    );
+                } else {
+                    crate::sys::exec::kill_all_blocking();
+                    *control_flow = ControlFlow::Exit;
+                }
+            }
+            Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
+                let fs = window.fullscreen().is_some();
+                if fs != last_fullscreen {
+                    last_fullscreen = fs;
+                    let script = format!(
+                        "window.__pottoInternal && window.__pottoInternal.dispatchWindowEvent({{type:'fullscreen',fullscreen:{fs}}});"
+                    );
+                    let _ = webview.evaluate_script(&script);
+                }
             }
             Event::UserEvent(HostEvent::EvalScript { script }) => {
                 let _ = webview.evaluate_script(&script);
@@ -195,13 +250,41 @@ fn run_standalone_loop(
             Event::UserEvent(HostEvent::Resize { width, height }) => {
                 window.set_inner_size(LogicalSize::new(width, height));
             }
+            Event::UserEvent(HostEvent::SetZoom { scale }) => {
+                let _ = webview.zoom(scale.clamp(0.5, 3.0));
+            }
+            Event::UserEvent(HostEvent::SetCloseGuard { enabled }) => {
+                close_guard = enabled;
+            }
+            Event::UserEvent(HostEvent::StartDragging) => {
+                let _ = window.drag_window();
+            }
+            Event::UserEvent(HostEvent::ToggleMaximize) => {
+                window.set_maximized(!window.is_maximized());
+            }
+            Event::UserEvent(HostEvent::CloseWindow) => {
+                crate::sys::exec::kill_all_blocking();
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(HostEvent::QueryFullscreen { reply }) => {
+                let _ = reply.send(window.fullscreen().is_some());
+            }
             Event::UserEvent(HostEvent::WebViewIpc { raw }) => {
                 let Ok(msg) = serde_json::from_str::<Value>(&raw) else { return };
-                if msg.get("type").and_then(Value::as_str) == Some("sys_rpc") {
-                    let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                    let method = msg.get("method").and_then(Value::as_str).unwrap_or("").to_string();
-                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                    dispatch_sys_rpc(&rt, shared.clone(), proxy.clone(), id, method, params);
+                match msg.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "window_drag" => {
+                        let _ = window.drag_window();
+                    }
+                    "window_toggle_maximize" => {
+                        window.set_maximized(!window.is_maximized());
+                    }
+                    "sys_rpc" => {
+                        let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                        let method = msg.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+                        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                        dispatch_sys_rpc(&rt, shared.clone(), proxy.clone(), id, method, params);
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -218,6 +301,7 @@ pub fn run_host(
 ) -> anyhow::Result<()> {
     let app_dir = app_dir.canonicalize()?;
     let manifest = AppManifest::load_from_dir(&app_dir)?;
+    crate::core::tailwind_hook::ensure_compiled(&app_dir, &manifest)?;
     let (lock, _) = deps::ensure_synced(&app_dir, &manifest, false)?;
     let import_map = lock.map(|l| l.imports).unwrap_or_default();
     let policy = PermissionPolicy::from_config(&app_dir, &manifest.permissions)?;
@@ -287,15 +371,34 @@ fn run_event_loop(
     let mut pending_act: HashMap<String, oneshot::Sender<SessionReply>> = HashMap::new();
     let mut next_req: u64 = 1;
     let cleanup_sock = socket_path.clone();
+    let mut close_guard = false;
+    let mut last_fullscreen = window.fullscreen().is_some();
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                if let Some(ref p) = cleanup_sock {
-                    let _ = std::fs::remove_file(p);
+                if close_guard {
+                    let _ = webview.evaluate_script(
+                        "window.__pottoInternal && window.__pottoInternal.dispatchWindowEvent({type:'close_requested'});",
+                    );
+                } else {
+                    crate::sys::exec::kill_all_blocking();
+                    if let Some(ref p) = cleanup_sock {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    *control_flow = ControlFlow::Exit;
                 }
-                *control_flow = ControlFlow::Exit;
+            }
+            Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
+                let fs = window.fullscreen().is_some();
+                if fs != last_fullscreen {
+                    last_fullscreen = fs;
+                    let script = format!(
+                        "window.__pottoInternal && window.__pottoInternal.dispatchWindowEvent({{type:'fullscreen',fullscreen:{fs}}});"
+                    );
+                    let _ = webview.evaluate_script(&script);
+                }
             }
             Event::UserEvent(HostEvent::EvalScript { script }) => {
                 let _ = webview.evaluate_script(&script);
@@ -303,6 +406,28 @@ fn run_event_loop(
             Event::UserEvent(HostEvent::SetTitle { title }) => window.set_title(&title),
             Event::UserEvent(HostEvent::Resize { width, height }) => {
                 window.set_inner_size(LogicalSize::new(width, height));
+            }
+            Event::UserEvent(HostEvent::SetZoom { scale }) => {
+                let _ = webview.zoom(scale.clamp(0.5, 3.0));
+            }
+            Event::UserEvent(HostEvent::SetCloseGuard { enabled }) => {
+                close_guard = enabled;
+            }
+            Event::UserEvent(HostEvent::StartDragging) => {
+                let _ = window.drag_window();
+            }
+            Event::UserEvent(HostEvent::ToggleMaximize) => {
+                window.set_maximized(!window.is_maximized());
+            }
+            Event::UserEvent(HostEvent::CloseWindow) => {
+                crate::sys::exec::kill_all_blocking();
+                if let Some(ref p) = cleanup_sock {
+                    let _ = std::fs::remove_file(p);
+                }
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(HostEvent::QueryFullscreen { reply }) => {
+                let _ = reply.send(window.fullscreen().is_some());
             }
             Event::UserEvent(HostEvent::DevReload) => {
                 if let Ok((m, p, imap)) = reload_manifest_and_policy(&app_dir) {
@@ -350,6 +475,12 @@ fn run_event_loop(
                         let method = msg.get("method").and_then(Value::as_str).unwrap_or("").to_string();
                         let params = msg.get("params").cloned().unwrap_or(Value::Null);
                         dispatch_sys_rpc(&rt, shared.clone(), proxy.clone(), id, method, params);
+                    }
+                    "window_drag" => {
+                        let _ = window.drag_window();
+                    }
+                    "window_toggle_maximize" => {
+                        window.set_maximized(!window.is_maximized());
                     }
                     "headless_raf" if headless => {
                         let tick_proxy = proxy.clone();
@@ -512,6 +643,7 @@ fn run_event_loop(
                     let _ = reply.send(SessionReply::ok(json!({ "ok": true })));
                 }
                 SessionCommand::Stop => {
+                    crate::sys::exec::kill_all_blocking();
                     let _ = reply.send(SessionReply::ok(json!({ "stopped": true })));
                     if let Some(ref p) = cleanup_sock { let _ = std::fs::remove_file(p); }
                     *control_flow = ControlFlow::Exit;
@@ -527,6 +659,7 @@ fn reload_manifest_and_policy(
     app_dir: &Path,
 ) -> Result<(AppManifest, PermissionPolicy, BTreeMap<String, String>), String> {
     let m = AppManifest::load_from_dir(app_dir).map_err(|e| e.to_string())?;
+    let _ = crate::core::tailwind_hook::ensure_compiled(app_dir, &m);
     let p = PermissionPolicy::from_config(app_dir, &m.permissions).map_err(|e| e.to_string())?;
     let (lock, _) = deps::ensure_synced(app_dir, &m, false).map_err(|e| e.to_string())?;
     let imap = lock.map(|l| l.imports).unwrap_or_default();

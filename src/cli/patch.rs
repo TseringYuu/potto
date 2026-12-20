@@ -83,10 +83,7 @@ pub fn apply_patch(req: PatchRequest) -> Result<Value> {
     };
 
     let _ = deps::ensure_synced(&app_dir, &manifest, false)?;
-    let cfg = TranspileConfig {
-        jsx_import_source: manifest.effective_jsx_import_source(),
-        ..Default::default()
-    };
+    let cfg = TranspileConfig::from_manifest(&app_dir, &manifest);
     let syntax_errors = transpiler::check_app_scripts(&app_dir, &cfg)?;
     if !syntax_errors.is_empty() {
         if req.atomic {

@@ -32,7 +32,7 @@
 
 ## 核心特性
 
-- **AI 全程自主设计、开发、验证与打包**：内置不抢焦点的无头运行、真实截图、自动点击/输入/布局诊断与出错自动回滚，让 Claude Code、Codex、Cursor、Windsurf、Antigravity 等 Agent 独立跑完闭环。
+- **AI 全程自主设计、开发、契约验收与打包**：内置不抢焦点的无头运行、契约优先验证（`potto verify`：静态 AST/CSP/权限检查、层叠感知几何公理、声明式 `requires → ensures` 行为契约与种子 Fuzz，支持老项目 `migrated` 零误杀档位）、真实截图与出错自动回滚，让 Claude Code、Codex、Cursor、Windsurf、Antigravity 等 Agent 独立跑完闭环。
 - **数 GB 项目瘦身至几十 MB，极速出包**：彻底摆脱 `Node.js`、`node_modules` 与本机 Rust 编译链。原有数百 MB 到数 GB 的前端项目迁入后通常可压到 **50 MB 以内**，最终独立桌面包仅 **2–3 MB**，**~250 ms** 完成打包。
 - **直接复用开源生态，告别打包器配置**：照常用 React、Vue、Ant Design、ECharts、Three.js、KaTeX 与 TypeScript/TSX，`potto` 自动按需精简依赖并离线锁定。
 - **一套代码交付 macOS、Windows 与 Web**：同一份代码一键输出 macOS `.app`、Windows `.exe` 与静态 Web，通过 `potto:sys` 统一提供带权限沙箱的文件读写、SQLite、弹窗、剪贴板与网络能力。
@@ -54,7 +54,7 @@
 | :--- | :--- | :---: | :--- |
 | 语法与配置检查 | `potto check` | **7 ms** | TS 与配置校验通过 |
 | 无头启动 | `potto eval --headless` | **386 ms**（热重载 **43 ms**） | 后台 WebView 加载就绪 |
-| 验证 + 真实截图 | `potto inspect --screenshot` | **37 ms** | DOM / 布局诊断 + PNG 截图 |
+| 契约验收 + 真实截图 | `potto verify` / `inspect --screenshot` | **37–112 ms** | 静态 + 运行期公理、行为契约与 PNG 截图 |
 | 构建打包 | `potto pack --target macos` / `web` | **30 ms** / **6 ms** | **1.21 MB** 签名 `.app` / **18 KB** 静态 Web |
 
 ---

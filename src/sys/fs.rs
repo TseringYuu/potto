@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
+use std::time::UNIX_EPOCH;
 
 const MAX_INLINE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -69,6 +70,41 @@ pub fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &Value)
             fs::write(&target, &bytes).map_err(|e| ("IO_ERROR", e.to_string()))?;
             Ok(json!({ "bytes": bytes.len(), "path": target.to_string_lossy() }))
         }
+        "fs.homeDir" => {
+            let home = dirs::home_dir()
+                .ok_or(("IO_ERROR", "could not determine home directory".into()))?;
+            Ok(Value::String(home.to_string_lossy().into_owned()))
+        }
+        "fs.exists" => {
+            let path = required_str(params, "path")?;
+            let allowed = guard
+                .policy
+                .check_fs_read_path_allowed(Path::new(path))
+                .map_err(|e| ("PERMISSION_DENIED", e.to_string()))?;
+            Ok(json!({
+                "exists": allowed.exists(),
+                "is_dir": allowed.is_dir(),
+                "is_file": allowed.is_file(),
+                "path": allowed.to_string_lossy(),
+            }))
+        }
+        "fs.rename" => {
+            let from = required_str(params, "from")?;
+            let to = required_str(params, "to")?;
+            let src = guard
+                .policy
+                .check_fs_write(Path::new(from))
+                .map_err(|e| ("PERMISSION_DENIED", e.to_string()))?;
+            let dst = guard
+                .policy
+                .check_fs_write(Path::new(to))
+                .map_err(|e| ("PERMISSION_DENIED", e.to_string()))?;
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).map_err(|e| ("IO_ERROR", e.to_string()))?;
+            }
+            fs::rename(&src, &dst).map_err(|e| ("IO_ERROR", e.to_string()))?;
+            Ok(json!({ "ok": true, "path": dst.to_string_lossy() }))
+        }
         "fs.list" => {
             let path = params.get("path").and_then(Value::as_str).unwrap_or(".");
             let canon = guard
@@ -78,12 +114,22 @@ pub fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &Value)
             let mut entries = Vec::new();
             for item in fs::read_dir(&canon).map_err(|e| ("IO_ERROR", e.to_string()))? {
                 let item = item.map_err(|e| ("IO_ERROR", e.to_string()))?;
-                let meta = item.metadata().map_err(|e| ("IO_ERROR", e.to_string()))?;
+                let meta = match item.metadata() {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                let mtime_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
                 entries.push(json!({
                     "name": item.file_name().to_string_lossy(),
                     "path": item.path().to_string_lossy(),
                     "is_dir": meta.is_dir(),
                     "size": meta.len(),
+                    "mtime_ms": mtime_ms,
                 }));
             }
             entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
@@ -117,11 +163,18 @@ pub fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &Value)
                 .check_fs_read(Path::new(path))
                 .map_err(|e| ("PERMISSION_DENIED", e.to_string()))?;
             let meta = fs::metadata(&canon).map_err(|e| ("IO_ERROR", e.to_string()))?;
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
             Ok(json!({
                 "path": canon.to_string_lossy(),
                 "is_dir": meta.is_dir(),
                 "is_file": meta.is_file(),
                 "size": meta.len(),
+                "mtime_ms": mtime_ms,
             }))
         }
         "fs.mkdir" => {
@@ -132,6 +185,18 @@ pub fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &Value)
                 .map_err(|e| ("PERMISSION_DENIED", e.to_string()))?;
             fs::create_dir_all(&target).map_err(|e| ("IO_ERROR", e.to_string()))?;
             Ok(json!({ "ok": true, "path": target.to_string_lossy() }))
+        }
+        "fs.trash" => {
+            let path = required_str(params, "path")?;
+            let target = guard
+                .policy
+                .check_fs_write(Path::new(path))
+                .map_err(|e| ("PERMISSION_DENIED", e.to_string()))?;
+            if !target.exists() {
+                return Err(("NOT_FOUND", format!("path does not exist: {}", target.display())));
+            }
+            let trashed = move_to_os_trash(&target).map_err(|e| ("IO_ERROR", e))?;
+            Ok(json!({ "ok": true, "trashed": trashed, "path": target.to_string_lossy() }))
         }
         "fs.remove" => {
             let path = required_str(params, "path")?;
@@ -170,6 +235,26 @@ pub fn encode_scoped_fs_url(session_token: &str, canon: &Path) -> String {
         .collect::<Vec<_>>()
         .join("/");
     format!("/__fs__/{session_token}/{encoded}")
+}
+
+fn move_to_os_trash(path: &Path) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::{NSFileManager, NSString, NSURL};
+        let path_str = path.to_string_lossy();
+        let ns_path = NSString::from_str(&path_str);
+        let url = NSURL::fileURLWithPath(&ns_path);
+        let fm = NSFileManager::defaultManager();
+        if fm.trashItemAtURL_resultingItemURL_error(&url, None).is_ok() {
+            return Ok(true);
+        }
+    }
+    if path.is_dir() {
+        fs::remove_dir_all(path).map_err(|e| e.to_string())?;
+    } else {
+        fs::remove_file(path).map_err(|e| e.to_string())?;
+    }
+    Ok(false)
 }
 
 #[cfg(test)]

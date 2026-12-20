@@ -31,27 +31,53 @@ pub struct AppImportScan {
 /// Scans all user JS/TS/JSX/TSX files and inline `<script type="module">` HTML blocks
 /// via `oxc_parser` to discover exact bare specifiers, subpath imports, dynamic `import()`,
 /// and named import bindings (ignoring TS type-only imports).
+#[allow(dead_code)]
 pub fn scan_app_imports(app_dir: &Path) -> Result<AppImportScan> {
+    scan_app_imports_excluding(app_dir, &[])
+}
+
+pub fn scan_app_imports_excluding(app_dir: &Path, raw_dirs: &[String]) -> Result<AppImportScan> {
     let mut scan = AppImportScan::default();
     if !app_dir.is_dir() {
         return Ok(scan);
     }
-    walk_dir(app_dir, &mut scan)?;
+    walk_dir(app_dir, app_dir, raw_dirs, &mut scan)?;
     Ok(scan)
 }
 
-fn walk_dir(dir: &Path, scan: &mut AppImportScan) -> Result<()> {
+fn is_excluded_rel(root: &Path, path: &Path, raw_dirs: &[String]) -> bool {
+    if raw_dirs.is_empty() {
+        return false;
+    }
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let norm = rel.to_string_lossy().replace('\\', "/");
+    raw_dirs.iter().any(|d| {
+        let clean = d.trim().replace('\\', "/");
+        let p = clean
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .trim_end_matches('/');
+        !p.is_empty() && (norm == p || norm.starts_with(&format!("{p}/")))
+    })
+}
+
+fn walk_dir(root: &Path, dir: &Path, raw_dirs: &[String], scan: &mut AppImportScan) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if path.is_dir() {
-            if IGNORED_DIRS.contains(&name_str.as_ref()) {
+            if IGNORED_DIRS.contains(&name_str.as_ref()) || is_excluded_rel(root, &path, raw_dirs) {
                 continue;
             }
-            walk_dir(&path, scan)?;
+            walk_dir(root, &path, raw_dirs, scan)?;
         } else if path.is_file() {
+            if is_excluded_rel(root, &path, raw_dirs) {
+                continue;
+            }
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())

@@ -47,6 +47,14 @@ pub struct AppManifest {
     pub deps: BTreeMap<String, String>,
     #[serde(default)]
     pub permissions: PermissionsConfig,
+    #[serde(default)]
+    pub verify: VerifyManifestConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerifyManifestConfig {
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -55,6 +63,22 @@ pub struct BuildConfig {
     pub jsx_import_source: Option<String>,
     #[serde(default)]
     pub registry: Option<String>,
+    /// Directories served/packed verbatim (excluded from OXC transpiling & browser ESM scan),
+    /// e.g. `raw_dirs = ["resources"]` for external CLI/Node helper scripts.
+    #[serde(default)]
+    pub raw_dirs: Vec<String>,
+    /// Optional extra files or directories (or globs) to include in packaged bundles even when
+    /// loaded via dynamically constructed paths (e.g. `include = ["levels", "assets/sfx"]`).
+    #[serde(default)]
+    pub include: Vec<String>,
+    /// Opt-in companion `potto-tailwind` compiler for migrated Tailwind apps whose owner
+    /// declined refactoring CSS to native stylesheets.
+    #[serde(default)]
+    pub tailwind: bool,
+    #[serde(default)]
+    pub tailwind_entry: Option<String>,
+    #[serde(default)]
+    pub tailwind_out: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -175,6 +199,28 @@ impl AppManifest {
         let manifest: Self = toml::from_str(&raw)?;
         manifest.validate_with_options(dir, require_entry_exists)?;
         Ok(manifest)
+    }
+
+    #[cfg(feature = "dev-cli")]
+    pub fn is_raw_path(&self, rel: &Path) -> bool {
+        if self.build.raw_dirs.is_empty() {
+            return false;
+        }
+        let norm = rel
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .to_string();
+        self.build.raw_dirs.iter().any(|raw_dir| {
+            let clean = raw_dir.trim().replace('\\', "/");
+            let prefix = clean
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .trim_end_matches('/');
+            !prefix.is_empty()
+                && (norm == prefix || norm.starts_with(&format!("{prefix}/")))
+        })
     }
 
     /// Validates all manifest fields without touching disk — runs in BOTH dev CLI

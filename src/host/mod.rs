@@ -24,7 +24,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(feature = "dev-cli")]
 use std::sync::Mutex;
-#[cfg(feature = "dev-cli")]
 use tokio::sync::oneshot;
 
 pub const PROTOCOL_SCHEME: &str = "potto";
@@ -109,6 +108,18 @@ pub enum HostEvent {
     Resize {
         width: u32,
         height: u32,
+    },
+    SetZoom {
+        scale: f64,
+    },
+    SetCloseGuard {
+        enabled: bool,
+    },
+    StartDragging,
+    ToggleMaximize,
+    CloseWindow,
+    QueryFullscreen {
+        reply: oneshot::Sender<bool>,
     },
     #[cfg(feature = "dev-cli")]
     DevReload,

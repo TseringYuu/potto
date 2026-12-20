@@ -32,7 +32,7 @@ Build macOS, Windows, and Web apps with web tech like Electron or Tauri — **wi
 
 ## Why `potto`?
 
-- **End-to-end autonomous AI workflow**: Built-in headless preview, real screenshots, click/type/layout inspection, and auto-rollback let AI agents (Claude Code, Codex, Cursor, Windsurf, Antigravity) design, build, verify, and ship without stealing your window focus.
+- **End-to-end autonomous AI workflow**: Built-in headless preview, contract-first verification (`potto verify` with static AST/CSP/permission checks, overlay-aware UI invariants, declarative `requires → ensures` contracts, and seeded fuzzing), real GPU screenshots, and auto-rollback let AI agents (Claude Code, Codex, Cursor, Windsurf, Antigravity) build, prove, and ship without stealing window focus.
 - **Shrink multi-GB projects down to megabytes**: No `Node.js`, no `node_modules`, no local Rust toolchain. Heavy frontend repos typically drop **under 50 MB** after migration, and packaged desktop apps are just **2–3 MB** (built in **~250 ms**).
 - **Real npm ecosystem, zero bundler pain**: Use React, Vue, Ant Design, ECharts, Three.js, KaTeX, and TypeScript/TSX directly — `potto` mirrors only the code you actually import and locks it offline.
 - **One codebase for macOS, Windows & Web**: Ship signed `.app`, single-file `.exe`, and static Web from the same source, with sandboxed native filesystem, SQLite, dialogs, clipboard, and networking via `potto:sys`.
@@ -54,7 +54,7 @@ Measured end-to-end times for that TypeScript Hello World app on Apple Silicon m
 | :--- | :--- | :---: | :--- |
 | Syntax & manifest check | `potto check` | **7 ms** | TS & schema validated |
 | Headless launch | `potto eval --headless` | **386 ms** (**43 ms** hot reload) | Live WebView session ready |
-| Verify + screenshot | `potto inspect --screenshot` | **37 ms** | DOM/layout audit + PNG capture |
+| Verify + screenshot | `potto verify` / `inspect --screenshot` | **37–112 ms** | Static + runtime invariants, contracts & PNG |
 | Build & package | `potto pack --target macos` / `web` | **30 ms** / **6 ms** | **1.21 MB** signed `.app` / **18 KB** Web |
 
 ---

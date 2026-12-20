@@ -29,6 +29,10 @@ const COPY_SKIP_DIRS: &[&str] = &[
     ".nuxt",
     ".turbo",
     "screenshots",
+    "src-tauri",
+    "target",
+    "__tests__",
+    "tests",
 ];
 
 const COPY_SKIP_FILES: &[&str] = &[
@@ -124,14 +128,42 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
                 .and_then(|n| n.to_str())
                 .unwrap_or("potto-app")
         });
-    let app_name = extract_html_title(&src_dir).unwrap_or_else(|| humanize_name(raw_name));
-    let app_id = format!("dev.potto.{}", sanitize_id_segment(raw_name));
-    let app_version = pkg
+    let mut app_name = extract_html_title(&src_dir).unwrap_or_else(|| humanize_name(raw_name));
+    let mut app_id = format!("dev.potto.{}", sanitize_id_segment(raw_name));
+    let mut app_version = pkg
         .get("version")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("0.1.0")
         .to_string();
+
+    // 1b. Optional Tauri v2 metadata (`src-tauri/tauri.conf.json`, icons, resources)
+    let tauri_meta = read_tauri_conf(&src_dir);
+    if let Some(ref tm) = tauri_meta {
+        if let Some(ref name) = tm.product_name {
+            app_name = name.clone();
+        }
+        if let Some(ref id) = tm.identifier {
+            let clean = id.trim().to_ascii_lowercase();
+            if !clean.is_empty() && !clean.contains('/') && !clean.contains('\\') {
+                app_id = clean;
+            }
+        }
+        if let Some(ref ver) = tm.version {
+            app_version = ver.clone();
+        }
+        todos.push(MigrateTodo {
+            severity: "info",
+            kind: "TAURI_CONFIG_IMPORTED",
+            file: "src-tauri/tauri.conf.json".into(),
+            line: 1,
+            message: format!(
+                "Imported Tauri window/icon/resource metadata (width={}, height={}, titlebar={}).",
+                tm.width, tm.height, tm.titlebar
+            ),
+            hint: "Replace `@tauri-apps/*` IPC calls with `potto:sys` (`fs`, `exec.spawn`, `net`, `dialog`, `clipboard`, `win`, `drop`) and declare required permissions in `app.toml`.".into(),
+        });
+    }
 
     let (deps_map, dropped_dev, pkg_todos) = classify_package_deps(&pkg);
     todos.extend(pkg_todos);
@@ -188,6 +220,27 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
             let dst_public = dst_dir.join("public");
             if dst_public.is_dir() {
                 let _ = fs::remove_dir_all(&dst_public);
+            }
+        }
+    }
+
+    // 5b. Hoist Tauri icon & resources into app root (marked as [build].raw_dirs so helper scripts aren't transpiled)
+    let mut raw_dirs: Vec<String> = Vec::new();
+    let mut tauri_icon_copied = false;
+    if tauri_meta.is_some() {
+        let tauri_icon = src_dir.join("src-tauri/icons/icon.png");
+        if tauri_icon.is_file() && !dst_dir.join("icon.png").exists() {
+            if !opts.dry_run {
+                let _ = fs::copy(&tauri_icon, dst_dir.join("icon.png"));
+            }
+            tauri_icon_copied = true;
+        }
+        let tauri_res = src_dir.join("src-tauri/resources");
+        if tauri_res.is_dir() {
+            let mut copied_res = 0usize;
+            hoist_public_files(&tauri_res, &tauri_res, &dst_dir.join("resources"), opts.dry_run, &mut copied_res)?;
+            if copied_res > 0 {
+                raw_dirs.push("resources".into());
             }
         }
     }
@@ -267,7 +320,15 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
     }
 
     // 8. Detect icon & generate app.toml
-    let detected_icon = detect_icon_file(scan_root, &mut todos);
+    let detected_icon = if tauri_icon_copied {
+        Some("icon.png".to_string())
+    } else {
+        detect_icon_file(scan_root, &mut todos)
+    };
+    let (win_w, win_h, min_w, min_h, titlebar) = match &tauri_meta {
+        Some(tm) => (tm.width, tm.height, tm.min_width, tm.min_height, tm.titlebar.as_str()),
+        None => (1280, 800, 640, 480, "native"),
+    };
     let app_toml_str = render_app_toml(
         &app_id,
         &app_name,
@@ -275,6 +336,8 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
         &entry_file,
         detected_icon.as_deref(),
         jsx_source.as_deref(),
+        &raw_dirs,
+        (win_w, win_h, min_w, min_h, titlebar),
         &deps_map,
     );
 
@@ -294,10 +357,7 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
                     Ok((_, report)) => sync_report = json!(report),
                     Err(e) => sync_error = Some(e.to_string()),
                 }
-                let cfg = TranspileConfig {
-                    jsx_import_source: manifest.effective_jsx_import_source(),
-                    app_dir: Some(dst_dir.clone()),
-                };
+                let cfg = TranspileConfig::from_manifest(&dst_dir, &manifest);
                 if let Ok(diags) = transpiler::check_app_scripts(&dst_dir, &cfg) {
                     syntax_diagnostics = json!(diags);
                 }
@@ -308,6 +368,29 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
 
     let blocking_todos = todos.iter().filter(|t| t.severity == "error").count();
     let warning_todos = todos.iter().filter(|t| t.severity == "warn").count();
+    let tailwind_detected = todos
+        .iter()
+        .any(|t| matches!(t.kind, "TAILWIND_BUILD_PLUGIN" | "TAILWIND_DIRECTIVE"));
+    let user_decision_required = if tailwind_detected {
+        json!({
+            "topic": "tailwind_css",
+            "prompt_for_user": "This project uses Tailwind CSS. Would you like to refactor the CSS away from Tailwind into clean native CSS (Recommended), or keep Tailwind using the zero-Node `potto-tailwind` companion compiler?",
+            "options": [
+                {
+                    "id": "refactor_native_css",
+                    "recommended": true,
+                    "summary": "Refactor Tailwind utility classes into clean native CSS + CSS custom properties (zero extra compiler)."
+                },
+                {
+                    "id": "use_potto_tailwind",
+                    "recommended": false,
+                    "summary": "Keep Tailwind classes via the standalone zero-Node `potto-tailwind` compiler (`[build] tailwind = true` in app.toml)."
+                }
+            ]
+        })
+    } else {
+        Value::Null
+    };
 
     let cleanup_candidates: Vec<&str> = if in_place {
         vec![
@@ -347,13 +430,15 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
             "warn": warning_todos,
             "total": todos.len(),
         },
+        "tailwind_detected": tailwind_detected,
+        "user_decision_required": user_decision_required,
         "sync": sync_report,
         "sync_error": sync_error,
         "syntax_diagnostics": syntax_diagnostics,
         "cleanup_candidates": cleanup_candidates,
         "next_steps": if todos.is_empty() && sync_error.is_none() {
             vec![
-                "Run `potto eval <dir> --headless --json` and `potto inspect <dir> --screenshot shot.png --json` to verify runtime rendering.",
+                "Run `potto verify <dir> --json` (uses `migrated` profile automatically for zero false positives) and optional `--screenshot shot.png`.",
                 "Run `potto pack <dir> --target macos -o dist --json` and `potto pack <dir> --target web -o dist --json`.",
             ]
         } else {
@@ -387,6 +472,8 @@ fn copy_project_tree(root: &Path, dir: &Path, out_root: &Path) -> Result<()> {
                 || name_str.starts_with(".env")
                 || name_str.ends_with(".d.ts")
                 || name_str.ends_with(".tsbuildinfo")
+                || name_str.contains(".test.")
+                || name_str.contains(".spec.")
             {
                 continue;
             }
@@ -441,13 +528,17 @@ fn collect_source_files(
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if path.is_dir() {
-            if COPY_SKIP_DIRS.contains(&name_str.as_ref()) {
+            if COPY_SKIP_DIRS.contains(&name_str.as_ref()) || name_str == "resources" {
                 continue;
             }
             collect_source_files(root, &path, scripts, css)?;
         } else if path.is_file() {
             let rel = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
-            if rel.ends_with(".d.ts") || COPY_SKIP_FILES.contains(&name_str.as_ref()) {
+            if rel.ends_with(".d.ts")
+                || name_str.contains(".test.")
+                || name_str.contains(".spec.")
+                || COPY_SKIP_FILES.contains(&name_str.as_ref())
+            {
                 continue;
             }
             if transpiler::is_script_path(&path) {
@@ -544,6 +635,45 @@ fn detect_icon_file(root: &Path, todos: &mut Vec<MigrateTodo>) -> Option<String>
     None
 }
 
+struct TauriConfMeta {
+    product_name: Option<String>,
+    identifier: Option<String>,
+    version: Option<String>,
+    width: u32,
+    height: u32,
+    min_width: u32,
+    min_height: u32,
+    titlebar: String,
+}
+
+fn read_tauri_conf(src_dir: &Path) -> Option<TauriConfMeta> {
+    let path = src_dir.join("src-tauri/tauri.conf.json");
+    let raw = fs::read_to_string(&path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let win0 = val
+        .pointer("/app/windows/0")
+        .or_else(|| val.pointer("/tauri/windows/0"));
+    let width = win0.and_then(|w| w.get("width")).and_then(Value::as_u64).unwrap_or(1280) as u32;
+    let height = win0.and_then(|w| w.get("height")).and_then(Value::as_u64).unwrap_or(800) as u32;
+    let min_width = win0.and_then(|w| w.get("minWidth")).and_then(Value::as_u64).unwrap_or(640) as u32;
+    let min_height = win0.and_then(|w| w.get("minHeight")).and_then(Value::as_u64).unwrap_or(480) as u32;
+    let titlebar = match win0.and_then(|w| w.get("titleBarStyle")).and_then(Value::as_str) {
+        Some(s) if s.eq_ignore_ascii_case("overlay") => "overlay".to_string(),
+        _ => "native".to_string(),
+    };
+    Some(TauriConfMeta {
+        product_name: val.get("productName").and_then(Value::as_str).map(String::from),
+        identifier: val.get("identifier").and_then(Value::as_str).map(String::from),
+        version: val.get("version").and_then(Value::as_str).map(String::from),
+        width,
+        height,
+        min_width,
+        min_height,
+        titlebar,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_app_toml(
     id: &str,
     name: &str,
@@ -551,6 +681,8 @@ fn render_app_toml(
     entry: &str,
     icon: Option<&str>,
     jsx_source: Option<&str>,
+    raw_dirs: &[String],
+    win: (u32, u32, u32, u32, &str),
     deps: &BTreeMap<String, String>,
 ) -> String {
     let mut out = format!(
@@ -567,9 +699,23 @@ fn render_app_toml(
     if let Some(ic) = icon {
         out.push_str(&format!("icon = {}\n", toml_str(ic)));
     }
-    out.push_str("\n[window]\nwidth = 1280\nheight = 800\ntitlebar = \"native\"\n");
-    if let Some(jsx) = jsx_source {
-        out.push_str(&format!("\n[build]\njsx_import_source = {}\n", toml_str(jsx)));
+    out.push_str(&format!(
+        "\n[window]\nwidth = {}\nheight = {}\nmin_width = {}\nmin_height = {}\ntitlebar = {}\n",
+        win.0,
+        win.1,
+        win.2,
+        win.3,
+        toml_str(win.4)
+    ));
+    if jsx_source.is_some() || !raw_dirs.is_empty() {
+        out.push_str("\n[build]\n");
+        if let Some(jsx) = jsx_source {
+            out.push_str(&format!("jsx_import_source = {}\n", toml_str(jsx)));
+        }
+        if !raw_dirs.is_empty() {
+            let quoted: Vec<String> = raw_dirs.iter().map(|d| toml_str(d)).collect();
+            out.push_str(&format!("raw_dirs = [{}]\n", quoted.join(", ")));
+        }
     }
     out.push_str("\n[deps]\n");
     for (k, v) in deps {
@@ -585,7 +731,9 @@ fn render_app_toml(
          fs_read = [\"./data\", \"$DIALOG\"]\n\
          fs_write = [\"./data\", \"$DIALOG\"]\n\
          clipboard = \"write\"\n\
-         events = true\n",
+         events = true\n\
+         \n[verify]\n\
+         profile = \"migrated\"\n",
     );
     out
 }

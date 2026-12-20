@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Contract-first verification (`potto verify` CLI & `potto_verify` MCP tool)**:
+  - Layer 1 static proofs via embedded `oxc`: `syntax.oxc`, `csp.no_dynamic_eval` (third-party `.potto/pkg/` is always non-blocking Advisory), `permissions.undeclared_api`, and `deps.unlocked_import`.
+  - Layer 2 overlay-aware headless runtime invariants (`runtime-js/inspect.js` now distinguishes intentional `fixed`/`sticky`/elevated `z-index`/dialog/popover overlays via `intentional_overlay: true`, adds `selectors`, `viewport_overflow_x`, and 2D/WebGL `canvas` non-blank probing).
+  - Layer 3 declarative `potto.verify.toml` `[[contract]]` assertions (`requires → actions → ensures`, including `prev_number('#sel') + delta` postconditions, strict `#[serde(deny_unknown_fields)]`, and post-contract `--screenshot` capture) plus deterministic seeded interactive fuzzing (`--fuzz <N> --seed <u64>`).
+  - Layer 4 source-hash-bound `.potto/verdict.json` receipt, automatic regression detection with `potto rollback` hint, auditable `[[allow]]` exemptions, and optional opt-in `potto pack --verified` gate (plain `potto pack` never blocks; `potto.verify.toml` and `potto.verdict.json` are excluded from packaged bundles).
+  - Three verification profiles (`migrated`, `standard`, `strict`): `potto migrate` automatically writes `[verify] profile = "migrated"` into `app.toml` so migrated legacy apps suffer zero false positives.
+- **Reachability-graph dependency packing (`src/core/pack_graph.rs`)**:
+  - `potto pack` (macOS, Windows, and Static Web) now traces the live dependency graph from `entry`, `icon`, `[build].raw_dirs`, `[build].include`, and scoped `./subpath` `fs_read` entries across HTML tags, `oxc` JS/TS/JSX/TSX static & dynamic `import()` / `new URL` / local `fetch` / JSX asset refs, and CSS `@import` / `url(...)` — excluding unreferenced repo files (`docs/`, `README.md`, `scripts/`, unused modules) automatically.
+- **Standalone zero-Node `potto-tailwind` companion compiler (`~410 KB`)**:
+  - New `potto` apps are guided to use clean native CSS (zero Tailwind).
+  - Migrated legacy Tailwind apps trigger a mandatory `user_decision_required` gate in `potto migrate` (1: refactor to native CSS [recommended]; 2: opt into `[build] tailwind = true` using the zero-Node `potto-tailwind` companion binary; `potto-runtime` stays `1.3 MB` with zero Tailwind code).
+- **Desktop runtime & CLI-wrapping host upgrades (`potto-runtime` stays `1.3 MB`)**:
+  - Bidirectional streaming child processes (`exec.which`, `exec.spawn`, `exec.write`, `exec.closeStdin`, `exec.kill`, `exec.onOutput`, `exec.onExit`) with strict LF framing, enriched GUI `PATH`, and automatic child reaping on exit.
+  - Scoped `$HOME` / `~/subpath` FS policy roots (bare `~` rejected), `fs.homeDir`, `fs.exists`, `fs.rename`, native macOS OS Trash `fs.trash`, `mtime_ms` on `fs.list`/`fs.stat`, and directory-tree `$DIALOG` writes on `dialog.openDir`.
+  - Native overlay titlebar window dragging (`[data-potto-drag-region]`, `[data-tauri-drag-region]`, `-webkit-app-region: drag`, double-click maximize, `win.startDragging`, `win.toggleMaximize`), native close guard (`win.setCloseGuard`, `win.onCloseRequested`, `win.close`), fullscreen queries/events (`win.isFullscreen`, `win.onFullscreenChanged`), native WebView zoom (`win.setZoom`), full drag-drop hover lifecycle (`drop.onDragEvent`), and multi-select `dialog.openFile({ multiple: true })`.
+  - `[build].raw_dirs` for verbatim non-WebView scripts (e.g. `resources/`), plus Tauri v2 metadata/icon/resource auto-import in `potto migrate`.
+
+---
+
 ## [0.3.1] - 2026-12-18
 
 ### Security & Hardening

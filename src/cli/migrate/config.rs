@@ -108,7 +108,7 @@ fn check_special_package(name: &str, todos: &mut Vec<MigrateTodo>) {
             file: "package.json".into(),
             line: 1,
             message: format!("'{name}' requires a Node.js build pipeline and was not added to [deps]."),
-            hint: "Replace Tailwind utility classes / `@tailwind` directives with self-contained native CSS (or compile once into a static stylesheet) so the app runs offline with zero Node.js.".into(),
+            hint: "ASK THE USER FIRST: (1, Recommended) Refactor Tailwind classes into clean native CSS + CSS custom properties; (2) If the user declines CSS refactoring, keep Tailwind by setting `[build] tailwind = true` in `app.toml` and running the zero-Node companion compiler `potto-tailwind <dir> --rewrite-entry`.".into(),
         }),
         "sass" | "sass-embedded" | "less" | "stylus" => todos.push(MigrateTodo {
             severity: "warn",
@@ -140,7 +140,7 @@ fn check_special_package(name: &str, todos: &mut Vec<MigrateTodo>) {
             file: "package.json".into(),
             line: 1,
             message: format!("'{name}' was dropped; replace Tauri invoke/plugin calls with `potto:sys`."),
-            hint: "Import `{ fs, db, dialog, clipboard, win, net, exec, events }` from `\"potto:sys\"` and declare permissions in `app.toml`.".into(),
+            hint: "Import `{ env, fs, db, dialog, clipboard, win, net, exec, drop, events }` from `\"potto:sys\"` (supports streaming `exec.spawn/write/kill/onOutput/onExit`, scoped `~/subpath` & `$HOME` FS + `fs.homeDir/exists/rename/trash`, `win.setCloseGuard/onCloseRequested/close/isFullscreen/onFullscreenChanged/setZoom`, `drop.onDragEvent`, and multi-select `dialog.openFile({ multiple: true })`) and declare least-privilege permissions in `app.toml`.".into(),
         }),
         "react-router-dom" | "react-router" => todos.push(MigrateTodo {
             severity: "info",

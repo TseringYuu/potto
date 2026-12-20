@@ -1,6 +1,8 @@
 mod mirror;
 
-use crate::core::import_scan::{match_dep_for_specifier, scan_app_imports, AppImportScan};
+use crate::core::import_scan::{
+    match_dep_for_specifier, scan_app_imports_excluding, AppImportScan,
+};
 use crate::core::manifest::AppManifest;
 use anyhow::{anyhow, bail, Context, Result};
 use mirror::{build_http_client, mirror_all, resolve_latest_version, split_pkg_spec};
@@ -115,7 +117,7 @@ pub fn ensure_synced(
             },
         ));
     }
-    let scan = scan_app_imports(app_dir).unwrap_or_default();
+    let scan = scan_app_imports_excluding(app_dir, &manifest.build.raw_dirs).unwrap_or_default();
     if !force {
         if let Some(lock) = load_fresh_lock(app_dir, manifest, &scan) {
             let total_bytes: usize = lock.files.values().map(|f| f.bytes).sum();

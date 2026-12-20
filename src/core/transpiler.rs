@@ -17,6 +17,17 @@ use crate::core::IGNORED_DIRS;
 pub struct TranspileConfig {
     pub jsx_import_source: Option<String>,
     pub app_dir: Option<PathBuf>,
+    pub raw_dirs: Vec<String>,
+}
+
+impl TranspileConfig {
+    pub fn from_manifest(app_dir: &Path, manifest: &crate::core::manifest::AppManifest) -> Self {
+        Self {
+            jsx_import_source: manifest.effective_jsx_import_source(),
+            app_dir: Some(app_dir.to_path_buf()),
+            raw_dirs: manifest.build.raw_dirs.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -181,7 +192,7 @@ pub fn check_app_scripts(
     cfg: &TranspileConfig,
 ) -> anyhow::Result<Vec<SyntaxDiagnostic>> {
     let mut files = Vec::new();
-    collect_scripts(app_dir, app_dir, &mut files)?;
+    collect_scripts(app_dir, app_dir, &cfg.raw_dirs, &mut files)?;
     files.sort();
 
     let mut diagnostics = Vec::new();
@@ -255,17 +266,35 @@ fn resolve_css_href(importer_rel: &Path, spec: &str) -> String {
     spec.to_string()
 }
 
-fn collect_scripts(root: &Path, dir: &Path, out: &mut Vec<String>) -> anyhow::Result<()> {
+fn collect_scripts(
+    root: &Path,
+    dir: &Path,
+    raw_dirs: &[String],
+    out: &mut Vec<String>,
+) -> anyhow::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
+        if let Ok(rel) = path.strip_prefix(root) {
+            let norm = rel.to_string_lossy().replace('\\', "/");
+            if raw_dirs.iter().any(|d| {
+                let clean = d.trim().replace('\\', "/");
+                let p = clean
+                    .trim_start_matches("./")
+                    .trim_start_matches('/')
+                    .trim_end_matches('/');
+                !p.is_empty() && (norm == p || norm.starts_with(&format!("{p}/")))
+            }) {
+                continue;
+            }
+        }
         if path.is_dir() {
             if IGNORED_DIRS.contains(&name_str.as_ref()) {
                 continue;
             }
-            collect_scripts(root, &path, out)?;
+            collect_scripts(root, &path, raw_dirs, out)?;
         } else if path.is_file() && is_script_path(&path) {
             if let Ok(rel) = path.strip_prefix(root) {
                 out.push(rel.to_string_lossy().replace('\\', "/"));
@@ -405,6 +434,7 @@ console.log(App, v, Btn, lazy);
         let cfg = TranspileConfig {
             jsx_import_source: Some("react".into()),
             app_dir: Some(dir.clone()),
+            ..Default::default()
         };
         let js = transpile_source(Path::new("src/main.tsx"), main_src, &cfg).unwrap();
         assert!(js.contains("\"./App.tsx\""), "got: {js}");

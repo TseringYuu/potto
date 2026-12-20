@@ -56,7 +56,7 @@ async fn execute_async(
                 .await
                 .map_err(|e| ("INTERNAL", format!("blocking task failed: {e}")))?
         }
-        m if m.starts_with("exec.") => exec::handle(state, m, params).await,
+        m if m.starts_with("exec.") => exec::handle(state, proxy, m, params).await,
         m if m.starts_with("net.") => net::handle(state, m, params).await,
         m if m.starts_with("clipboard.") => {
             let st = state.clone();
@@ -83,6 +83,44 @@ async fn execute_async(
                 .ok_or(("INVALID_PARAMS", "missing numeric height".into()))? as u32;
             let _ = proxy.send_event(HostEvent::Resize { width, height });
             Ok(json!({ "ok": true }))
+        }
+        "win.setZoom" => {
+            let scale = params
+                .get("scale")
+                .and_then(Value::as_f64)
+                .ok_or(("INVALID_PARAMS", "missing numeric scale".into()))?;
+            let _ = proxy.send_event(HostEvent::SetZoom { scale });
+            Ok(json!({ "ok": true }))
+        }
+        "win.setCloseGuard" => {
+            let enabled = params
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let _ = proxy.send_event(HostEvent::SetCloseGuard { enabled });
+            Ok(json!({ "ok": true, "enabled": enabled }))
+        }
+        "win.startDragging" => {
+            let _ = proxy.send_event(HostEvent::StartDragging);
+            Ok(json!({ "ok": true }))
+        }
+        "win.toggleMaximize" => {
+            let _ = proxy.send_event(HostEvent::ToggleMaximize);
+            Ok(json!({ "ok": true }))
+        }
+        "win.close" => {
+            let _ = proxy.send_event(HostEvent::CloseWindow);
+            Ok(json!({ "ok": true }))
+        }
+        "win.isFullscreen" => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _ = proxy.send_event(HostEvent::QueryFullscreen { reply: tx });
+            let fs = tokio::time::timeout(std::time::Duration::from_millis(500), rx)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(false);
+            Ok(Value::Bool(fs))
         }
         _ => Err(("UNKNOWN_METHOD", format!("unknown potto:sys method '{method}'"))),
     }

@@ -6,6 +6,7 @@
   const MAX_ERRORS = 50;
   const errors = [];
   const dropListeners = new Set();
+  const dragEventListeners = new Set();
   const eventListeners = new Set();
   const pickedFiles = new Map();
   let nextPickId = 1;
@@ -72,6 +73,7 @@
     return new Promise((resolve) => {
       const input = document.createElement("input");
       input.type = "file";
+      if (opts.multiple) input.multiple = true;
       input.style.display = "none";
       const exts = (opts.filters || [])
         .flatMap((f) => f.extensions || [])
@@ -85,23 +87,26 @@
         resolve(val);
       };
       input.addEventListener("change", () => {
-        const file = input.files?.[0];
-        if (!file) return done({ path: null });
-        const key = `$WEB_PICKED/${nextPickId++}/${file.name}`;
-        pickedFiles.set(key, file);
-        done({ path: key });
+        const list = Array.from(input.files || []);
+        if (list.length === 0) return done({ path: null, paths: [] });
+        const keys = list.map((file) => {
+          const key = `$WEB_PICKED/${nextPickId++}/${file.name}`;
+          pickedFiles.set(key, file);
+          return key;
+        });
+        done({ path: keys[0], paths: keys });
       });
-      input.addEventListener("cancel", () => done({ path: null }));
+      input.addEventListener("cancel", () => done({ path: null, paths: [] }));
       document.body.appendChild(input);
       input.click();
     });
   }
 
   window.addEventListener("dragover", (e) => {
-    if (dropListeners.size > 0) e.preventDefault();
+    if (dropListeners.size > 0 || dragEventListeners.size > 0) e.preventDefault();
   });
   window.addEventListener("drop", (e) => {
-    if (dropListeners.size === 0) return;
+    if (dropListeners.size === 0 && dragEventListeners.size === 0) return;
     e.preventDefault();
     const files = Array.from(e.dataTransfer?.files || []);
     const paths = files.map((file) => {
@@ -111,6 +116,9 @@
     });
     for (const cb of dropListeners) {
       try { cb(paths, [e.clientX, e.clientY]); } catch (err) { console.error(err); }
+    }
+    for (const cb of dragEventListeners) {
+      try { cb({ type: "drop", paths, position: { x: e.clientX, y: e.clientY } }); } catch (err) { console.error(err); }
     }
   });
 
@@ -186,6 +194,34 @@
         throw webErr("NOT_FOUND", `File not found in browser storage: ${path}`);
       },
       mkdir: async () => ({ ok: true }),
+      homeDir: async () => "/web-home",
+      exists: async (path) => {
+        const has = pickedFiles.has(path)
+          || localStorage.getItem(LS_PREFIX + path) !== null
+          || localStorage.getItem(LS_PREFIX + "b64:" + path) !== null;
+        return { exists: has, is_dir: false, is_file: has, path: String(path) };
+      },
+      rename: async (from, to) => {
+        const textVal = localStorage.getItem(LS_PREFIX + from);
+        if (textVal !== null) {
+          localStorage.setItem(LS_PREFIX + to, textVal);
+          localStorage.removeItem(LS_PREFIX + from);
+          return { ok: true, path: String(to) };
+        }
+        const b64Val = localStorage.getItem(LS_PREFIX + "b64:" + from);
+        if (b64Val !== null) {
+          localStorage.setItem(LS_PREFIX + "b64:" + to, b64Val);
+          localStorage.removeItem(LS_PREFIX + "b64:" + from);
+          return { ok: true, path: String(to) };
+        }
+        throw webErr("NOT_FOUND", `File not found in browser storage: ${from}`);
+      },
+      trash: async (path) => {
+        pickedFiles.delete(path);
+        localStorage.removeItem(LS_PREFIX + path);
+        localStorage.removeItem(LS_PREFIX + "b64:" + path);
+        return { ok: true, trashed: false };
+      },
       remove: async (path) => {
         pickedFiles.delete(path);
         localStorage.removeItem(LS_PREFIX + path);
@@ -203,11 +239,30 @@
         return { ok: true };
       },
       resize: async () => ({ ok: true }),
+      setZoom: async (scale) => {
+        document.documentElement.style.zoom = scale === 1 ? "" : String(scale);
+        return { ok: true };
+      },
+      setCloseGuard: async () => ({ ok: true }),
+      startDragging: async () => ({ ok: true }),
+      toggleMaximize: async () => ({ ok: true }),
+      close: async () => ({ ok: true }),
+      isFullscreen: async () => Boolean(document.fullscreenElement),
+      onCloseRequested: () => () => {},
+      onFullscreenChanged: (cb) => {
+        const handler = () => cb(Boolean(document.fullscreenElement));
+        document.addEventListener("fullscreenchange", handler);
+        return () => document.removeEventListener("fullscreenchange", handler);
+      },
     }),
     drop: Object.freeze({
       onFileDrop: (cb) => {
         dropListeners.add(cb);
         return () => dropListeners.delete(cb);
+      },
+      onDragEvent: (cb) => {
+        dragEventListeners.add(cb);
+        return () => dragEventListeners.delete(cb);
       },
     }),
     events: Object.freeze({
@@ -256,6 +311,13 @@
     }),
     exec: Object.freeze({
       run: async () => { throw webErr("UNSUPPORTED_IN_WEB", "potto:sys exec is not available in browser web builds."); },
+      which: async () => ({ found: false, path: null }),
+      spawn: async () => { throw webErr("UNSUPPORTED_IN_WEB", "potto:sys exec.spawn is not available in browser web builds."); },
+      write: async () => { throw webErr("UNSUPPORTED_IN_WEB", "potto:sys exec.write is not available in browser web builds."); },
+      closeStdin: async () => ({ ok: true }),
+      kill: async () => ({ ok: true, killed: false }),
+      onOutput: () => () => {},
+      onExit: () => () => {},
     }),
   });
 

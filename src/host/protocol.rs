@@ -192,10 +192,7 @@ fn serve_app_asset(state: &Arc<RwLock<SharedAppState>>, req_path: &str) -> Respo
 
     #[cfg(feature = "dev-cli")]
     {
-        let cfg = TranspileConfig {
-            jsx_import_source: guard.manifest.effective_jsx_import_source(),
-            app_dir: Some(guard.app_dir.clone()),
-        };
+        let cfg = TranspileConfig::from_manifest(&guard.app_dir, &guard.manifest);
         if req_norm.is_empty() || req_norm == entry_norm {
             if guard.manifest.is_js_entry() && req_norm.is_empty() {
                 let html = synthesize_js_entry_html(&guard.manifest.name, entry_norm, origin, &guard.import_map);
@@ -225,7 +222,7 @@ fn serve_app_asset(state: &Arc<RwLock<SharedAppState>>, req_path: &str) -> Respo
         if !canon.starts_with(guard.policy.app_root()) {
             return err_resp(StatusCode::FORBIDDEN, "outside app root");
         }
-        if transpiler::is_script_path(&canon) {
+        if transpiler::is_script_path(&canon) && !guard.manifest.is_raw_path(&resolved_rel) {
             return match fs::read_to_string(&canon) {
                 Ok(raw) => serve_script_text(&resolved_rel, &raw, &cfg),
                 Err(e) => err_resp(StatusCode::NOT_FOUND, &format!("read error: {e}")),

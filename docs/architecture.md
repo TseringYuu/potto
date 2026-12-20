@@ -7,16 +7,17 @@
 ```mermaid
 flowchart TD
     subgraph L1["1. Entry & Agent Interfaces"]
-        CLI["CLI (src/cli/mod.rs)\nadd / sync / check / eval / inspect / act / patch / pack / serve / migrate"]
-        MCP["MCP stdio Server (src/cli/mcp.rs)\n11 JSON-RPC 2.0 tools"]
+        CLI["CLI (src/cli/mod.rs)\nadd / sync / check / verify / eval / inspect / act / patch / pack / serve / migrate"]
+        MCP["MCP stdio Server (src/cli/mcp.rs)\n12 JSON-RPC 2.0 tools"]
         SKILLS["Agent Skills (skills/)\npotto + potto-migrate"]
     end
 
-    subgraph L2["2. Zero-Node Compiler, Dependency & Migration Engine (dev-cli feature only)"]
+    subgraph L2["2. Zero-Node Compiler, Verifier, Dependency & Migration Engine (dev-cli feature only)"]
         MANIFEST["AppManifest (src/core/manifest.rs)"]
         OXC["Embedded OXC Transpiler (src/core/transpiler.rs)\nTS/TSX/JSX + CSS imports + extensionless relative resolution"]
+        VERIFY["Contract-First Verifier (src/cli/verify/)\nstatic AST/CSP/perms / overlay-aware UI / [[contract]] / seeded fuzz / .potto/verdict.json"]
         DEPS["5-Layer On-Demand Mirror (src/core/import_scan/ + src/core/deps/)\nesm.sh mirror / barrel pruning / CJS export bridge / WOFF2 fonts"]
-        MIG["Vite Migrator (src/cli/migrate/)\naliases / .env / JSON / asset URLs / structured todos"]
+        MIG["Vite Migrator (src/cli/migrate/)\naliases / .env / JSON / asset URLs / migrated verify profile / todos"]
         SNAP["Content-Addressed Snapshots (src/core/snapshot.rs + src/cli/patch.rs)"]
     end
 
@@ -43,6 +44,10 @@ flowchart TD
     CLI --> MANIFEST
     MCP --> MANIFEST
     SKILLS -. "guides agent" .-> MIG
+    CLI --> VERIFY
+    MCP --> VERIFY
+    VERIFY --> OXC
+    VERIFY --> SESSION
     CLI --> MIG
     CLI --> SNAP
     MANIFEST --> OXC
@@ -70,8 +75,8 @@ flowchart TD
 
 | Binary | Cargo Features | Typical Size | Role |
 | :--- | :--- | :---: | :--- |
-| `potto` | `default` (`dev-cli`, `net-reqwest`, `sqlite-bundled`) | ~4.4 MB | Full developer & Agent CLI, MCP server, `oxc` transpiler, `esm.sh` mirror, migrator, packager, preview server |
-| `potto-runtime` | `--no-default-features` (macOS) / `--features sqlite-bundled` (Windows) | ~1.25 MB | Standalone user app stub embedded into `.app` / `.exe`: WebView host + `app.pak` protocol + `PermissionPolicy` + `potto:sys` |
+| `potto` | `default` (`dev-cli`, `net-reqwest`, `sqlite-bundled`) | ~4.6 MB | Full developer & Agent CLI, 12-tool MCP server, `oxc` transpiler, `potto verify` contract verifier, `esm.sh` mirror, migrator, packager, preview server |
+| `potto-runtime` | `--no-default-features` (macOS) / `--features sqlite-bundled` (Windows) | ~1.2 MB | Standalone user app stub embedded into `.app` / `.exe`: WebView host + `app.pak` protocol + `PermissionPolicy` + `potto:sys` (zero verifier overhead) |
 
 ## Headless Verification & Dialog Mock Loop
 

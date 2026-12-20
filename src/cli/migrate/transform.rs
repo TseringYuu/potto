@@ -345,7 +345,7 @@ pub(super) fn audit_css_file(rel: &str, raw: &str, todos: &mut Vec<MigrateTodo>)
                 file: rel.to_string(),
                 line: idx + 1,
                 message: format!("Tailwind build directive `{t}` will not be processed without Node/PostCSS."),
-                hint: "Replace with self-contained standard CSS rules/variables so styling renders identically offline on macOS, Windows, and static Web.".into(),
+                hint: "ASK THE USER FIRST: (1, Recommended) Refactor CSS away from Tailwind into native CSS + custom properties; (2) If the user declines refactoring, enable `[build] tailwind = true` in `app.toml` and run `potto-tailwind <dir> --rewrite-entry` to compile Tailwind with zero Node.js.".into(),
             });
             break;
         }

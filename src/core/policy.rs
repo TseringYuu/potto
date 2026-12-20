@@ -25,6 +25,7 @@ pub struct PermissionPolicy {
     allow_dialog_write: bool,
     dynamic_read_paths: HashSet<PathBuf>,
     dynamic_write_paths: HashSet<PathBuf>,
+    dynamic_write_dirs: HashSet<PathBuf>,
     exec_allowlist: HashSet<String>,
     net_allowlist: Vec<String>,
     db_allowed: bool,
@@ -75,6 +76,7 @@ impl PermissionPolicy {
             allow_dialog_write,
             dynamic_read_paths: HashSet::new(),
             dynamic_write_paths: HashSet::new(),
+            dynamic_write_dirs: HashSet::new(),
             exec_allowlist,
             net_allowlist,
             db_allowed: cfg.db,
@@ -115,8 +117,18 @@ impl PermissionPolicy {
         }
     }
 
+    pub fn grant_dialog_write_dir(&mut self, path: &Path) {
+        if self.allow_dialog_write {
+            if let Ok(canon) = path.canonicalize() {
+                self.dynamic_write_dirs.insert(canon);
+            } else if let Ok(norm) = normalize_target_path(&self.app_root, path) {
+                self.dynamic_write_dirs.insert(norm);
+            }
+        }
+    }
+
     pub fn check_fs_read(&self, raw_path: &Path) -> Result<PathBuf, PolicyError> {
-        let candidate = join_relative(&self.app_root, raw_path);
+        let candidate = join_relative(&self.app_root, raw_path)?;
         let canon = candidate
             .canonicalize()
             .map_err(|e| PolicyError::InvalidPath(format!("{}: {e}", raw_path.display())))?;
@@ -133,10 +145,26 @@ impl PermissionPolicy {
         }
     }
 
+    /// Checks whether a path (which may not exist yet) falls within an allowed read root.
+    pub fn check_fs_read_path_allowed(&self, raw_path: &Path) -> Result<PathBuf, PolicyError> {
+        let target = normalize_target_path(&self.app_root, raw_path)?;
+        if self.fs_read_roots.iter().any(|r| target.starts_with(r))
+            || self.dynamic_read_paths.iter().any(|g| target.starts_with(g))
+        {
+            Ok(target)
+        } else {
+            Err(PolicyError::Denied(format!(
+                "fs_read denied for '{}'",
+                raw_path.display()
+            )))
+        }
+    }
+
     pub fn check_fs_write(&self, raw_path: &Path) -> Result<PathBuf, PolicyError> {
         let target = normalize_target_path(&self.app_root, raw_path)?;
         if self.fs_write_roots.iter().any(|r| target.starts_with(r))
             || self.dynamic_write_paths.iter().any(|g| target == *g)
+            || self.dynamic_write_dirs.iter().any(|g| target.starts_with(g))
         {
             Ok(target)
         } else {
@@ -225,28 +253,57 @@ impl PermissionPolicy {
     }
 }
 
-fn join_relative(app_root: &Path, path: &Path) -> PathBuf {
+fn expand_home_prefix(raw: &str) -> Result<Option<PathBuf>, PolicyError> {
+    if raw == "~" {
+        return Err(PolicyError::Denied(
+            "bare '~' is disallowed; declare '$HOME' or a scoped subpath like '~/.my-app'".into(),
+        ));
+    }
+    if raw == "$HOME" {
+        let home = dirs::home_dir()
+            .ok_or_else(|| PolicyError::InvalidPath("could not resolve $HOME".into()))?;
+        return Ok(Some(home));
+    }
+    if let Some(rest) = raw
+        .strip_prefix("~/")
+        .or_else(|| raw.strip_prefix("~\\"))
+        .or_else(|| raw.strip_prefix("$HOME/"))
+        .or_else(|| raw.strip_prefix("$HOME\\"))
+    {
+        let home = dirs::home_dir()
+            .ok_or_else(|| PolicyError::InvalidPath("could not resolve $HOME".into()))?;
+        return Ok(Some(home.join(rest)));
+    }
+    Ok(None)
+}
+
+fn join_relative(app_root: &Path, path: &Path) -> Result<PathBuf, PolicyError> {
+    if let Some(s) = path.to_str() {
+        if let Some(expanded) = expand_home_prefix(s)? {
+            return Ok(expanded);
+        }
+    }
     if path.is_absolute() {
-        path.to_path_buf()
+        Ok(path.to_path_buf())
     } else {
-        app_root.join(path)
+        Ok(app_root.join(path))
     }
 }
 
 fn resolve_configured_root(app_root: &Path, raw: &str) -> Result<PathBuf, PolicyError> {
-    let joined = join_relative(app_root, Path::new(raw));
+    let joined = join_relative(app_root, Path::new(raw))?;
     if joined.exists() {
         joined
             .canonicalize()
             .map_err(|e| PolicyError::InvalidPath(format!("{raw}: {e}")))
     } else {
-        Ok(lexical_clean(&joined))
+        normalize_target_path(app_root, &joined)
     }
 }
 
 /// Canonicalizes the deepest existing ancestor so non-existent write targets still defeat symlinks & `..`.
 fn normalize_target_path(app_root: &Path, raw: &Path) -> Result<PathBuf, PolicyError> {
-    let joined = lexical_clean(&join_relative(app_root, raw));
+    let joined = lexical_clean(&join_relative(app_root, raw)?);
     let mut existing = joined.as_path();
     let mut tail = Vec::new();
     while !existing.exists() {
@@ -342,6 +399,43 @@ mod tests {
         assert!(policy.check_net_host("sub.example.com").is_ok());
         assert!(policy.check_net_host("example.com").is_err());
         assert!(policy.check_net_host("evil.example.com.attacker.io").is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn supports_home_subpaths_and_dialog_dir_writes() {
+        let root = tmp_workspace("home-dir");
+        // Bare '~' is explicitly rejected
+        let bad_cfg = PermissionsConfig {
+            fs_read: vec!["~".into()],
+            ..Default::default()
+        };
+        assert!(PermissionPolicy::from_config(&root, &bad_cfg).is_err());
+
+        let cfg = PermissionsConfig {
+            fs_read: vec!["~/.potto-test-scope".into(), "./data".into()],
+            fs_write: vec!["~/.potto-test-scope".into(), "$DIALOG".into()],
+            ..Default::default()
+        };
+        let mut policy = PermissionPolicy::from_config(&root, &cfg).unwrap();
+        assert!(policy
+            .check_fs_read_path_allowed(Path::new("~/.potto-test-scope/missing.json"))
+            .is_ok());
+        assert!(policy
+            .check_fs_read_path_allowed(Path::new("~/.potto-test-scope/../.ssh/id_rsa"))
+            .is_err());
+        assert!(policy
+            .check_fs_write(Path::new("~/.potto-test-scope/sub/cfg.json"))
+            .is_ok());
+
+        // Directory grant allows writing nested files inside picked dir, but not sibling paths
+        let picked = root.join("picked_proj");
+        fs::create_dir_all(&picked).unwrap();
+        assert!(policy.check_fs_write(&picked.join(".pi/settings.json")).is_err());
+        policy.grant_dialog_write_dir(&picked);
+        assert!(policy.check_fs_write(&picked.join(".pi/settings.json")).is_ok());
+        assert!(policy.check_fs_write(&root.join("outside.txt")).is_err());
 
         let _ = fs::remove_dir_all(root);
     }

@@ -148,7 +148,12 @@
   const errors = [];
   const pendingRpc = new Map();
   const dropListeners = new Set();
+  const dragEventListeners = new Set();
   const eventListeners = new Set();
+  const procOutputListeners = new Set();
+  const procExitListeners = new Set();
+  const closeRequestListeners = new Set();
+  const fullscreenListeners = new Set();
   let nextRpcId = 1;
   let bootNotified = false;
 
@@ -236,6 +241,41 @@
     }
   }
 
+  // Native overlay titlebar drag-region support (macOS & Windows):
+  // Supports [data-potto-drag-region], [data-tauri-drag-region], and CSS -webkit-app-region: drag
+  // without blocking interactive controls inside the titlebar.
+  const INTERACTIVE_DRAG_EXCLUDE =
+    "button, a, input, textarea, select, option, label, summary, [role='button'], [role='link'], [role='menuitem'], [role='tab'], [contenteditable='true'], [data-potto-no-drag]";
+
+  function isInDragRegion(target) {
+    const el = target instanceof Element ? target : target?.parentElement;
+    if (!el) return false;
+    if (el.closest(INTERACTIVE_DRAG_EXCLUDE)) return false;
+    if (el.closest("[data-potto-drag-region], [data-tauri-drag-region]")) return true;
+    let cur = el;
+    for (let depth = 0; cur && depth < 8; depth++) {
+      try {
+        const reg = window.getComputedStyle(cur).getPropertyValue("-webkit-app-region").trim();
+        if (reg === "no-drag") return false;
+        if (reg === "drag") return true;
+      } catch (_) {}
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  window.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (!isInDragRegion(e.target)) return;
+    if (e.detail === 2) {
+      e.preventDefault();
+      post({ type: "window_toggle_maximize" });
+    } else if (e.detail === 1) {
+      e.preventDefault();
+      post({ type: "window_drag" });
+    }
+  }, true);
+
   function notifyBoot() {
     if (bootNotified) return;
     bootNotified = true;
@@ -265,18 +305,40 @@
       list: (path = ".") => rpc("fs.list", { path }),
       glob: (pattern) => rpc("fs.glob", { pattern }),
       stat: (path) => rpc("fs.stat", { path }),
+      exists: (path) => rpc("fs.exists", { path }),
+      homeDir: () => rpc("fs.homeDir", {}),
+      rename: (from, to) => rpc("fs.rename", { from, to }),
       mkdir: (path) => rpc("fs.mkdir", { path }),
+      trash: (path) => rpc("fs.trash", { path }),
       remove: (path) => rpc("fs.remove", { path }),
       url: (path) => rpc("fs.url", { path }),
     }),
     win: Object.freeze({
       setTitle: (title) => rpc("win.setTitle", { title }),
       resize: (width, height) => rpc("win.resize", { width, height }),
+      setZoom: (scale) => rpc("win.setZoom", { scale }),
+      setCloseGuard: (enabled) => rpc("win.setCloseGuard", { enabled: Boolean(enabled) }),
+      startDragging: () => rpc("win.startDragging", {}),
+      toggleMaximize: () => rpc("win.toggleMaximize", {}),
+      close: () => rpc("win.close", {}),
+      isFullscreen: () => rpc("win.isFullscreen", {}),
+      onCloseRequested: (cb) => {
+        closeRequestListeners.add(cb);
+        return () => closeRequestListeners.delete(cb);
+      },
+      onFullscreenChanged: (cb) => {
+        fullscreenListeners.add(cb);
+        return () => fullscreenListeners.delete(cb);
+      },
     }),
     drop: Object.freeze({
       onFileDrop: (cb) => {
         dropListeners.add(cb);
         return () => dropListeners.delete(cb);
+      },
+      onDragEvent: (cb) => {
+        dragEventListeners.add(cb);
+        return () => dragEventListeners.delete(cb);
       },
     }),
     events: Object.freeze({
@@ -288,6 +350,19 @@
     }),
     exec: Object.freeze({
       run: (program, args = [], opts = {}) => rpc("exec.run", { program, args, ...opts }),
+      which: (program) => rpc("exec.which", { program }),
+      spawn: (program, args = [], opts = {}) => rpc("exec.spawn", { program, args, ...opts }),
+      write: (id, data) => rpc("exec.write", { id, data }),
+      closeStdin: (id) => rpc("exec.closeStdin", { id }),
+      kill: (id) => rpc("exec.kill", { id }),
+      onOutput: (cb) => {
+        procOutputListeners.add(cb);
+        return () => procOutputListeners.delete(cb);
+      },
+      onExit: (cb) => {
+        procExitListeners.add(cb);
+        return () => procExitListeners.delete(cb);
+      },
     }),
     db: Object.freeze({
       exec: (sql, params = []) => rpc("db.exec", { sql, params }),
@@ -320,9 +395,38 @@
         try { cb(paths, pos); } catch (e) { console.error(e); }
       }
     },
+    dispatchDragEvent: (evt) => {
+      for (const cb of dragEventListeners) {
+        try { cb(evt); } catch (e) { console.error(e); }
+      }
+    },
+    dispatchWindowEvent: (evt) => {
+      if (!evt) return;
+      if (evt.type === "close_requested") {
+        for (const cb of closeRequestListeners) {
+          try { cb(); } catch (e) { console.error(e); }
+        }
+      } else if (evt.type === "fullscreen") {
+        for (const cb of fullscreenListeners) {
+          try { cb(Boolean(evt.fullscreen)); } catch (e) { console.error(e); }
+        }
+      }
+    },
     dispatchEvent: (evt) => {
       for (const cb of eventListeners) {
         try { cb(evt); } catch (e) { console.error(e); }
+      }
+    },
+    dispatchProc: (evt) => {
+      if (!evt) return;
+      if (evt.stream === "exit") {
+        for (const cb of procExitListeners) {
+          try { cb(evt); } catch (e) { console.error(e); }
+        }
+      } else {
+        for (const cb of procOutputListeners) {
+          try { cb(evt); } catch (e) { console.error(e); }
+        }
       }
     },
     sysApi,

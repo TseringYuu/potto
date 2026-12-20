@@ -113,8 +113,8 @@ install_skills() {
 install_from_source() {
   command -v cargo >/dev/null 2>&1 || die "Rust toolchain (cargo) not found. Install from https://rustup.rs"
   [ -f "$SCRIPT_DIR/Cargo.toml" ] || die "--from-source must be run from a cloned potto repository."
-  info "Building potto (CLI) + potto-runtime (ultra-lean stub) from source..."
-  (cd "$SCRIPT_DIR" && cargo build --release --bin potto)
+  info "Building potto (CLI) + potto-runtime (ultra-lean stub) + potto-tailwind (optional zero-Node companion) from source..."
+  (cd "$SCRIPT_DIR" && cargo build --release --bin potto --bin potto-tailwind)
   os="$(uname -s)"
   if [ "$os" = "Darwin" ]; then
     (cd "$SCRIPT_DIR" && cargo build --release --no-default-features --bin potto-runtime)
@@ -124,8 +124,9 @@ install_from_source() {
   mkdir -p "$INSTALL_DIR"
   cp "$SCRIPT_DIR/target/release/potto" "$INSTALL_DIR/potto"
   cp "$SCRIPT_DIR/target/release/potto-runtime" "$INSTALL_DIR/potto-runtime"
-  chmod 755 "$INSTALL_DIR/potto" "$INSTALL_DIR/potto-runtime"
-  info "Installed potto + potto-runtime -> $INSTALL_DIR"
+  cp "$SCRIPT_DIR/target/release/potto-tailwind" "$INSTALL_DIR/potto-tailwind"
+  chmod 755 "$INSTALL_DIR/potto" "$INSTALL_DIR/potto-runtime" "$INSTALL_DIR/potto-tailwind"
+  info "Installed potto + potto-runtime + potto-tailwind -> $INSTALL_DIR"
 }
 
 install_from_release() {

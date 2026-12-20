@@ -22,6 +22,10 @@ required-features = ["dev-cli"]
 name = "potto-runtime"
 path = "src/runtime_main.rs"
 
+[[bin]]
+name = "potto-tailwind"
+path = "src/tailwind_main.rs"
+
 [features]
 default = ["dev-cli", "net-reqwest", "sqlite-bundled"]
 dev-cli = [
@@ -76,7 +80,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSBitmapImageRep", "NSImage", "NSImageRep", "NSWindow", "objc2-core-foundation"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSString", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSDictionary", "NSError", "NSFileManager", "NSGeometry", "NSString", "NSURL", "objc2-core-foundation"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKSnapshotConfiguration", "WKWebView", "block2", "objc2-app-kit", "objc2-core-foundation"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

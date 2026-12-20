@@ -1,6 +1,7 @@
 use crate::cli::client;
 use crate::cli::migrate::{run_migrate, MigrateOptions};
 use crate::cli::patch::{apply_patch, PatchRequest};
+use crate::cli::verify::{self, VerifyOptions};
 use crate::core::deps;
 use crate::core::manifest::AppManifest;
 use crate::core::policy::PermissionPolicy;
@@ -75,6 +76,7 @@ fn call_tool(name: &str, args: &Value) -> Value {
         "potto_add" => tool_add(args),
         "potto_sync" => tool_sync(args),
         "potto_check" => tool_check(args),
+        "potto_verify" => tool_verify(args),
         "potto_eval" => tool_eval(args),
         "potto_inspect" => return tool_inspect(args),
         "potto_act" => tool_act(args),
@@ -118,9 +120,22 @@ fn tool_check(args: &Value) -> Result<Value> {
     let dir = dir_arg(args);
     let m = AppManifest::load_from_dir(&dir)?;
     let _p = PermissionPolicy::from_config(&dir, &m.permissions)?;
-    let cfg = TranspileConfig { jsx_import_source: m.effective_jsx_import_source(), ..Default::default() };
+    let cfg = TranspileConfig::from_manifest(&dir, &m);
     let diagnostics = transpiler::check_app_scripts(&dir, &cfg)?;
     Ok(json!({ "ok": diagnostics.is_empty(), "manifest": m, "diagnostics": diagnostics }))
+}
+
+fn tool_verify(args: &Value) -> Result<Value> {
+    let verdict = verify::run_verify(VerifyOptions {
+        app_dir: dir_arg(args),
+        profile: args.get("profile").and_then(Value::as_str).map(String::from),
+        static_only: args.get("static_only").and_then(Value::as_bool).unwrap_or(false),
+        fuzz_steps: args.get("fuzz").and_then(Value::as_u64).map(|n| n as usize),
+        fuzz_seed: args.get("seed").and_then(Value::as_u64),
+        screenshot: args.get("screenshot").and_then(Value::as_str).map(String::from),
+        verdict_out: args.get("verdict").and_then(Value::as_str).map(PathBuf::from),
+    })?;
+    Ok(serde_json::to_value(verdict)?)
 }
 
 fn tool_eval(args: &Value) -> Result<Value> {
@@ -129,7 +144,7 @@ fn tool_eval(args: &Value) -> Result<Value> {
     let m = AppManifest::load_from_dir(&dir)?;
     let _p = PermissionPolicy::from_config(&dir, &m.permissions)?;
     let (_, sync_report) = deps::ensure_synced(&dir, &m, false)?;
-    let cfg = TranspileConfig { jsx_import_source: m.effective_jsx_import_source(), ..Default::default() };
+    let cfg = TranspileConfig::from_manifest(&dir, &m);
     let diagnostics = transpiler::check_app_scripts(&dir, &cfg)?;
     if !diagnostics.is_empty() {
         return Ok(json!({ "ok": false, "stage": "syntax", "diagnostics": diagnostics }));
@@ -230,6 +245,10 @@ fn tool_events(args: &Value) -> Result<Value> {
 
 fn tool_pack(args: &Value) -> Result<Value> {
     let dir = dir_arg(args);
+    if args.get("verified").and_then(Value::as_bool).unwrap_or(false) {
+        let canon = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        verify::assert_verified_for_pack(&canon)?;
+    }
     let target = args.get("target").and_then(Value::as_str).unwrap_or("macos").to_string();
     let out_dir = args.get("out").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(|| dir.join("dist"));
     run_pack(PackOptions {
@@ -266,13 +285,14 @@ fn tool_definitions() -> Value {
         { "name": "potto_add", "description": "Add npm ESM packages to app.toml [deps] and mirror them offline to .potto/pkg + potto.lock (zero Node.js).", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "packages": { "type": "array", "items": { "type": "string" } } }, "required": ["packages"] } },
         { "name": "potto_sync", "description": "Sync app.toml [deps] into offline .potto/pkg + potto.lock.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "force": { "type": "boolean" } } } },
         { "name": "potto_check", "description": "Validate app.toml schema, permissions, and JS/JSX/TS/TSX syntax.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" } } } },
+        { "name": "potto_verify", "description": "Run contract-first static + headless runtime verification (profiles: migrated|standard|strict), evaluate potto.verify.toml [[contract]] assertions, optionally fuzz interactive targets, and emit a source-bound .potto/verdict.json receipt.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "profile": { "type": "string", "enum": ["migrated", "standard", "strict"] }, "static_only": { "type": "boolean" }, "fuzz": { "type": "integer" }, "seed": { "type": "integer" }, "screenshot": { "type": "string" }, "verdict": { "type": "string" } } } },
         { "name": "potto_eval", "description": "Snapshot and hot-reload app in a persistent non-focus-stealing native WebView session.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "headless": { "type": "boolean" } } } },
         { "name": "potto_inspect", "description": "Run content-agnostic Shadow-piercing DOM/ARIA/geometry inspection and optional native GPU PNG screenshot.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "screenshot": { "type": "string" }, "include_image": { "type": "boolean" } } } },
         { "name": "potto_act", "description": "Drive UI interaction (click, type, key, scroll, resize, mock_dialog, eval_js) using @e refs or CSS selectors.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "action": { "type": "object" } }, "required": ["action"] } },
         { "name": "potto_patch", "description": "Atomically edit an app file, hot-reload, optionally inspect, and auto-rollback on errors.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "file": { "type": "string" }, "target": { "type": "string" }, "replace": { "type": "string" }, "content": { "type": "string" }, "atomic": { "type": "boolean" }, "inspect": { "type": "boolean" } }, "required": ["file"] } },
         { "name": "potto_rollback", "description": "Restore a previous app snapshot and hot-reload.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "snapshot_id": { "type": "string" } } } },
         { "name": "potto_events", "description": "Drain GUI-to-Agent events or push an Agent-to-GUI event.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "wait_ms": { "type": "integer" }, "push": { "type": "object" } } } },
-        { "name": "potto_pack", "description": "Package app with zero compiler into macOS .app, Windows .exe, or static Web.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "target": { "type": "string", "enum": ["macos", "windows", "web"] }, "out": { "type": "string" }, "sign": { "type": "string" } } } },
+        { "name": "potto_pack", "description": "Package app with zero compiler into macOS .app, Windows .exe, or static Web (set verified=true to gate on a fresh passing potto_verify verdict).", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "target": { "type": "string", "enum": ["macos", "windows", "web"] }, "out": { "type": "string" }, "sign": { "type": "string" }, "verified": { "type": "boolean" } } } },
         { "name": "potto_migrate", "description": "Migrate an existing Node.js + Vite + React/Preact/Vue app into a zero-Node potto project (scaffolds app.toml, rewrites aliases/env/JSON/asset imports, hoists public/, syncs deps, and reports remaining todos).", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "out": { "type": "string" }, "dry_run": { "type": "boolean" }, "no_sync": { "type": "boolean" } } } }
     ])
 }
@@ -287,6 +307,6 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "potto");
 
         let list = handle_jsonrpc(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
     }
 }

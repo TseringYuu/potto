@@ -82,11 +82,93 @@
     );
   }
 
+  function selectorHint(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return "";
+    const tag = el.tagName.toLowerCase();
+    if (el.id) return `#${el.id}`;
+    const cls = typeof el.className === "string"
+      ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).join(".")
+      : "";
+    return cls ? `${tag}.${cls}` : tag;
+  }
+
+  function overlayRoot(el) {
+    let cur = el;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      const tag = cur.tagName.toLowerCase();
+      const role = (cur.getAttribute?.("role") || "").toLowerCase();
+      if (
+        tag === "dialog" ||
+        cur.hasAttribute?.("popover") ||
+        cur.hasAttribute?.("data-potto-overlay") ||
+        role === "dialog" || role === "alertdialog" || role === "menu" ||
+        role === "listbox" || role === "tooltip"
+      ) {
+        return cur;
+      }
+      const st = window.getComputedStyle(cur);
+      const pos = st.position;
+      const z = parseInt(st.zIndex, 10);
+      if (pos === "fixed" || pos === "sticky" || (pos === "absolute" && Number.isFinite(z) && z > 0)) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function probeCanvasNonBlank(canvas) {
+    try {
+      const w = canvas.width | 0;
+      const h = canvas.height | 0;
+      if (w <= 0 || h <= 0) return false;
+      const ctx2d = canvas.getContext("2d");
+      if (ctx2d) {
+        const stepX = Math.max(1, Math.floor(w / 5));
+        const stepY = Math.max(1, Math.floor(h / 5));
+        let first = null;
+        let hasAlpha = false;
+        for (let y = Math.floor(stepY / 2); y < h; y += stepY) {
+          for (let x = Math.floor(stepX / 2); x < w; x += stepX) {
+            const d = ctx2d.getImageData(x, y, 1, 1).data;
+            if (d[3] > 0) hasAlpha = true;
+            const key = `${d[0]},${d[1]},${d[2]},${d[3]}`;
+            if (first === null) first = key;
+            else if (first !== key) return true;
+          }
+        }
+        return hasAlpha && first !== "0,0,0,0";
+      }
+      const gl = canvas.getContext("webgl2") || canvas.getContext("webgl") || canvas.getContext("experimental-webgl");
+      if (gl && gl.drawingBufferWidth > 0 && gl.drawingBufferHeight > 0) {
+        const bw = gl.drawingBufferWidth;
+        const bh = gl.drawingBufferHeight;
+        const px = new Uint8Array(4);
+        let first = null;
+        for (let gy = 1; gy <= 4; gy++) {
+          for (let gx = 1; gx <= 4; gx++) {
+            const x = Math.min(bw - 1, Math.floor((bw * gx) / 5));
+            const y = Math.min(bh - 1, Math.floor((bh * gy) / 5));
+            gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+            const key = `${px[0]},${px[1]},${px[2]},${px[3]}`;
+            if (first === null) first = key;
+            else if (first !== key) return true;
+          }
+        }
+        return first !== null && first !== "0,0,0,0" && first !== "0,0,0,255";
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   function runInspect(reqId) {
     refMap.clear();
     const layoutIssues = [];
     const interactiveTargets = [];
     const interactiveBoxes = [];
+    const canvases = [];
     let refCounter = 1;
     let nodeBudget = 160;
     let visibleBoxCount = 0;
@@ -172,11 +254,20 @@
         interactiveTargets.push({
           ref,
           tag,
+          selector: selectorHint(el),
           role: el.getAttribute("role") || tag,
           label,
           rect: roundRect(rect),
         });
-        interactiveBoxes.push({ ref, el, rect });
+        interactiveBoxes.push({ ref, el, rect, selector: selectorHint(el) });
+      }
+      if (tag === "canvas" && rect.width > 0 && rect.height > 0 && canvases.length < 16) {
+        canvases.push({
+          id: el.id || null,
+          selector: selectorHint(el),
+          rect: roundRect(rect),
+          non_blank: probeCanvasNonBlank(el),
+        });
       }
 
       checkGeometry(el, tag, style, rect, ref, interactive);
@@ -214,7 +305,7 @@
 
     const tree = document.body ? walk(document.body, 0) : [];
 
-    // 4. Overlap check between non-ancestor interactive targets
+    // 4. Overlap check between non-ancestor interactive targets (layer/overlay aware)
     for (let i = 0; i < interactiveBoxes.length; i++) {
       for (let j = i + 1; j < interactiveBoxes.length; j++) {
         const a = interactiveBoxes[i];
@@ -223,10 +314,15 @@
         const ox = Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left);
         const oy = Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top);
         if (ox > 4 && oy > 4 && layoutIssues.length < 30) {
+          const oa = overlayRoot(a.el);
+          const ob = overlayRoot(b.el);
+          const intentionalOverlay = oa !== ob;
           layoutIssues.push({
-            severity: "error",
+            severity: intentionalOverlay ? "info" : "error",
             code: "ELEMENT_OVERLAP",
             refs: [a.ref, b.ref],
+            selectors: [a.selector, b.selector],
+            intentional_overlay: intentionalOverlay,
             overlap_area_px: Math.round(ox * oy),
           });
         }
@@ -245,6 +341,10 @@
 
     const errors = window.__pottoInternal?.getErrors() || [];
     const hasFatalLayout = layoutIssues.some((i) => i.severity === "error");
+    const viewportOverflowX = Math.max(
+      0,
+      Math.round((document.documentElement?.scrollWidth || vw) - vw)
+    );
     const report = {
       ok: errors.length === 0 && !hasFatalLayout,
       window: {
@@ -252,9 +352,11 @@
         height: vh,
         dpr: window.devicePixelRatio || 1,
         title: document.title || "",
+        viewport_overflow_x: viewportOverflowX,
       },
       errors,
       layout_issues: layoutIssues,
+      canvases,
       dom_tree: tree,
       interactive_targets: interactiveTargets,
     };
@@ -352,11 +454,11 @@
         el.scrollIntoView({ block: "nearest", inline: "nearest" });
         el.focus?.();
         el.click();
-      } else if (op === "type") {
+      } else if (op === "type" || op === "set") {
         const el = resolveTarget(action.target);
         if (!el) throw new Error(`Target not found: ${action.target}`);
         el.focus?.();
-        const text = String(action.text ?? "");
+        const text = String(action.text ?? action.value ?? "");
         if ("value" in el) {
           const nextVal = action.append ? `${el.value}${text}` : text;
           // Use the native prototype setter so React 18/19 controlled inputs (_valueTracker)
@@ -397,6 +499,9 @@
         const el = action.target ? resolveTarget(action.target) : window;
         if (!el) throw new Error(`Target not found: ${action.target}`);
         el.scrollBy({ left: Number(action.dx || 0), top: Number(action.dy || 0) });
+      } else if (op === "wait_ms") {
+        const ms = Math.min(5000, Math.max(0, Number(action.ms || 0)));
+        await new Promise((r) => setTimeout(r, ms));
       } else if (op === "eval_js") {
         const fn = new Function(`return (async () => { ${String(action.code || "")} })()`);
         const val = await fn();
@@ -416,5 +521,5 @@
     }
   }
 
-  window.__pottoInspect = { runInspect, runAct, keyPhase };
+  window.__pottoInspect = { runInspect, runAct, keyPhase, resolveTarget, probeCanvasNonBlank };
 })();

@@ -3,7 +3,7 @@ name: potto
 description: >-
   Build, headlessly verify, and package zero-Node cross-platform desktop
   (macOS .app, Windows .exe) and static Web applications using `potto` CLI or
-  MCP (`potto_add`, `potto_eval`, `potto_inspect`, `potto_act`, `potto_pack`).
+  MCP (`potto_add`, `potto_verify`, `potto_eval`, `potto_inspect`, `potto_act`, `potto_pack`).
   Use whenever the user asks to create, develop, debug, test, or bundle a
   potto app or a lightweight zero-Node desktop/web application.
 ---
@@ -12,9 +12,10 @@ description: >-
 
 `potto` is a **zero-Node, 100% content-agnostic Agent-Native runtime & builder** targeting **macOS (`.app`) + Windows (`.exe`) + Static Web**. It injects zero CSS or DOM into `<body>` and requires no `Node.js`, `npm`, `node_modules`, or user-side compiler toolchain.
 
-## Hard Boundaries
+## Hard Boundaries & Styling Policy
 - **Supported targets**: macOS `.app`, Windows `.exe`, static Web SPA (`potto pack --target macos|windows|web`).
 - **Out of scope**: Mobile (iOS/Android), SSR/Node backend servers, and Node.js C++ native addons (`sharp`, `better-sqlite3`, `node-pty`). Use `potto:sys` (`db` SQLite, `fs`, `exec`, `net`, `dialog`, `clipboard`) instead.
+- **Styling Policy for NEW Apps**: **Do NOT use Tailwind CSS or Node CSS preprocessors when creating a new `potto` app.** Write clean native CSS directly (modern WKWebView & Chromium support CSS Custom Properties `--var`, CSS Grid/Flexbox, `:has()`, `color-mix()`, and native CSS nesting with zero build step). (Tailwind is only supported as an opt-in fallback during legacy migration via the standalone `potto-tailwind` companion compiler — see `potto-migrate`.)
 
 ---
 
@@ -37,6 +38,7 @@ titlebar = "native" # "native" | "overlay"
 
 [build]
 jsx_import_source = "react" # auto-detected from [deps] ("react" or "preact")
+# raw_dirs = ["resources"]  # optional: directories served/packed verbatim (skip OXC transpile & ESM scan)
 
 [deps]
 react = "19.0.0"
@@ -79,38 +81,65 @@ import { env, fs, db, exec, dialog, clipboard, net, win, drop, events } from "po
 ```
 
 - **Always guard desktop-only capabilities (`db`, `exec`) with `if (env === "desktop")`** and provide a clean Web fallback (e.g., `fs.readText`/`fs.writeText`, which automatically maps to `localStorage` in Web builds!).
-- **`dialog.openFile` / `dialog.saveFile`** dynamically grant `$DIALOG` access on desktop and seamlessly fall back to `<input type="file">` / Blob download on Web.
-- **`fs.stat(path)`** returns `{ path, is_dir, is_file, size }` on both Desktop and Web (throws when missing).
+- **Filesystem (`fs`)**: `readText`, `readBytes`, `writeText`, `writeBytes`, `list` (with `mtime_ms`), `glob`, `stat` (with `mtime_ms`), `exists`, `homeDir`, `rename`, `mkdir`, `trash` (native OS Trash on macOS), `remove`, `url`. Supports scoped `~/subpath` and `$HOME` roots in `[permissions].fs_read` / `fs_write` (bare `~` is rejected).
+- **Streaming child processes (`exec`)**: `run`, `which`, `spawn`, `write`, `closeStdin`, `kill`, `onOutput(cb)`, `onExit(cb)` — strict byte-level `\n` framing, enriched GUI `PATH`, allowlisted bare binary names only (shells unconditionally blocked), and automatic child reaping on window close / `potto stop`.
+- **Window & Drag-Drop (`win`, `drop`)**: `win.setTitle`, `win.resize`, `win.setZoom(scale)`, `win.isFullscreen()`, `win.onFullscreenChanged(cb)`, `win.setCloseGuard(enabled)`, `win.onCloseRequested(cb)`, `win.close()`; `drop.onFileDrop(cb)` and full hover lifecycle `drop.onDragEvent(cb)` (`enter`/`over`/`drop`/`leave`).
+- **Dialogs (`dialog`)**: `openFile({ multiple?, filters?, title? })` (returns `{ path, paths }`), `openDir` (grants directory-tree read + `$DIALOG` write), `saveFile` — seamlessly falling back to `<input type="file">` / Blob download on Web.
 
 ---
 
-## 4. Deterministic Headless Agent Loop (Zero Focus Theft)
+## 4. Contract-First Verification (`potto verify`) & Headless Agent Loop
 
-Always verify changes headlessly before delivering:
+Always verify changes headlessly before delivering. Prefer **`potto verify`** for deterministic static + headless runtime + declarative behavioral contract verification (writes a source-bound `.potto/verdict.json` receipt with zero runtime bundle overhead):
 
 ```bash
-# 1. Static manifest + oxc AST check
-potto check <app> --json
+# 1. One-shot contract-first verification (static AST/CSP/permissions + headless UI invariants + [[contract]] + optional fuzz)
+potto verify <app> --screenshot <app>/screenshots/main.png --json
+potto verify <app> --fuzz 12 --seed 42 --json            # deterministic seeded interactive explorer
+potto verify <app> --profile migrated --json             # low-friction profile for migrated legacy apps
+potto verify <app> --static-only --json                  # <10 ms static AST/CSP/permission/deps proof
 
-# 2. Snapshot + hot-reload in invisible non-focus-stealing WebView
+# 2. Granular headless inspection / interaction when debugging or exploring
 potto eval <app> --headless --json
-
-# 3. Shadow-piercing DOM/ARIA/geometry audit + native GPU screenshot
 potto inspect <app> --screenshot <app>/screenshots/main.png --json
-
-# 4. Drive real interactions (note `--dir` on `act`)
 potto act --dir <app> click "#btn-add" --json
 potto act --dir <app> type "#title-input" "Hello" --json
 potto act --dir <app> key "w+Shift" --hold-ms 400 --json
 potto act --dir <app> mock-dialog /tmp/export.json --json
-potto act --dir <app> click "#btn-export" --json
 potto act --dir <app> eval-js "document.title" --json
 
-# 5. Atomic self-healing edit (auto-rolls back on syntax/runtime/layout error)
+# 3. Atomic self-healing edit (auto-rolls back on syntax/runtime/layout error)
 potto patch <app> --file src/App.tsx --target "old" --replace "new" --atomic --inspect --json
 
-# 6. Clean daemon shutdown when done
+# 4. Clean daemon shutdown when done
 potto stop <app> --json
+```
+
+### Optional `potto.verify.toml` (Declarative Contracts & Auditable Exemptions)
+Create `potto.verify.toml` (never bundled into `.app`/`.exe`/Web outputs) to define `requires → actions → ensures` behavioral contracts and explicit `[[allow]]` exemptions:
+
+```toml
+[verify]
+profile = "standard" # migrated | standard | strict
+viewports = ["1280x720"]
+
+[[allow]]
+rule = "ui.no_overlap"
+selector = ".floating-toolbar"
+reason = "Intentional floating canvas toolbar"
+
+[[contract]]
+name = "formula_updates_total"
+requires = ["exists('#cell-E3')", "number('#total') > 0"]
+actions = [
+  { op = "click", target = "#cell-E3" },
+  { op = "set", target = "#formula-input", value = "800" },
+  { op = "key", value = "Enter" },
+]
+ensures = [
+  "number('#total') == prev_number('#total') + 105",
+  "runtime_errors == 0",
+]
 ```
 
 Visually inspect your PNG screenshot to confirm zero layout glitches, blank charts, or clipped text.
@@ -121,7 +150,9 @@ Visually inspect your PNG screenshot to confirm zero layout glitches, blank char
 
 ```bash
 # macOS standalone .app (~1.25 MB potto-runtime stub + app.pak + .icns + ad-hoc codesign)
+# Add `--verified` (optional opt-in gate) to require a fresh passing `.potto/verdict.json`
 potto pack <app> --target macos -o <app>/dist --json
+potto pack <app> --target macos -o <app>/dist --verified --json
 
 # Static Web SPA (materialized static CSS shims + browser bridge + offline __pkg__)
 potto pack <app> --target web -o <app>/dist --json

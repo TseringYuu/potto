@@ -3,6 +3,8 @@ use crate::core::deps::{self, PKG_SUBDIR};
 #[cfg(feature = "dev-cli")]
 use crate::core::manifest::AppManifest;
 #[cfg(feature = "dev-cli")]
+use crate::core::pack_graph;
+#[cfg(feature = "dev-cli")]
 use crate::core::transpiler::{self, TranspileConfig};
 #[cfg(feature = "dev-cli")]
 use anyhow::bail;
@@ -29,7 +31,7 @@ pub struct StandaloneLock {
     pub imports: BTreeMap<String, String>,
 }
 #[cfg(feature = "dev-cli")]
-use crate::core::IGNORED_DIRS;
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone)]
 pub struct PakArchive {
@@ -76,17 +78,20 @@ impl PakArchive {
 pub fn pack_directory(app_dir: &Path) -> Result<(Vec<u8>, String, usize)> {
     let manifest = AppManifest::load_from_dir(app_dir)?;
     let (lock_opt, _) = deps::ensure_synced(app_dir, &manifest, false)?;
-    let cfg = TranspileConfig {
-        jsx_import_source: manifest.effective_jsx_import_source(),
-        app_dir: Some(app_dir.to_path_buf()),
-    };
+    let cfg = TranspileConfig::from_manifest(app_dir, &manifest);
 
-    let mut rel_files = Vec::new();
-    collect_files(app_dir, app_dir, &mut rel_files)?;
-    rel_files.sort();
-    if !rel_files.iter().any(|f| f == "app.toml") {
+    let mut rel_set: BTreeSet<String> = pack_graph::collect_reachable_files(app_dir, &manifest)?
+        .into_iter()
+        .collect();
+    if app_dir.join("app.toml").is_file() {
+        rel_set.insert("app.toml".into());
+    } else {
         bail!("app.toml missing in {}", app_dir.display());
     }
+    if app_dir.join(LOCK_FILE_NAME).is_file() {
+        rel_set.insert(LOCK_FILE_NAME.into());
+    }
+    let rel_files: Vec<String> = rel_set.into_iter().collect();
 
     let mut count = 0usize;
     let mut cursor = Cursor::new(Vec::new());
@@ -96,7 +101,7 @@ pub fn pack_directory(app_dir: &Path) -> Result<(Vec<u8>, String, usize)> {
         for rel in &rel_files {
             writer.start_file(rel, opts)?;
             let src_path = app_dir.join(rel);
-            if transpiler::is_script_path(&src_path) {
+            if transpiler::is_script_path(&src_path) && !manifest.is_raw_path(Path::new(rel)) {
                 let raw = fs::read_to_string(&src_path)?;
                 let js = transpiler::transpile_source(Path::new(rel), &raw, &cfg).map_err(|diags| {
                     let msg = diags
@@ -192,30 +197,6 @@ pub fn detect_embedded_pak() -> Result<Option<PakArchive>> {
         }
     }
     read_pak_trailer_from_file(&exe)
-}
-
-#[cfg(feature = "dev-cli")]
-fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if path.is_dir() {
-            if IGNORED_DIRS.contains(&name_str.as_ref()) {
-                continue;
-            }
-            collect_files(root, &path, out)?;
-        } else if path.is_file() {
-            if name_str == ".DS_Store" {
-                continue;
-            }
-            if let Ok(rel) = path.strip_prefix(root) {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(all(test, feature = "dev-cli"))]

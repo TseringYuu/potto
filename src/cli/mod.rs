@@ -3,6 +3,7 @@ pub mod mcp;
 pub mod migrate;
 pub mod patch;
 pub mod serve;
+pub mod verify;
 
 use crate::cli::patch::{apply_patch, PatchRequest};
 use crate::core::deps;
@@ -36,6 +37,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
         "add" => cmd_add(rest),
         "sync" => cmd_sync(rest),
         "check" => cmd_check(rest),
+        "verify" => cmd_verify(rest),
         "eval" => cmd_eval(rest),
         "inspect" => cmd_inspect(rest),
         "act" => cmd_act(rest),
@@ -92,8 +94,9 @@ fn cmd_sync(args: &[String]) -> Result<()> {
 fn cmd_check(args: &[String]) -> Result<()> {
     let (dir, json_mode) = parse_dir_and_json(args)?;
     let manifest = AppManifest::load_from_dir(&dir)?;
+    crate::core::tailwind_hook::ensure_compiled(&dir, &manifest)?;
     let _policy = PermissionPolicy::from_config(&dir, &manifest.permissions)?;
-    let cfg = TranspileConfig { jsx_import_source: manifest.effective_jsx_import_source(), ..Default::default() };
+    let cfg = TranspileConfig::from_manifest(&dir, &manifest);
     let syntax_errors = transpiler::check_app_scripts(&dir, &cfg)?;
     let ok = syntax_errors.is_empty();
     emit(&json!({
@@ -105,6 +108,59 @@ fn cmd_check(args: &[String]) -> Result<()> {
     if !ok {
         bail!("{} syntax error(s) found in app scripts", syntax_errors.len());
     }
+    Ok(())
+}
+
+fn cmd_verify(args: &[String]) -> Result<()> {
+    let (mut dir, mut dir_set, mut json_mode, mut static_only) =
+        (PathBuf::from("."), false, false, false);
+    let (mut profile, mut fuzz_steps, mut fuzz_seed, mut screenshot, mut verdict_out) =
+        (None, None, None, None, None);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--profile" => {
+                i += 1;
+                profile = Some(args.get(i).ok_or_else(|| anyhow!("--profile needs value (migrated|standard|strict)"))?.clone());
+            }
+            "--static-only" => static_only = true,
+            "--fuzz" => {
+                i += 1;
+                fuzz_steps = Some(args.get(i).ok_or_else(|| anyhow!("--fuzz needs integer step count"))?.parse()?);
+            }
+            "--seed" => {
+                i += 1;
+                fuzz_seed = Some(args.get(i).ok_or_else(|| anyhow!("--seed needs integer"))?.parse()?);
+            }
+            "--screenshot" => {
+                i += 1;
+                screenshot = Some(args.get(i).ok_or_else(|| anyhow!("--screenshot needs path"))?.clone());
+            }
+            "--verdict" => {
+                i += 1;
+                verdict_out = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--verdict needs path"))?));
+            }
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => bail!("unknown flag '{s}' for verify"),
+            s if !dir_set => {
+                dir = PathBuf::from(s);
+                dir_set = true;
+            }
+            s => bail!("unexpected argument '{s}'"),
+        }
+        i += 1;
+    }
+    let verdict = verify::run_verify(verify::VerifyOptions {
+        app_dir: dir,
+        profile,
+        static_only,
+        fuzz_steps,
+        fuzz_seed,
+        screenshot,
+        verdict_out,
+    })?;
+    emit(&serde_json::to_value(&verdict)?, json_mode);
+    verify::bail_if_failed(&verdict)?;
     Ok(())
 }
 
@@ -123,7 +179,7 @@ fn cmd_eval(args: &[String]) -> Result<()> {
     let manifest = AppManifest::load_from_dir(&dir)?;
     let _policy = PermissionPolicy::from_config(&dir, &manifest.permissions)?;
     let (_, sync_report) = deps::ensure_synced(&dir, &manifest, false)?;
-    let cfg = TranspileConfig { jsx_import_source: manifest.effective_jsx_import_source(), ..Default::default() };
+    let cfg = TranspileConfig::from_manifest(&dir, &manifest);
     let syntax_errors = transpiler::check_app_scripts(&dir, &cfg)?;
     if !syntax_errors.is_empty() {
         emit(&json!({ "ok": false, "stage": "syntax", "diagnostics": syntax_errors }), json_mode);
@@ -275,19 +331,24 @@ fn cmd_events(args: &[String]) -> Result<()> {
 fn cmd_pack(args: &[String]) -> Result<()> {
     let (mut dir, mut target, mut out_dir, mut runtime_bin, mut sign_identity) =
         (PathBuf::from("."), String::from("macos"), None, None, None);
-    let (mut json_mode, mut dir_set, mut i) = (false, false, 0);
+    let (mut verified, mut json_mode, mut dir_set, mut i) = (false, false, false, 0);
     while i < args.len() {
         match args[i].as_str() {
             "--target" | "-t" => { i += 1; target = args.get(i).ok_or_else(|| anyhow!("--target needs value"))?.clone(); }
             "--out" | "-o" => { i += 1; out_dir = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--out needs path"))?)); }
             "--runtime" => { i += 1; runtime_bin = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--runtime needs path"))?)); }
             "--sign" => { i += 1; sign_identity = Some(args.get(i).ok_or_else(|| anyhow!("--sign needs identity"))?.clone()); }
+            "--verified" => verified = true,
             "--json" => json_mode = true,
             s if s.starts_with('-') => bail!("unknown flag '{s}' for pack"),
             s if !dir_set => { dir = PathBuf::from(s); dir_set = true; }
             s => bail!("unexpected argument '{s}'"),
         }
         i += 1;
+    }
+    if verified {
+        let canon = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        verify::assert_verified_for_pack(&canon)?;
     }
     let out_dir = out_dir.unwrap_or_else(|| dir.join("dist"));
     let res = run_pack(PackOptions { app_dir: dir, target, out_dir, runtime_bin, sign_identity })?;
@@ -391,13 +452,14 @@ fn print_subcommand_help(sub: &str) {
         "add" => "USAGE: potto add [--dir <dir>] <pkg[@ver]> ... [--json]\nAdd npm ESM packages to app.toml [deps] and mirror them offline to .potto/pkg + potto.lock.",
         "sync" => "USAGE: potto sync [dir] [--force] [--json]\nSync app.toml [deps] with on-demand AST tree-shaking into .potto/pkg + potto.lock.",
         "check" => "USAGE: potto check [dir] [--json]\nValidate app.toml schema, permissions, and JS/JSX/TS/TSX syntax via embedded oxc.",
+        "verify" => "USAGE: potto verify [dir] [--profile <migrated|standard|strict>] [--static-only] [--fuzz <n>] [--seed <u64>] [--screenshot <png>] [--verdict <path>] [--json]\nRun contract-first static + headless runtime verification, behavioral [[contract]] assertions, and optional seeded fuzzing; writes source-bound .potto/verdict.json.",
         "eval" => "USAGE: potto eval [dir] [--headless|--visible] [--json]\nSnapshot and hot-reload app in a persistent non-focus-stealing WebView session.",
         "inspect" => "USAGE: potto inspect [dir] [--screenshot <png>] [--json]\nRun Shadow-piercing DOM/ARIA/layout audit and optional native GPU PNG screenshot.",
         "act" => "USAGE:\n  potto act [--dir <dir>] click <@ref|css> [--json]\n  potto act [--dir <dir>] type <@ref|css> <text> [--json]\n  potto act [--dir <dir>] key <key|chord> [target] [--hold-ms <ms>] [--json]\n  potto act [--dir <dir>] scroll <dx> <dy> [target] [--json]\n  potto act [--dir <dir>] resize <w> <h> [--json]\n  potto act [--dir <dir>] mock-dialog (<path> | --cancel) [--json]\n  potto act [--dir <dir>] eval-js <expr-or-async-body> [--json]",
         "patch" => "USAGE: potto patch [dir] --file <rel> (--target <s> --replace <s> | --content <s> | --content-file <p>) [--atomic|--no-atomic] [--inspect] [--json]\nAtomically edit a file with optional hot-reload/inspect and automatic rollback on failure.",
         "rollback" => "USAGE: potto rollback [dir] [snapshot_id] [--json]\nRestore a previous snapshot and hot-reload.",
         "events" => "USAGE: potto events [dir] [--wait-ms <ms> | --push <json>] [--json]\nDrain GUI -> Agent events or push an Agent -> GUI event.",
-        "pack" => "USAGE: potto pack [dir] --target <macos|windows|web> [-o <dir>] [--runtime <bin>] [--sign <id>] [--json]\nZero-compiler packaging into standalone macOS .app, Windows .exe, or static Web.",
+        "pack" => "USAGE: potto pack [dir] --target <macos|windows|web> [-o <dir>] [--runtime <bin>] [--sign <id>] [--verified] [--json]\nZero-compiler packaging into standalone macOS .app, Windows .exe, or static Web (use --verified to require a fresh passing potto verify verdict).",
         "serve" => "USAGE: potto serve [dir] [--port <4173>] [--host <127.0.0.1>] [--json]\nZero-Node local HTTP/1.1 static Web preview server with SPA fallback.",
         "migrate" => "USAGE: potto migrate [src-dir] [--out <dst-dir>] [--dry-run] [--no-sync] [--json]\nMigrate a Node.js + Vite + React/Preact/Vue app to zero-Node potto and emit structured todos.",
         "mcp" => "USAGE: potto mcp\nStart the JSON-RPC 2.0 MCP server over stdio.",
@@ -419,13 +481,14 @@ USAGE:
   potto add      [--dir <dir>] <pkg[@ver]> ... [--json]
   potto sync     [dir] [--force] [--json]
   potto check    [dir] [--json]
+  potto verify   [dir] [--profile <migrated|standard|strict>] [--static-only] [--fuzz <n>] [--json]
   potto eval     [dir] [--headless|--visible] [--json]
   potto inspect  [dir] [--screenshot <png>] [--json]
   potto act      [--dir <dir>] <click|type|key|scroll|resize|mock-dialog|eval-js> ... [--json]
   potto patch    [dir] --file <rel> (--target <s> --replace <s> | --content <s>) [--atomic] [--inspect] [--json]
   potto rollback [dir] [snapshot_id] [--json]
   potto events   [dir] [--wait-ms <ms> | --push <json>] [--json]
-  potto pack     [dir] --target <macos|windows|web> [-o <dir>] [--sign <id>] [--json]
+  potto pack     [dir] --target <macos|windows|web> [-o <dir>] [--sign <id>] [--verified] [--json]
   potto serve    [dir] [--port <4173>] [--host <127.0.0.1>] [--json]
   potto migrate  [src-dir] [--out <dst-dir>] [--dry-run] [--no-sync] [--json]
   potto mcp

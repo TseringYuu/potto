@@ -23,17 +23,38 @@ pub fn handle_dialog(
 
     match method {
         "dialog.openFile" => {
-            let picked = match mocked {
-                Some(m) => m,
-                None => apply_dialog_filters(rfd::FileDialog::new().set_title(title), params).pick_file(),
+            let multiple = params
+                .get("multiple")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let picked_list: Vec<std::path::PathBuf> = match mocked {
+                Some(Some(p)) => vec![p],
+                Some(None) => vec![],
+                None if multiple => {
+                    apply_dialog_filters(rfd::FileDialog::new().set_title(title), params)
+                        .pick_files()
+                        .unwrap_or_default()
+                }
+                None => apply_dialog_filters(rfd::FileDialog::new().set_title(title), params)
+                    .pick_file()
+                    .into_iter()
+                    .collect(),
             };
-            if let Some(ref p) = picked {
+            if !picked_list.is_empty() {
                 if let Ok(mut guard) = state.write() {
-                    guard.policy.grant_dialog_read(p);
+                    for p in &picked_list {
+                        guard.policy.grant_dialog_read(p);
+                    }
                 }
             }
+            let strs: Vec<String> = picked_list
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let first = strs.first().cloned();
             Ok(json!({
-                "path": picked.map(|p| p.to_string_lossy().into_owned())
+                "path": first,
+                "paths": strs,
             }))
         }
         "dialog.openDir" => {
@@ -44,6 +65,7 @@ pub fn handle_dialog(
             if let Some(ref p) = picked {
                 if let Ok(mut guard) = state.write() {
                     guard.policy.grant_dialog_read(p);
+                    guard.policy.grant_dialog_write_dir(p);
                 }
             }
             Ok(json!({

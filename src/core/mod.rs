@@ -4,10 +4,14 @@ pub mod html_inject;
 #[cfg(feature = "dev-cli")]
 pub mod import_scan;
 pub mod manifest;
+#[cfg(feature = "dev-cli")]
+pub mod pack_graph;
 pub mod pak;
 pub mod policy;
 #[cfg(feature = "dev-cli")]
 pub mod snapshot;
+#[cfg(feature = "dev-cli")]
+pub mod tailwind_hook;
 #[cfg(feature = "dev-cli")]
 pub mod transpiler;
 
