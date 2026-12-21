@@ -36,10 +36,11 @@ pub fn inject_runtime_head_with_entry(
         resolved_imports.insert(spec.clone(), full);
     }
 
-    let csp = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' data: blob:;\">";
+    let csp = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src 'self' blob: data:; style-src 'self' 'unsafe-inline' data: blob:; img-src 'self' data: blob:; font-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' data: blob:;\">";
     let bridge = "<script src=\"/__potto__/bridge.js\"></script>";
 
-    let (html_after_map, had_importmap) = merge_existing_importmap(raw_html, &resolved_imports);
+    let html_no_old_csp = strip_existing_csp_metas(raw_html);
+    let (html_after_map, had_importmap) = merge_existing_importmap(&html_no_old_csp, &resolved_imports);
     let mut head_snippet = String::new();
     // For nested desktop HTML entries (e.g. `src/renderer/index.html`) served at `/`,
     // inject `<base href="/src/renderer/">` so relative `./index.tsx` and `./favicon.ico` resolve cleanly.
@@ -103,6 +104,59 @@ pub fn synthesize_js_entry_html(
         "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>{escaped_title}</title>\n</head>\n<body>\n<div id=\"root\"></div>\n<script type=\"module\" src=\"/{clean_entry}\"></script>\n</body>\n</html>"
     );
     inject_runtime_head(&raw, app_origin, extra_imports)
+}
+
+/// Removes any preexisting `<meta http-equiv="Content-Security-Policy" ...>` tags so browsers
+/// enforce only Potto's unified CSP rather than the stricter intersection of stale Electron/Vite CSPs.
+fn strip_existing_csp_metas(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    if !lower.contains("content-security-policy") {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find("<meta") {
+        let start = cursor + rel;
+        let after_tag = start + 5;
+        let next_b = lower.as_bytes().get(after_tag).copied();
+        if !matches!(next_b, Some(b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+            out.push_str(&html[cursor..after_tag]);
+            cursor = after_tag;
+            continue;
+        }
+        // Find closing `>` respecting quoted attribute values
+        let bytes = html.as_bytes();
+        let mut i = after_tag;
+        let mut quote: Option<u8> = None;
+        let mut tag_end = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                tag_end = Some(i + 1);
+                break;
+            }
+            i += 1;
+        }
+        let Some(end) = tag_end else {
+            break;
+        };
+        let tag_lower = &lower[start..end];
+        if tag_lower.contains("http-equiv") && tag_lower.contains("content-security-policy") {
+            out.push_str(&html[cursor..start]);
+            cursor = end;
+        } else {
+            out.push_str(&html[cursor..end]);
+            cursor = end;
+        }
+    }
+    out.push_str(&html[cursor..]);
+    out
 }
 
 fn merge_existing_importmap(html: &str, additions: &BTreeMap<String, String>) -> (String, bool) {
@@ -224,5 +278,14 @@ mod tests {
             Some("index.html"),
         );
         assert!(!root_out.contains("<base "));
+    }
+
+    #[test]
+    fn strips_existing_csp_meta_and_allows_data_blob_styles() {
+        let raw = "<!doctype html><html><head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'\"><title>X</title></head><body></body></html>";
+        let out = inject_runtime_head(raw, "potto://dev.test.app", &BTreeMap::new());
+        assert_eq!(out.matches("Content-Security-Policy").count(), 1, "expected single CSP, got: {out}");
+        assert!(!out.contains("default-src 'none'"), "stale CSP must be stripped: {out}");
+        assert!(out.contains("style-src 'self' 'unsafe-inline' data: blob:"), "got: {out}");
     }
 }

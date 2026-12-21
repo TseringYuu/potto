@@ -19,12 +19,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use transform::{analyze_and_transform_script, audit_css_file, relative_specifier};
 
-const COPY_SKIP_DIRS: &[&str] = &[
+const COPY_SKIP_ANYWHERE_DIRS: &[&str] = &[
     "node_modules",
     ".git",
     ".potto",
-    "dist",
-    "build",
     ".vite",
     "coverage",
     ".next",
@@ -35,14 +33,23 @@ const COPY_SKIP_DIRS: &[&str] = &[
     "target",
     "__tests__",
     "tests",
-    "crates",
-    "scripts",
-    "script",
-    "scripts-workflow",
     ".github",
     ".vscode",
     ".githooks",
     ".devcontainer",
+    ".erb",
+    ".storybook",
+];
+
+/// Directories skipped ONLY at the repository root (so nested source modules like `dev/src/docs/`
+/// or `src/scripts/` are preserved intact).
+const COPY_SKIP_ROOT_ONLY_DIRS: &[&str] = &[
+    "dist",
+    "build",
+    "crates",
+    "scripts",
+    "script",
+    "scripts-workflow",
     "docs",
     "website",
     "makefiles",
@@ -54,8 +61,6 @@ const COPY_SKIP_DIRS: &[&str] = &[
     "cypress",
     "e2e",
     "vite",
-    ".erb",
-    ".storybook",
     "native",
     "patches",
     "release",
@@ -155,18 +160,36 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
         .canonicalize()
         .with_context(|| format!("source directory not found: {}", opts.src_dir.display()))?;
     let pkg_path = src_dir.join("package.json");
-    if !pkg_path.is_file() {
+    let has_pkg_json = pkg_path.is_file();
+    let has_static_html = ["index.html", "src/index.html", "public/index.html", "src/renderer/index.html"]
+        .iter()
+        .any(|p| src_dir.join(p).is_file());
+    if !has_pkg_json && !has_static_html {
         bail!(
-            "No package.json found in {}. `potto migrate` expects a Node.js / Vite project.",
+            "No package.json or index.html found in {}. `potto migrate` expects a Web/Vite/Electron/Tauri or static HTML project.",
             src_dir.display()
         );
     }
 
-    let pkg_raw = fs::read_to_string(&pkg_path).context("failed to read package.json")?;
-    let pkg: Value = serde_json::from_str(&pkg_raw).context("invalid JSON in package.json")?;
+    let pkg: Value = if has_pkg_json {
+        let pkg_raw = fs::read_to_string(&pkg_path).context("failed to read package.json")?;
+        serde_json::from_str(&pkg_raw).context("invalid JSON in package.json")?
+    } else {
+        json!({})
+    };
 
     let mut todos: Vec<MigrateTodo> = Vec::new();
     let mut stats = AutoTransformStats::default();
+    if !has_pkg_json {
+        todos.push(MigrateTodo {
+            severity: "info",
+            kind: "STATIC_HTML_PROJECT",
+            file: "index.html".into(),
+            line: 1,
+            message: "No package.json found; migrated as a zero-dependency static HTML/JS project.".into(),
+            hint: "Run `potto verify <dir> --json` and `potto pack <dir> --target macos|web` directly.".into(),
+        });
+    }
 
     // 1. Parse package.json metadata & classify dependencies
     let raw_name = pkg
@@ -245,11 +268,15 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
                 );
             }
             fs::create_dir_all(out)?;
-            copy_project_tree(&src_dir, &src_dir, out)?;
+            let keep_root_dist = html_references_root_dir(&src_dir, "dist");
+            let keep_root_build = html_references_root_dir(&src_dir, "build");
+            copy_project_tree(&src_dir, &src_dir, out, keep_root_dist, keep_root_build)?;
         } else {
             let backup = dst_dir.join(".potto/migrate-backup");
             fs::create_dir_all(&backup)?;
-            let _ = fs::copy(&pkg_path, backup.join("package.json"));
+            if has_pkg_json {
+                let _ = fs::copy(&pkg_path, backup.join("package.json"));
+            }
             if dst_dir.join("index.html").is_file() {
                 let _ = fs::copy(dst_dir.join("index.html"), backup.join("index.html"));
             }
@@ -477,7 +504,7 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
     let user_decision_required = if tailwind_detected {
         json!({
             "topic": "tailwind_css",
-            "prompt_for_user": "This project uses Tailwind CSS. Would you like to refactor the CSS into clean native CSS (Recommended for zero-Node potto apps), keep your existing Vite/Tailwind build via BYO dist/, or attach an external precompile plugin?",
+            "prompt_for_user": "This project uses Tailwind CSS. Would you like to refactor the CSS into clean native CSS (Recommended for zero-Node potto apps), or attach an optional external precompile plugin?",
             "options": [
                 {
                     "id": "refactor_native_css",
@@ -485,9 +512,9 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
                     "summary": "Refactor Tailwind utility classes into clean native CSS + CSS custom properties (100% zero-Node, zero extra compiler)."
                 },
                 {
-                    "id": "use_external_plugin_or_byo",
+                    "id": "use_external_plugin",
                     "recommended": false,
-                    "summary": "Either build with your existing toolchain (BYO dist/) or attach a custom external plugin under `[plugins]` (see examples/plugins/potto-plugin-tailwind)."
+                    "summary": "Attach a user/community external precompile plugin under `[plugins]` in app.toml (reference demo: examples/plugins/potto-plugin-tailwind)."
                 }
             ]
         })
@@ -556,17 +583,57 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
     }))
 }
 
-fn copy_project_tree(root: &Path, dir: &Path, out_root: &Path) -> Result<()> {
+fn html_references_root_dir(src_dir: &Path, dir_name: &str) -> bool {
+    let Ok(html) = fs::read_to_string(src_dir.join("index.html")) else {
+        return false;
+    };
+    let lower = html.to_ascii_lowercase();
+    let needle1 = format!("{dir_name}/");
+    let needle2 = format!("/{dir_name}/");
+    let needle3 = format!("./{dir_name}/");
+    lower.contains(&format!("\"{needle1}"))
+        || lower.contains(&format!("'{needle1}"))
+        || lower.contains(&needle2)
+        || lower.contains(&needle3)
+}
+
+fn should_skip_dir(root: &Path, parent_dir: &Path, name_str: &str, keep_root_dist: bool, keep_root_build: bool) -> bool {
+    if COPY_SKIP_ANYWHERE_DIRS.contains(&name_str) {
+        return true;
+    }
+    if parent_dir == root {
+        if name_str == "dist" && keep_root_dist {
+            return false;
+        }
+        if name_str == "build" && keep_root_build {
+            return false;
+        }
+        if COPY_SKIP_ROOT_ONLY_DIRS.contains(&name_str) {
+            return true;
+        }
+    }
+    false
+}
+
+fn copy_project_tree(
+    root: &Path,
+    dir: &Path,
+    out_root: &Path,
+    keep_root_dist: bool,
+    keep_root_build: bool,
+) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if path.is_dir() {
-            if COPY_SKIP_DIRS.contains(&name_str.as_ref()) || (dir == root && name_str == "public") {
+            if should_skip_dir(root, dir, &name_str, keep_root_dist, keep_root_build)
+                || (dir == root && name_str == "public")
+            {
                 continue;
             }
-            copy_project_tree(root, &path, out_root)?;
+            copy_project_tree(root, &path, out_root, keep_root_dist, keep_root_build)?;
         } else if path.is_file() {
             let rel = path.strip_prefix(root)?;
             if rel.components().count() == 1 && COPY_SKIP_FILES.contains(&name_str.as_ref()) {
@@ -634,7 +701,13 @@ fn collect_source_files(
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if path.is_dir() {
-            if COPY_SKIP_DIRS.contains(&name_str.as_ref()) || name_str == "resources" {
+            if COPY_SKIP_ANYWHERE_DIRS.contains(&name_str.as_ref())
+                || name_str == "resources"
+                || (dir == root
+                    && COPY_SKIP_ROOT_ONLY_DIRS.contains(&name_str.as_ref())
+                    && !((name_str == "dist" && html_references_root_dir(root, "dist"))
+                        || (name_str == "build" && html_references_root_dir(root, "build"))))
+            {
                 continue;
             }
             collect_source_files(root, &path, scripts, css, vue)?;
@@ -1154,6 +1227,139 @@ export function Card() {
             .collect();
         assert!(todo_kinds.contains(&"NON_NPM_DEP"));
         assert!(!todo_kinds.contains(&"NODE_BUILTIN"), "import type node:path must not flag NODE_BUILTIN");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn supports_static_html_nested_docs_lockfiles_with_json_entities_and_electron_vite_aliases() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("potto-mig-v07-{nanos}"));
+
+        // 1. Static HTML project without package.json (e.g. game-2048 / audiomass)
+        let static_src = root.join("static-html");
+        let static_out = root.join("static-out");
+        fs::create_dir_all(static_src.join("dist")).unwrap();
+        fs::write(
+            static_src.join("index.html"),
+            "<!doctype html><html><head><title>Audio &amp; Visuals</title><script src=\"dist/engine.js\"></script></head><body></body></html>",
+        )
+        .unwrap();
+        fs::write(static_src.join("dist/engine.js"), "console.log('ok');\n").unwrap();
+        let static_rep = run_migrate(MigrateOptions {
+            src_dir: static_src,
+            out_dir: Some(static_out.clone()),
+            dry_run: false,
+            no_sync: true,
+        })
+        .unwrap();
+        assert_eq!(static_rep["ok"], true);
+        assert_eq!(static_rep["app"]["name"], "Audio & Visuals");
+        assert!(static_out.join("dist/engine.js").is_file(), "referenced root dist/ must be kept");
+
+        // 2. Nested `dev/src/docs/`, devDeps-only Node pkg, yarn.lock exact ver, `with { type: "json" }`, tsconfig references & electron.vite.config
+        let repo_src = root.join("complex-src");
+        let repo_out = root.join("complex-out");
+        fs::create_dir_all(repo_src.join("docs")).unwrap();
+        fs::create_dir_all(repo_src.join("dev/src/docs")).unwrap();
+        fs::create_dir_all(repo_src.join("src/renderer/src/utils")).unwrap();
+        fs::write(repo_src.join("docs/README.md"), "# root docs skipped").unwrap();
+        fs::write(repo_src.join("dev/src/docs/reference.ts"), "export const DOCS = ['regex'];\n").unwrap();
+        fs::write(repo_src.join("src/renderer/src/utils/fmt.ts"), "export const fmt = (s: string) => s;\n").unwrap();
+        fs::write(repo_src.join("src/renderer/src/cfg.json"), "{\"ok\":true}\n").unwrap();
+        fs::write(
+            repo_src.join("package.json"),
+            r#"{
+              "name": "regexr-pro",
+              "dependencies": {
+                "react": "^18.0.0",
+                "react-window-v2": "npm:react-window@^2.5.3"
+              },
+              "devDependencies": {
+                "fs-extra": "^11.0.0",
+                "express": "^4.19.0"
+              }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            repo_src.join("yarn.lock"),
+            "# yarn lockfile v1\n\nreact@^18.0.0:\n  version \"18.3.1\"\n  resolved \"https://registry.yarnpkg.com/react/-/react-18.3.1.tgz\"\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_src.join("tsconfig.json"),
+            r#"{ "references": [{ "path": "./tsconfig.web.json" }] }"#,
+        )
+        .unwrap();
+        fs::write(
+            repo_src.join("tsconfig.web.json"),
+            r#"{ "compilerOptions": { "paths": { "@renderer/*": ["./src/renderer/src/*"] } } }"#,
+        )
+        .unwrap();
+        fs::write(
+            repo_src.join("src/renderer/index.html"),
+            "<!doctype html><html><head><title>RegExr &amp; More</title></head><body><script type=\"module\" src=\"./src/main.ts\"></script></body></html>",
+        )
+        .unwrap();
+        fs::write(
+            repo_src.join("src/renderer/src/main.ts"),
+            "import cfg from './cfg.json' with { type: 'json' };\nimport { fmt } from '@renderer/utils/fmt';\nconsole.log(cfg, fmt('hi'));\n",
+        )
+        .unwrap();
+
+        let rep = run_migrate(MigrateOptions {
+            src_dir: repo_src,
+            out_dir: Some(repo_out.clone()),
+            dry_run: false,
+            no_sync: true,
+        })
+        .unwrap();
+
+        assert_eq!(rep["app"]["name"], "RegExr & More");
+        assert_eq!(rep["migrated_deps"]["react"], "18.3.1", "expected exact yarn.lock version");
+        assert_eq!(rep["migrated_deps"]["react-window-v2"], "npm:react-window@^2.5.3");
+        assert!(!repo_out.join("docs").exists(), "root docs/ should be skipped");
+        assert!(repo_out.join("dev/src/docs/reference.ts").is_file(), "nested dev/src/docs/ must be kept");
+
+        let main_ts = fs::read_to_string(repo_out.join("src/renderer/src/main.ts")).unwrap();
+        assert!(main_ts.contains("\"./cfg.json.ts\""), "got: {main_ts}");
+        assert!(!main_ts.contains("with {"), "ES2025 with clause must be stripped: {main_ts}");
+        assert!(main_ts.contains("'./utils/fmt'"), "tsconfig reference alias must rewrite: {main_ts}");
+
+        // Also verify pnpm-lock.yaml + electron.vite.config.ts alias extraction directly
+        let ev_src = root.join("ev-src");
+        fs::create_dir_all(&ev_src).unwrap();
+        fs::write(
+            ev_src.join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\n\npackages:\n\n  zustand@4.5.5(react@18.3.1):\n    resolution: {}\n  '@mantine/core@7.15.1':\n    resolution: {}\n",
+        )
+        .unwrap();
+        fs::write(
+            ev_src.join("electron.vite.config.ts"),
+            "export default { renderer: { resolve: { alias: { '@shared': resolve('src/shared') } } } };\n",
+        )
+        .unwrap();
+        let pnpm_vers = read_package_lock_versions(&ev_src);
+        assert_eq!(pnpm_vers.get("zustand").map(String::as_str), Some("4.5.5"));
+        assert_eq!(pnpm_vers.get("@mantine/core").map(String::as_str), Some("7.15.1"));
+        let mut ev_todos = Vec::new();
+        let ev_aliases = discover_aliases(&ev_src, &mut ev_todos);
+        assert!(
+            ev_aliases.iter().any(|(k, v)| k == "@shared/" && v == "src/shared/"),
+            "expected electron.vite.config.ts alias: {ev_aliases:?}"
+        );
+
+        let node_only_errors: Vec<_> = rep["todos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["kind"] == "NODE_ONLY_DEP" && t["severity"] == "error")
+            .collect();
+        assert!(
+            node_only_errors.is_empty(),
+            "devDependencies-only packages must not emit NODE_ONLY_DEP error: {node_only_errors:?}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

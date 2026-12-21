@@ -75,14 +75,23 @@ impl PakArchive {
 /// Packs an app directory deterministically into `app.pak`, pre-transpiling TS/JSX/TSX
 /// and embedding mirrored offline `.potto/pkg/*` dependencies under `__pkg__/`.
 #[cfg(feature = "dev-cli")]
+#[allow(dead_code)]
 pub fn pack_directory(app_dir: &Path) -> Result<(Vec<u8>, String, usize)> {
+    let (bytes, digest, count, _) = pack_directory_with_warnings(app_dir)?;
+    Ok((bytes, digest, count))
+}
+
+#[cfg(feature = "dev-cli")]
+pub fn pack_directory_with_warnings(app_dir: &Path) -> Result<(Vec<u8>, String, usize, Vec<String>)> {
     let manifest = AppManifest::load_from_dir(app_dir)?;
     let (lock_opt, _) = deps::ensure_synced(app_dir, &manifest, false)?;
-    let cfg = TranspileConfig::from_manifest(app_dir, &manifest);
+    let mut cfg = TranspileConfig::from_manifest(app_dir, &manifest);
+    if let Some(ref lock) = lock_opt {
+        cfg.import_map = lock.imports.clone();
+    }
 
-    let mut rel_set: BTreeSet<String> = pack_graph::collect_reachable_files(app_dir, &manifest)?
-        .into_iter()
-        .collect();
+    let reach = pack_graph::collect_reachable_files_with_warnings(app_dir, &manifest)?;
+    let mut rel_set: BTreeSet<String> = reach.files.into_iter().collect();
     if app_dir.join("app.toml").is_file() {
         rel_set.insert("app.toml".into());
     } else {
@@ -135,7 +144,7 @@ pub fn pack_directory(app_dir: &Path) -> Result<(Vec<u8>, String, usize)> {
 
     let bytes = cursor.into_inner();
     let digest = hex::encode(Sha256::digest(&bytes));
-    Ok((bytes, digest, count))
+    Ok((bytes, digest, count, reach.warnings))
 }
 
 #[cfg(feature = "dev-cli")]

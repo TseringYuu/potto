@@ -1,5 +1,5 @@
 use crate::core::manifest::AppManifest;
-use crate::core::pak::pack_directory;
+use crate::core::pak::pack_directory_with_warnings;
 use crate::pack::{
     dir_size_bytes, resolve_runtime_bin, sanitize_bundle_name, sanitize_exec_name, PackOptions,
 };
@@ -19,7 +19,7 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
     }
     let runtime_bytes = fs::metadata(&runtime_src).map(|m| m.len()).unwrap_or(0);
 
-    let (pak_bytes, pak_sha256, file_count) = pack_directory(app_dir)?;
+    let (pak_bytes, pak_sha256, file_count, warnings) = pack_directory_with_warnings(app_dir)?;
     let app_name = sanitize_bundle_name(&manifest.name);
     let exec_name = sanitize_exec_name(&manifest.name, &manifest.id);
     let bundle_dir = opts.out_dir.join(format!("{app_name}.app"));
@@ -92,6 +92,7 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
         "sign_identity": sign_identity,
         "sign_verified": sign_verified,
         "sign_note": if sign_note.is_empty() { Value::Null } else { Value::String(sign_note) },
+        "warnings": warnings,
     }))
 }
 

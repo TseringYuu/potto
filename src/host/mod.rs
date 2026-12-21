@@ -30,14 +30,50 @@ use tokio::sync::oneshot;
 
 pub const PROTOCOL_SCHEME: &str = "potto";
 
-pub fn app_origin() -> &'static str {
+/// Sanitizes an app ID into a valid lowercase DNS hostname so each Potto app runs in its own
+/// isolated WebView origin (`localStorage`, `IndexedDB`, `CacheStorage` never leak across apps).
+pub fn sanitize_origin_host(app_id: &str) -> String {
+    let mut labels: Vec<String> = Vec::new();
+    for raw_label in app_id.split('.') {
+        let cleaned: String = raw_label
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let trimmed = cleaned.trim_matches('-');
+        if !trimmed.is_empty() {
+            let truncated = if trimmed.len() > 63 {
+                trimmed[..63].trim_end_matches('-')
+            } else {
+                trimmed
+            };
+            if !truncated.is_empty() {
+                labels.push(truncated.to_string());
+            }
+        }
+    }
+    if labels.is_empty() {
+        "app".to_string()
+    } else {
+        labels.join(".")
+    }
+}
+
+pub fn app_origin_for_id(app_id: &str) -> String {
+    let host = sanitize_origin_host(app_id);
     #[cfg(target_os = "windows")]
     {
-        "https://potto.localhost"
+        // wry's WebView2 custom protocol workaround intercepts `https://{scheme}.*`
+        format!("https://{PROTOCOL_SCHEME}.{host}.localhost")
     }
     #[cfg(not(target_os = "windows"))]
     {
-        "potto://localhost"
+        format!("{PROTOCOL_SCHEME}://{host}")
     }
 }
 
@@ -125,6 +161,10 @@ pub enum HostEvent {
     },
     #[cfg(feature = "dev-cli")]
     DevReload,
+    #[cfg(feature = "dev-cli")]
+    BootTimeout {
+        epoch: u64,
+    },
 }
 
 pub struct SharedAppState {

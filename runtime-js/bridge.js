@@ -66,8 +66,28 @@
         return origGetContext.call(this, type, attrs);
       };
 
-      // Occluded alpha=0 WKWebView pauses CoreAnimation CSS transitions & @keyframes indefinitely,
-      // stalling theme toggles, progress bars, and modal leave animations (e.g. rc-motion / AntD).
+      // Occluded alpha=0 WKWebView pauses CoreAnimation CSS transitions & @keyframes AND freezes
+      // `document.timeline.currentTime` while `performance.now()` advances, stalling motion/react
+      // and Mantine WAAPI fade-ins at `opacity: 0`. Settle finite WAAPI animations cleanly in
+      // headless mode ONLY (skipping infinite loops).
+      if (typeof Element !== "undefined" && typeof Element.prototype.animate === "function") {
+        const origAnimate = Element.prototype.animate;
+        Element.prototype.animate = function (keyframes, options) {
+          const anim = origAnimate.call(this, keyframes, options);
+          try {
+            const iters =
+              options && typeof options === "object" && "iterations" in options
+                ? options.iterations
+                : 1;
+            const finite = iters !== Infinity && Number.isFinite(Number(iters ?? 1));
+            if (finite) {
+              anim.finish();
+            }
+          } catch (_) {}
+          return anim;
+        };
+      }
+
       // Neutralize CSS motion AND synthesize animationend/transitionend via the 60fps Rust rAF
       // clock in headless mode ONLY so state machines waiting for motion events settle immediately.
       const disableHeadlessCssMotion = () => {
@@ -192,12 +212,33 @@
     }
   }, true);
 
+  function formatEventOrError(val) {
+    if (val instanceof Error) {
+      return val.stack
+        ? `${val.name}: ${val.message} (${val.stack.split("\n")[0]})`
+        : `${val.name}: ${val.message}`;
+    }
+    if (typeof Event !== "undefined" && val instanceof Event) {
+      const tgt = val.target;
+      const src = tgt?.src || tgt?.href || tgt?.currentSrc || "";
+      const tag = tgt?.tagName
+        ? `<${String(tgt.tagName).toLowerCase()}>`
+        : (tgt?.constructor?.name || "target");
+      return src ? `${val.type} event on ${tag} (${src})` : `${val.type} event on ${tag}`;
+    }
+    return null;
+  }
+
   window.addEventListener("unhandledrejection", (ev) => {
     const reason = ev.reason;
+    const formatted = formatEventOrError(reason);
+    const kind =
+      reason?.name ||
+      (typeof Event !== "undefined" && reason instanceof Event ? "UnhandledEventRejection" : "UnhandledRejection");
     recordError({
       stage: "runtime",
-      kind: reason?.name || "UnhandledRejection",
-      message: String(reason?.message || reason || "Unhandled promise rejection"),
+      kind,
+      message: formatted || String(reason?.message || reason || "Unhandled promise rejection"),
       file: "",
       line: 0,
       col: 0,
@@ -211,7 +252,8 @@
       kind: "ConsoleError",
       message: args.map((a) => {
         if (typeof a === "string") return a;
-        if (a instanceof Error) return a.stack ? `${a.name}: ${a.message} (${a.stack.split("\n")[0]})` : `${a.name}: ${a.message}`;
+        const formatted = formatEventOrError(a);
+        if (formatted) return formatted;
         try { return JSON.stringify(a); } catch { return String(a); }
       }).join(" "),
       file: "",

@@ -1,6 +1,6 @@
 [package]
 name = "potto"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 authors = ["Tsering Yuu"]
 description = "A minimal app builder and runtime (macOS, Windows & Web)"

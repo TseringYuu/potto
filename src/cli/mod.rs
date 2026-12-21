@@ -155,6 +155,9 @@ fn cmd_check(args: &[String]) -> Result<()> {
         "diagnostics": syntax_errors,
     }), json_mode);
     if !ok {
+        if json_mode {
+            std::process::exit(1);
+        }
         bail!("{} syntax error(s) found in app scripts", syntax_errors.len());
     }
     Ok(())
@@ -230,7 +233,14 @@ fn cmd_verify(args: &[String]) -> Result<()> {
         wait_ms,
     })?;
     emit(&serde_json::to_value(&verdict)?, json_mode);
-    verify::bail_if_failed(&verdict)?;
+    if !verdict.ok {
+        if json_mode {
+            // Structured JSON verdict was already written cleanly to stdout; exit non-zero
+            // without appending plain text that could break combined stdout/stderr JSON parsers.
+            std::process::exit(1);
+        }
+        verify::bail_if_failed(&verdict)?;
+    }
     Ok(())
 }
 
@@ -254,12 +264,18 @@ fn cmd_eval(args: &[String]) -> Result<()> {
     let syntax_errors = transpiler::check_app_scripts(&dir, &cfg)?;
     if !syntax_errors.is_empty() {
         emit(&json!({ "ok": false, "stage": "syntax", "diagnostics": syntax_errors }), json_mode);
+        if json_mode {
+            std::process::exit(1);
+        }
         bail!("{} syntax error(s) blocked eval", syntax_errors.len());
     }
     let snap = SnapshotStore::new(&dir).capture()?;
     let (reply, cold_start) = client::ensure_session_and_send(&dir, headless, SessionCommand::Eval)?;
     if !reply.ok {
         emit(&json!({ "ok": false, "snapshot_id": snap.id, "cold_start": cold_start, "error": reply.error }), json_mode);
+        if json_mode {
+            std::process::exit(1);
+        }
         bail!("{}", reply.error.unwrap_or_else(|| "eval failed".into()));
     }
     emit(&json!({
@@ -291,28 +307,40 @@ fn cmd_inspect(args: &[String]) -> Result<()> {
 }
 
 fn cmd_act(args: &[String]) -> Result<()> {
-    let (mut dir, mut json_mode, mut hold_ms, mut cancel_dialog, mut pos, mut i) =
-        (PathBuf::from("."), false, 0u64, false, Vec::new(), 0);
+    let (mut dir, mut json_mode, mut hold_ms, mut cancel_dialog, mut click_at, mut pos, mut i) =
+        (PathBuf::from("."), false, 0u64, false, None::<String>, Vec::new(), 0);
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "USAGE:\n  potto act [--dir <dir>] click <@ref|css> [--json]\n  potto act [--dir <dir>] type <@ref|css> <text> [--json]\n  potto act [--dir <dir>] key <key|chord> [target] [--hold-ms <ms>] [--json]\n  potto act [--dir <dir>] scroll <dx> <dy> [target] [--json]\n  potto act [--dir <dir>] resize <w> <h> [--json]\n  potto act [--dir <dir>] mock-dialog (<path> | --cancel) [--json]\n  potto act [--dir <dir>] eval-js <expr-or-async-body> [--json]"
+                    "USAGE:\n  potto act [--dir <dir>] click (<@ref|css> | --at <x,y>) [--json]\n  potto act [--dir <dir>] type|set <@ref|css> <text> [--json]\n  potto act [--dir <dir>] key <key|chord> [target] [--hold-ms <ms>] [--json]\n  potto act [--dir <dir>] scroll <dx> <dy> [target] [--json]\n  potto act [--dir <dir>] resize <w> <h> [--json]\n  potto act [--dir <dir>] mock-dialog (<path> | --cancel) [--json]\n  potto act [--dir <dir>] eval-js <expr-or-async-body> [--json]"
                 );
                 return Ok(());
             }
             "--dir" => { i += 1; dir = PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--dir needs path"))?); }
             "--hold-ms" => { i += 1; hold_ms = args.get(i).ok_or_else(|| anyhow!("--hold-ms needs integer"))?.parse()?; }
+            "--at" => { i += 1; click_at = Some(args.get(i).ok_or_else(|| anyhow!("--at needs x,y"))?.clone()); }
             "--cancel" => cancel_dialog = true,
             "--json" => json_mode = true,
             s => pos.push(s.to_string()),
         }
         i += 1;
     }
-    if pos.is_empty() { bail!("usage: potto act [--dir <dir>] <click|type|key|scroll|resize|mock-dialog|eval-js> ..."); }
+    if pos.is_empty() { bail!("usage: potto act [--dir <dir>] <click|type|set|key|scroll|resize|mock-dialog|eval-js> ..."); }
     let action = match pos[0].as_str() {
-        "click" => json!({ "op": "click", "target": pos.get(1).ok_or_else(|| anyhow!("click needs target"))? }),
-        "type" => json!({ "op": "type", "target": pos.get(1).ok_or_else(|| anyhow!("type needs target"))?, "text": pos.get(2).ok_or_else(|| anyhow!("type needs text"))? }),
+        "click" => {
+            if let Some(ref at_raw) = click_at {
+                let (xs, ys) = at_raw
+                    .split_once(',')
+                    .ok_or_else(|| anyhow!("--at expects x,y (e.g. --at 320,240)"))?;
+                let x: f64 = xs.trim().parse().map_err(|_| anyhow!("invalid x in --at '{at_raw}'"))?;
+                let y: f64 = ys.trim().parse().map_err(|_| anyhow!("invalid y in --at '{at_raw}'"))?;
+                json!({ "op": "click", "x": x, "y": y })
+            } else {
+                json!({ "op": "click", "target": pos.get(1).ok_or_else(|| anyhow!("click needs target or --at x,y"))? })
+            }
+        }
+        "type" | "set" => json!({ "op": pos[0], "target": pos.get(1).ok_or_else(|| anyhow!("type/set needs target"))?, "text": pos.get(2).ok_or_else(|| anyhow!("type/set needs text"))? }),
         "key" => json!({ "op": "key", "key": pos.get(1).ok_or_else(|| anyhow!("key needs key"))?, "target": pos.get(2), "hold_ms": hold_ms }),
         "scroll" => json!({ "op": "scroll", "dx": pos.get(1).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0), "dy": pos.get(2).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0), "target": pos.get(3) }),
         "resize" => json!({ "op": "resize", "width": pos.get(1).ok_or_else(|| anyhow!("resize needs w"))?.parse::<u32>()?, "height": pos.get(2).ok_or_else(|| anyhow!("resize needs h"))?.parse::<u32>()? }),
@@ -537,7 +565,7 @@ fn print_subcommand_help(sub: &str) {
         "verify" => "USAGE: potto verify [dir] [--profile <migrated|standard|strict>] [--static-only] [--fuzz <n>] [--seed <u64>] [--screenshot <png>] [--baseline <png>] [--max-diff-pct <f64>] [--diff-out <png>] [--verdict <path>] [--json]\nRun contract-first static + headless runtime verification, perf probes, optional visual diff against a baseline PNG, and behavioral [[contract]] assertions; writes source-bound .potto/verdict.json.",
         "eval" => "USAGE: potto eval [dir] [--headless|--visible] [--json]\nSnapshot and hot-reload app in a persistent non-focus-stealing WebView session.",
         "inspect" => "USAGE: potto inspect [dir] [--screenshot <png>] [--json]\nRun Shadow-piercing DOM/ARIA/layout audit and optional native GPU PNG screenshot.",
-        "act" => "USAGE:\n  potto act [--dir <dir>] click <@ref|css> [--json]\n  potto act [--dir <dir>] type <@ref|css> <text> [--json]\n  potto act [--dir <dir>] key <key|chord> [target] [--hold-ms <ms>] [--json]\n  potto act [--dir <dir>] scroll <dx> <dy> [target] [--json]\n  potto act [--dir <dir>] resize <w> <h> [--json]\n  potto act [--dir <dir>] mock-dialog (<path> | --cancel) [--json]\n  potto act [--dir <dir>] eval-js <expr-or-async-body> [--json]",
+        "act" => "USAGE:\n  potto act [--dir <dir>] click (<@ref|css> | --at <x,y>) [--json]\n  potto act [--dir <dir>] type|set <@ref|css> <text> [--json]\n  potto act [--dir <dir>] key <key|chord> [target] [--hold-ms <ms>] [--json]\n  potto act [--dir <dir>] scroll <dx> <dy> [target] [--json]\n  potto act [--dir <dir>] resize <w> <h> [--json]\n  potto act [--dir <dir>] mock-dialog (<path> | --cancel) [--json]\n  potto act [--dir <dir>] eval-js <expr-or-async-body> [--json]",
         "patch" => "USAGE: potto patch [dir] --file <rel> (--target <s> --replace <s> | --content <s> | --content-file <p>) [--atomic|--no-atomic] [--inspect] [--json]\nAtomically edit a file with optional hot-reload/inspect and automatic rollback on failure.",
         "rollback" => "USAGE: potto rollback [dir] [snapshot_id] [--json]\nRestore a previous snapshot and hot-reload.",
         "events" => "USAGE: potto events [dir] [--wait-ms <ms> | --push <json>] [--json]\nDrain GUI -> Agent events or push an Agent -> GUI event.",

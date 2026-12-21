@@ -4,7 +4,7 @@ Official site: https://potto.aiware.store/
 Canonical llms.txt: https://potto.aiware.store/llms.txt
 Repository: https://github.com/TseringYuu/potto
 License: MIT
-Current version: 0.6.0
+Current version: 0.7.0
 Targets: macOS (`.app`), Windows (`.exe`), Static Web (CSR/SPA)
 
 ## What potto is
@@ -248,7 +248,7 @@ jsx_import_source = "react"       # optional: auto-detected from [plugins]
 # registry = "https://esm.sh"     # optional custom ESM registry
 # raw_dirs = ["resources"]        # optional: serve & pack verbatim (skip OXC transpile & browser ESM scan)
 # include = ["levels"]            # optional: extra files/dirs/globs to include in reachability-graph packing
-# tailwind = false                # optional: only for migrated Tailwind projects using `potto-tailwind`
+# [plugins]                         # optional: external user/community precompile plugins (--plugin-manifest / --plugin-run)
 
 [plugins]
 # Optional external/community precompile plugins (`potto plugin install ./path/to/plugin --save`)
@@ -287,7 +287,7 @@ Permission tokens:
 1. **New apps**: Do **NOT** use Tailwind CSS or Node CSS preprocessors. Write clean native CSS with CSS Custom Properties (`--var`), Grid/Flexbox, `:has()`, `color-mix()`, and native CSS nesting directly.
 2. **Migrating existing Tailwind apps**: When `potto migrate` detects Tailwind (`tailwind_detected: true`), **always ask the user first**:
    - **(Recommended)** Refactor Tailwind utilities into clean native CSS + CSS variables.
-   - **If the user declines refactoring**, keep Tailwind zero-Node by setting `[build] tailwind = true` in `app.toml` and running `potto-tailwind <dir> --rewrite-entry --json`. `potto` will then automatically invoke `potto-tailwind` on `check`, `verify`, `dev`, and `pack`.
+   - **If the user declines refactoring**, attach an optional external precompile plugin under `[plugins]` in `app.toml` implementing `--plugin-manifest` / `--plugin-run` (see `examples/plugins/potto-plugin-tailwind` for a standalone reference demo). `potto` automatically invokes enabled plugins on `sync`, `check`, `verify`, `dev`, and `pack`.
 
 ---
 
@@ -378,7 +378,7 @@ Automatically handled:
 - Rewrites `tsconfig` / `vite.config` `@/*` path aliases to relative imports.
 - Converts `.env` `VITE_*` variables and `import.meta.env` references.
 - Rewrites `.json` imports and static asset imports; copies `public/` assets cleanly.
-- Emits structured `todos[]` (plus `user_decision_required` when Tailwind CSS is detected so the agent asks the user whether to refactor CSS or use `potto-tailwind`), and writes `[verify] profile = "migrated"` into `app.toml` so verification never falsely blocks legacy code.
+- Emits structured `todos[]` (plus `user_decision_required` when Tailwind CSS is detected so the agent asks the user whether to refactor CSS or attach an optional external `[plugins]` precompiler), and writes `[verify] profile = "migrated"` into `app.toml` so verification never falsely blocks legacy code.
 
 After migration, run `potto sync` -> `potto verify --screenshot shot.png` -> `potto pack`.
 

@@ -12,7 +12,7 @@ use crate::host::protocol::INSPECT_JS;
 use crate::host::session::spawn_socket_server;
 #[cfg(feature = "dev-cli")]
 use crate::host::watcher::spawn_dev_watcher;
-use crate::host::{app_origin, HostEvent, SharedAppState, PROTOCOL_SCHEME};
+use crate::host::{app_origin_for_id, HostEvent, SharedAppState, PROTOCOL_SCHEME};
 #[cfg(feature = "dev-cli")]
 use crate::host::{SessionCommand, SessionReply};
 #[cfg(feature = "dev-cli")]
@@ -224,13 +224,14 @@ fn run_standalone_loop(
         failed_requests: Arc::new(Mutex::new(Vec::new())),
     }));
 
+    let initial_origin = app_origin_for_id(&manifest.id);
     let (window, webview) = build_window_and_webview(
         &event_loop,
         &proxy,
         &shared,
         &manifest,
         false,
-        &format!("{}/", app_origin()),
+        &format!("{initial_origin}/"),
     )?;
 
     let mut close_guard = false;
@@ -374,17 +375,22 @@ fn run_event_loop(
         failed_requests: Arc::new(Mutex::new(Vec::new())),
     }));
 
+    let mut current_origin = app_origin_for_id(&manifest.id);
     let (window, webview) = build_window_and_webview(
         &event_loop,
         &proxy,
         &shared,
         &manifest,
         headless,
-        &format!("{}/?__potto_reload=1", app_origin()),
+        &format!("{current_origin}/"),
     )?;
     if headless {
         platform::apply_headless_window_style(&webview);
     }
+
+    let mut boot_ready = false;
+    let mut pending_until_boot: Vec<(SessionCommand, oneshot::Sender<SessionReply>)> = Vec::new();
+    schedule_boot_timeout(&rt, &proxy, 1);
 
     let mut pending_eval: Option<(Instant, oneshot::Sender<SessionReply>)> = None;
     let mut pending_inspect: HashMap<String, PendingInspect> = HashMap::new();
@@ -452,8 +458,26 @@ fn run_event_loop(
             Event::UserEvent(HostEvent::DevReload) => {
                 if let Ok((m, p, imap)) = reload_manifest_and_policy(&app_dir) {
                     if let Ok(epoch) = update_shared(&shared, m.clone(), p, imap) {
+                        let next_origin = app_origin_for_id(&m.id);
+                        let same_origin = next_origin == current_origin;
+                        current_origin = next_origin.clone();
+                        let was_booted = boot_ready;
+                        boot_ready = false;
+                        schedule_boot_timeout(&rt, &proxy, epoch);
                         window.set_title(&m.name);
-                        let _ = webview.load_url(&format!("{}/?__potto_reload={epoch}", app_origin()));
+                        let _ = reload_webview_clean(&webview, &next_origin, same_origin && was_booted);
+                    }
+                }
+            }
+            Event::UserEvent(HostEvent::BootTimeout { epoch }) => {
+                let cur_epoch = shared.read().map(|g| g.reload_epoch).unwrap_or(0);
+                if cur_epoch == epoch && !boot_ready {
+                    boot_ready = true;
+                    for (queued_cmd, queued_reply) in pending_until_boot.drain(..) {
+                        let _ = proxy.send_event(HostEvent::SessionCall {
+                            command: queued_cmd,
+                            reply: queued_reply,
+                        });
                     }
                 }
             }
@@ -461,6 +485,7 @@ fn run_event_loop(
                 let Ok(msg) = serde_json::from_str::<Value>(&raw) else { return };
                 match msg.get("type").and_then(Value::as_str).unwrap_or("") {
                     "boot_ready" => {
+                        boot_ready = true;
                         if let Some((started, tx)) = pending_eval.take() {
                             let epoch = shared.read().map(|g| g.reload_epoch).unwrap_or(0);
                             let errs = msg.get("errorCount").and_then(Value::as_u64).unwrap_or(0);
@@ -469,6 +494,12 @@ fn run_event_loop(
                                 "reload_epoch": epoch,
                                 "runtime_error_count": errs,
                             })));
+                        }
+                        for (queued_cmd, queued_reply) in pending_until_boot.drain(..) {
+                            let _ = proxy.send_event(HostEvent::SessionCall {
+                                command: queued_cmd,
+                                reply: queued_reply,
+                            });
                         }
                     }
                     "inspect_result" => {
@@ -489,7 +520,33 @@ fn run_event_loop(
                                 }
                             }
                             item.report = Some(rep);
-                            if item.png_ready { finish_inspect(item); } else { pending_inspect.insert(id, item); }
+                            if item.png_ready {
+                                finish_inspect(item);
+                            } else if let Some(out_path) = item.screenshot_path.clone() {
+                                // Capture PNG right after inspect_result (which waited 2x rAF)
+                                // so canvas & DOM paints are flushed to the GPU compositor.
+                                let (png_tx, png_rx) = oneshot::channel();
+                                platform::capture_png(&webview, png_tx);
+                                let done_proxy = proxy.clone();
+                                let done_id = id.clone();
+                                rt.spawn(async move {
+                                    let err = match png_rx.await {
+                                        Ok(Ok(bytes)) => {
+                                            if let Some(parent) = PathBuf::from(&out_path).parent() {
+                                                let _ = std::fs::create_dir_all(parent);
+                                            }
+                                            std::fs::write(&out_path, bytes).err().map(|e| e.to_string())
+                                        }
+                                        Ok(Err(e)) => Some(e),
+                                        Err(_) => Some("snapshot channel dropped".into()),
+                                    };
+                                    let msg = json!({ "type": "png_captured", "id": done_id, "error": err });
+                                    let _ = done_proxy.send_event(HostEvent::WebViewIpc { raw: msg.to_string() });
+                                });
+                                pending_inspect.insert(id, item);
+                            } else {
+                                pending_inspect.insert(id, item);
+                            }
                         }
                     }
                     "act_result" => {
@@ -547,12 +604,18 @@ fn run_event_loop(
                 SessionCommand::Eval => match reload_manifest_and_policy(&app_dir) {
                     Ok((m, p, imap)) => match update_shared(&shared, m.clone(), p, imap) {
                         Ok(epoch) => {
+                            let next_origin = app_origin_for_id(&m.id);
+                            let same_origin = next_origin == current_origin;
+                            current_origin = next_origin.clone();
+                            let was_booted = boot_ready;
+                            boot_ready = false;
+                            schedule_boot_timeout(&rt, &proxy, epoch);
                             window.set_title(&m.name);
                             window.set_inner_size(LogicalSize::new(m.window.width, m.window.height));
                             pending_eval = Some((Instant::now(), reply));
-                            if let Err(e) = webview.load_url(&format!("{}/?__potto_reload={epoch}", app_origin())) {
+                            if let Err(e) = reload_webview_clean(&webview, &next_origin, same_origin && was_booted) {
                                 if let Some((_, tx)) = pending_eval.take() {
-                                    let _ = tx.send(SessionReply::err(format!("load_url failed: {e}")));
+                                    let _ = tx.send(SessionReply::err(format!("reload failed: {e}")));
                                 }
                             }
                         }
@@ -561,38 +624,24 @@ fn run_event_loop(
                     Err(e) => { let _ = reply.send(SessionReply::err(e)); }
                 },
                 SessionCommand::Inspect { screenshot } => {
+                    if !boot_ready {
+                        pending_until_boot.push((SessionCommand::Inspect { screenshot }, reply));
+                        return;
+                    }
                     let req_id = format!("ins_{next_req}");
                     next_req += 1;
+                    let wait_paint = screenshot.is_some();
                     pending_inspect.insert(req_id.clone(), PendingInspect {
-                        report: None, screenshot_path: screenshot.clone(),
-                        png_ready: screenshot.is_none(), png_error: None,
+                        report: None, screenshot_path: screenshot,
+                        png_ready: !wait_paint, png_error: None,
                         started: Instant::now(), reply,
                     });
                     let script = format!(
-                        "{INSPECT_JS}\nwindow.__pottoInspect.runInspect({});",
-                        serde_json::to_string(&req_id).unwrap()
+                        "{INSPECT_JS}\nwindow.__pottoInspect.runInspect({}, {});",
+                        serde_json::to_string(&req_id).unwrap(),
+                        wait_paint
                     );
                     let _ = webview.evaluate_script(&script);
-                    if let Some(out_path) = screenshot {
-                        let (png_tx, png_rx) = oneshot::channel();
-                        platform::capture_png(&webview, png_tx);
-                        let done_proxy = proxy.clone();
-                        let done_id = req_id.clone();
-                        rt.spawn(async move {
-                            let err = match png_rx.await {
-                                Ok(Ok(bytes)) => {
-                                    if let Some(parent) = PathBuf::from(&out_path).parent() {
-                                        let _ = std::fs::create_dir_all(parent);
-                                    }
-                                    std::fs::write(&out_path, bytes).err().map(|e| e.to_string())
-                                }
-                                Ok(Err(e)) => Some(e),
-                                Err(_) => Some("snapshot channel dropped".into()),
-                            };
-                            let msg = json!({ "type": "png_captured", "id": done_id, "error": err });
-                            let _ = done_proxy.send_event(HostEvent::WebViewIpc { raw: msg.to_string() });
-                        });
-                    }
                 }
                 SessionCommand::Act { action } => {
                     let op_pre = action.get("op").and_then(Value::as_str).unwrap_or("");
@@ -621,6 +670,10 @@ fn run_event_loop(
                             "op": "mock_dialog",
                             "queued_path": mocked.map(|p| p.to_string_lossy().into_owned()),
                         })));
+                        return;
+                    }
+                    if !boot_ready {
+                        pending_until_boot.push((SessionCommand::Act { action }, reply));
                         return;
                     }
                     let req_id = format!("act_{next_req}");
@@ -742,23 +795,86 @@ fn finish_inspect(item: PendingInspect) {
     let _ = item.reply.send(SessionReply::ok(report));
 }
 
+#[cfg(feature = "dev-cli")]
+fn schedule_boot_timeout(
+    rt: &tokio::runtime::Runtime,
+    proxy: &tao::event_loop::EventLoopProxy<HostEvent>,
+    epoch: u64,
+) {
+    let p = proxy.clone();
+    rt.spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        let _ = p.send_event(HostEvent::BootTimeout { epoch });
+    });
+}
+
+/// Reloads the WebView without injecting `?__potto_reload=N` query params so HashRouter
+/// URLs (`#/books?tab=1`) and `location.search` stay completely clean.
+#[cfg(feature = "dev-cli")]
+fn reload_webview_clean(
+    webview: &wry::WebView,
+    origin: &str,
+    can_location_reload: bool,
+) -> Result<(), wry::Error> {
+    if can_location_reload {
+        let origin_json = serde_json::to_string(&format!("{origin}/")).unwrap_or_else(|_| "\"/\"".into());
+        let script = format!(
+            "(() => {{ try {{ if (location.origin === {orig}) {{ location.reload(); }} else {{ location.replace({url}); }} }} catch (_) {{ location.replace({url}); }} }})();",
+            orig = serde_json::to_string(origin).unwrap_or_else(|_| "\"\"".into()),
+            url = origin_json,
+        );
+        webview.evaluate_script(&script)
+    } else {
+        webview.load_url(&format!("{origin}/"))
+    }
+}
+
 /// Wraps user JS for `potto act eval-js` so bare expressions (`document.title`,
-/// `await fn()`, `{ a: 1 }`), async Promises, and multi-statement blocks (`return ...`)
-/// all evaluate cleanly without CSP-blocked `new Function`.
+/// `await fn()`, `{ a: 1 }`), async Promises, and multi-statement blocks (both explicit
+/// `return ...` AND trailing expression values like `const x = 1; x + 2`) all evaluate
+/// cleanly without CSP-blocked `new Function`, and syntax errors fail in <1ms.
 #[cfg(feature = "dev-cli")]
 fn build_eval_js_script(id_json: &str, code: &str) -> Result<String, String> {
+    use oxc_ast::ast::{Expression, Statement};
+    use oxc_span::GetSpan;
+
     let trimmed = code.trim();
     let body = if is_valid_js_expression(trimmed) {
         format!("return (\n{trimmed}\n);")
     } else {
         // Validate statement block syntax upfront so JS syntax errors fail in <1ms instead of timing out.
-        let check_wrap = format!("async () => {{\n{trimmed}\n}};");
+        let prefix = "async () => {\n";
+        let check_wrap = format!("{prefix}{trimmed}\n}};");
         let allocator = oxc_allocator::Allocator::default();
         let parsed = oxc_parser::Parser::new(&allocator, &check_wrap, oxc_span::SourceType::mjs()).parse();
-        if let Some(first_err) = parsed.errors.first() {
-            return Err(format!("eval-js syntax error: {}", first_err.message));
+        if parsed.panicked || !parsed.errors.is_empty() {
+            let msg = parsed
+                .errors
+                .first()
+                .map(|e| e.message.to_string())
+                .unwrap_or_else(|| "invalid JavaScript syntax".into());
+            return Err(format!("eval-js syntax error: {msg}"));
         }
-        trimmed.to_string()
+        // Automatically return the trailing expression value in multi-statement blocks
+        // (e.g. `const items = document.querySelectorAll('.row'); items.length`).
+        let mut rewritten = trimmed.to_string();
+        if let Some(Statement::ExpressionStatement(wrap_stmt)) = parsed.program.body.first() {
+            if let Expression::ArrowFunctionExpression(arrow) = &wrap_stmt.expression {
+                if let Some(Statement::ExpressionStatement(last_expr_stmt)) = arrow.body.statements.last() {
+                    let prefix_len = prefix.len();
+                    let stmt_s = (last_expr_stmt.span.start as usize).saturating_sub(prefix_len);
+                    let stmt_e = (last_expr_stmt.span.end as usize).saturating_sub(prefix_len);
+                    let expr_span = last_expr_stmt.expression.span();
+                    let expr_s = (expr_span.start as usize).saturating_sub(prefix_len);
+                    let expr_e = (expr_span.end as usize).saturating_sub(prefix_len);
+                    if stmt_s <= expr_s && expr_e <= stmt_e && stmt_e <= rewritten.len() {
+                        let expr_src = rewritten[expr_s..expr_e].to_string();
+                        rewritten.replace_range(stmt_s..stmt_e, &format!("return (\n{expr_src}\n);"));
+                    }
+                }
+            }
+        }
+        rewritten
     };
     Ok(format!(
         "(async () => {{ try {{ const __raw = await (async () => {{\n{body}\n}})(); let __v = __raw === undefined ? null : __raw; try {{ JSON.stringify(__v); }} catch {{ __v = String(__v); }} window.__pottoInternal?.post({{ type: 'act_result', id: {id_json}, result: {{ ok: true, op: 'eval_js', value: __v }} }}); }} catch (e) {{ window.__pottoInternal?.post({{ type: 'act_result', id: {id_json}, result: {{ ok: false, error: String(e?.message || e) }} }}); }} }})();"
@@ -773,7 +889,7 @@ fn is_valid_js_expression(code: &str) -> bool {
     let wrapped = format!("async () => (\n{code}\n);");
     let allocator = oxc_allocator::Allocator::default();
     let parsed = oxc_parser::Parser::new(&allocator, &wrapped, oxc_span::SourceType::mjs()).parse();
-    parsed.errors.is_empty()
+    !parsed.panicked && parsed.errors.is_empty()
 }
 
 #[cfg(all(test, feature = "dev-cli"))]
@@ -789,5 +905,16 @@ mod eval_js_tests {
         assert!(!is_valid_js_expression("const x = 1; return x + 2;"));
         assert!(!is_valid_js_expression("return document.title;"));
         assert!(!is_valid_js_expression(""));
+    }
+
+    #[test]
+    fn returns_trailing_expression_in_multi_statement_blocks_and_catches_syntax_errors() {
+        let s = build_eval_js_script("\"id1\"", "const a = 2; const b = 3; a + b").unwrap();
+        assert!(s.contains("return (\na + b\n);"), "got: {s}");
+        let explicit = build_eval_js_script("\"id2\"", "const a = 2; return a * 4;").unwrap();
+        assert!(explicit.contains("return a * 4;"), "got: {explicit}");
+        assert!(!explicit.contains("return (\nreturn"), "must not double-wrap return: {explicit}");
+        let err = build_eval_js_script("\"id3\"", "const broken = (() => {").unwrap_err();
+        assert!(err.contains("eval-js syntax error"), "got: {err}");
     }
 }

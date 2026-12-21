@@ -4,7 +4,7 @@ use crate::core::html_inject::{inject_runtime_head_with_entry, synthesize_js_ent
 use crate::core::pak::PakArchive;
 #[cfg(feature = "dev-cli")]
 use crate::core::transpiler::{self, TranspileConfig};
-use crate::host::{app_origin, SharedAppState};
+use crate::host::{app_origin_for_id, SharedAppState};
 use http::{Response, StatusCode};
 use percent_encoding::percent_decode_str;
 use std::borrow::Cow;
@@ -186,7 +186,7 @@ fn serve_app_asset(state: &Arc<RwLock<SharedAppState>>, req_path: &str) -> Respo
         Ok(g) => g,
         Err(_) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned"),
     };
-    let origin = app_origin();
+    let origin = app_origin_for_id(&guard.manifest.id);
     let entry_norm = guard.manifest.entry.trim_start_matches("./").trim_start_matches('/');
     let req_norm = req_path.trim_start_matches('/');
 
@@ -197,7 +197,7 @@ fn serve_app_asset(state: &Arc<RwLock<SharedAppState>>, req_path: &str) -> Respo
             entry_norm,
             guard.manifest.is_js_entry(),
             req_norm,
-            origin,
+            &origin,
             &guard.import_map,
         );
     }
@@ -209,10 +209,11 @@ fn serve_app_asset(state: &Arc<RwLock<SharedAppState>>, req_path: &str) -> Respo
 
     #[cfg(feature = "dev-cli")]
     {
-        let cfg = TranspileConfig::from_manifest(&guard.app_dir, &guard.manifest);
+        let mut cfg = TranspileConfig::from_manifest(&guard.app_dir, &guard.manifest);
+        cfg.import_map = guard.import_map.clone();
         if req_norm.is_empty() || req_norm == entry_norm {
             if guard.manifest.is_js_entry() && req_norm.is_empty() {
-                let html = synthesize_js_entry_html(&guard.manifest.name, entry_norm, origin, &guard.import_map);
+                let html = synthesize_js_entry_html(&guard.manifest.name, entry_norm, &origin, &guard.import_map);
                 return ok_bytes(html.into_bytes(), "text/html; charset=utf-8", false);
             }
             let target = guard.app_dir.join(entry_norm);
@@ -220,7 +221,7 @@ fn serve_app_asset(state: &Arc<RwLock<SharedAppState>>, req_path: &str) -> Respo
                 Ok(raw) if !guard.manifest.is_js_entry() => {
                     let html = inject_runtime_head_with_entry(
                         &raw,
-                        origin,
+                        &origin,
                         &guard.import_map,
                         Some(entry_norm),
                     );
@@ -451,14 +452,27 @@ fn mime_for_path(path: &Path) -> &'static str {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
+        "avif" => "image/avif",
         "gif" => "image/gif",
         "ico" => "image/x-icon",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" | "oga" => "audio/ogg",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
         "wasm" => "application/wasm",
         "woff" => "font/woff",
         "woff2" => "font/woff2",
         "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "eot" => "application/vnd.ms-fontobject",
+        "xml" => "application/xml; charset=utf-8",
         "txt" | "md" | "csv" => "text/plain; charset=utf-8",
         "glb" => "model/gltf-binary",
+        "gltf" => "model/gltf+json",
         _ => "application/octet-stream",
     }
 }

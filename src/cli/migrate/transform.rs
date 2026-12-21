@@ -248,7 +248,15 @@ pub(super) fn analyze_and_transform_script(
                             let new_spec = format!("{eff_spec}.ts");
                             let s = decl.source.span.start as usize;
                             let e = decl.source.span.end as usize;
-                            edits.push((s + 1, e - 1, new_spec));
+                            // Strip ES2025 `with { type: "json" }` (or `assert { type: "json" }`)
+                            // when converting `.json` -> `.json.ts` so browsers don't enforce JSON MIME type.
+                            if let Some(ref wc) = decl.with_clause {
+                                let spec_q = serde_json::to_string(&new_spec)
+                                    .unwrap_or_else(|_| format!("\"{new_spec}\""));
+                                edits.push((s, wc.span.end as usize, spec_q));
+                            } else {
+                                edits.push((s + 1, e - 1, new_spec));
+                            }
                             stats.json_imports_converted += 1;
                             if alias_applied {
                                 stats.aliases_rewritten += 1;
@@ -451,7 +459,7 @@ pub(super) fn audit_css_file(rel: &str, raw: &str, todos: &mut Vec<MigrateTodo>)
                 file: rel.to_string(),
                 line: idx + 1,
                 message: format!("Tailwind build directive `{t}` will not be processed without Node/PostCSS."),
-                hint: "ASK THE USER FIRST: (1, Recommended) Refactor CSS away from Tailwind into native CSS + custom properties; (2) Use BYO dist/ build or attach a custom external precompile plugin (see examples/plugins/potto-plugin-tailwind).".into(),
+                hint: "ASK THE USER FIRST: (1, Recommended) Refactor CSS away from Tailwind into native CSS + custom properties; (2) Or attach an optional external precompile plugin under `[plugins]` in app.toml (reference demo: examples/plugins/potto-plugin-tailwind).".into(),
             });
         } else if t.contains("@import \"tw-animate-css\"") || t.contains("@import 'tw-animate-css'") {
             todos.push(MigrateTodo {

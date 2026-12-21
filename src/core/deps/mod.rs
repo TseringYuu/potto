@@ -48,7 +48,7 @@ pub struct SyncReport {
 
 pub fn compute_deps_digest(manifest: &AppManifest, scan: &AppImportScan) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"potto-deps-v2\n");
+    hasher.update(b"potto-deps-v3\n");
     hasher.update(manifest.effective_registry().as_bytes());
     hasher.update(b"\n");
     for (k, v) in &manifest.deps {
@@ -67,6 +67,13 @@ pub fn compute_deps_digest(manifest: &AppManifest, scan: &AppImportScan) -> Stri
             for n in &usage.named {
                 hasher.update(n.as_bytes());
                 hasher.update(b",");
+            }
+            if !usage.ns_members.is_empty() {
+                hasher.update(b"|ns:");
+                for n in &usage.ns_members {
+                    hasher.update(n.as_bytes());
+                    hasher.update(b",");
+                }
             }
             hasher.update(b"\n");
         }

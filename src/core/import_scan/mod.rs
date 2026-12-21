@@ -7,17 +7,20 @@ pub use cjs_bridge::patch_missing_cjs_named_exports;
 use crate::core::IGNORED_DIRS;
 use anyhow::Result;
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, ImportDeclarationSpecifier, ModuleExportName, Statement};
+use oxc_ast::ast::{
+    Expression, ImportDeclarationSpecifier, ModuleExportName, Statement, StaticMemberExpression,
+};
 use oxc_ast_visit::Visit;
 use oxc_parser::Parser;
 use oxc_span::SourceType;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportUsage {
     pub named: BTreeSet<String>,
+    pub ns_members: BTreeSet<String>,
     pub needs_full: bool,
     pub is_css: bool,
 }
@@ -42,6 +45,36 @@ pub fn scan_app_imports_excluding(app_dir: &Path, raw_dirs: &[String]) -> Result
         return Ok(scan);
     }
     walk_dir(app_dir, app_dir, raw_dirs, &mut scan)?;
+    Ok(scan)
+}
+
+/// Scans ONLY an explicit list of app-relative files (e.g. reachable files from `pack_graph`)
+/// so static audits never flag dead/unreachable files in the repository.
+pub fn scan_specific_files(
+    app_dir: &Path,
+    rel_files: &[String],
+    raw_dirs: &[String],
+) -> Result<AppImportScan> {
+    let mut scan = AppImportScan::default();
+    for rel in rel_files {
+        let path = app_dir.join(rel);
+        if !path.is_file() {
+            continue;
+        }
+        let name_str = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if is_excluded_rel(app_dir, &path, raw_dirs)
+            || name_str.contains(".test.")
+            || name_str.contains(".spec.")
+            || name_str.contains(".stories.")
+            || name_str.ends_with(".d.ts")
+        {
+            continue;
+        }
+        scan_single_file(app_dir, &path, &mut scan);
+    }
     Ok(scan)
 }
 
@@ -83,61 +116,72 @@ fn walk_dir(root: &Path, dir: &Path, raw_dirs: &[String], scan: &mut AppImportSc
             {
                 continue;
             }
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            match ext.as_str() {
-                "js" | "mjs" => {
-                    if let Ok(src) = fs::read_to_string(&path) {
-                        if !scan_script(&src, SourceType::mjs(), scan)
-                            && ext == "js"
-                            && scan_script(&src, SourceType::jsx(), scan)
-                        {
-                            scan.has_jsx = true;
-                        }
-                    }
-                }
-                "ts" | "mts" => {
-                    if let Ok(src) = fs::read_to_string(&path) {
-                        scan_script(&src, SourceType::ts(), scan);
-                    }
-                }
-                "jsx" => {
-                    scan.has_jsx = true;
-                    if let Ok(src) = fs::read_to_string(&path) {
-                        scan_script(&src, SourceType::jsx(), scan);
-                    }
-                }
-                "tsx" => {
-                    scan.has_jsx = true;
-                    if let Ok(src) = fs::read_to_string(&path) {
-                        scan_script(&src, SourceType::tsx(), scan);
-                    }
-                }
-                "html" | "htm" => {
-                    if let Ok(html) = fs::read_to_string(&path) {
-                        for block in extract_html_module_scripts(&html) {
-                            scan_script(&block, SourceType::mjs(), scan);
-                        }
-                    }
-                }
-                "css" => {
-                    if let Ok(css) = fs::read_to_string(&path) {
-                        for (_, _, raw_ref) in extract_css_asset_spans(&css) {
-                            if is_bare_specifier(&raw_ref) && raw_ref.to_ascii_lowercase().ends_with(".css") {
-                                let entry = scan.imports.entry(raw_ref).or_default();
-                                entry.is_css = true;
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
+            scan_single_file(root, &path, scan);
         }
     }
     Ok(())
+}
+
+fn scan_single_file(root: &Path, path: &Path, scan: &mut AppImportScan) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "js" | "mjs" => {
+            if let Ok(src) = fs::read_to_string(path) {
+                if !scan_script(&src, SourceType::mjs(), scan)
+                    && ext == "js"
+                    && scan_script(&src, SourceType::jsx(), scan)
+                {
+                    scan.has_jsx = true;
+                }
+            }
+        }
+        "ts" | "mts" => {
+            if let Ok(src) = fs::read_to_string(path) {
+                scan_script(&src, SourceType::ts(), scan);
+            }
+        }
+        "jsx" => {
+            scan.has_jsx = true;
+            if let Ok(src) = fs::read_to_string(path) {
+                scan_script(&src, SourceType::jsx(), scan);
+            }
+        }
+        "tsx" => {
+            scan.has_jsx = true;
+            if let Ok(src) = fs::read_to_string(path) {
+                scan_script(&src, SourceType::tsx(), scan);
+            }
+        }
+        "html" | "htm" => {
+            if let Ok(html) = fs::read_to_string(path) {
+                for block in extract_html_module_scripts(&html) {
+                    scan_script(&block, SourceType::mjs(), scan);
+                }
+            }
+        }
+        "css" => {
+            if let Ok(css) = fs::read_to_string(path) {
+                let css_dir = path.parent().unwrap_or(root);
+                for (_, _, raw_ref) in extract_css_asset_spans(&css) {
+                    let clean_ref = raw_ref.split(['?', '#']).next().unwrap_or(&raw_ref);
+                    if is_bare_specifier(clean_ref) && clean_ref.to_ascii_lowercase().ends_with(".css") {
+                        // In CSS, `@import url(fonts/clear-sans.css)` and `@import "darcula.css"`
+                        // are valid relative file paths without `./` — skip if they exist on disk.
+                        if css_dir.join(clean_ref).is_file() || root.join(clean_ref).is_file() {
+                            continue;
+                        }
+                        let entry = scan.imports.entry(raw_ref).or_default();
+                        entry.is_css = true;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 pub fn scan_script(source: &str, source_type: SourceType, scan: &mut AppImportScan) -> bool {
@@ -146,6 +190,8 @@ pub fn scan_script(source: &str, source_type: SourceType, scan: &mut AppImportSc
     if !parsed.errors.is_empty() && !source_type.is_jsx() {
         return false;
     }
+
+    let mut ns_local_to_spec: HashMap<String, String> = HashMap::new();
 
     for stmt in &parsed.program.body {
         match stmt {
@@ -178,10 +224,14 @@ pub fn scan_script(source: &str, source_type: SourceType, scan: &mut AppImportSc
                                     any_runtime = true;
                                     entry.named.insert(export_name_str(&named.imported));
                                 }
-                                ImportDeclarationSpecifier::ImportDefaultSpecifier(_)
-                                | ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => {
+                                ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => {
                                     any_runtime = true;
                                     entry.needs_full = true;
+                                }
+                                ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
+                                    any_runtime = true;
+                                    entry.needs_full = true;
+                                    ns_local_to_spec.insert(ns.local.name.to_string(), spec.to_string());
                                 }
                             }
                         }
@@ -221,6 +271,14 @@ pub fn scan_script(source: &str, source_type: SourceType, scan: &mut AppImportSc
         }
     }
 
+    if !ns_local_to_spec.is_empty() {
+        let mut ns_visitor = UserNsMemberCollector {
+            ns_specs: &ns_local_to_spec,
+            imports: &mut scan.imports,
+        };
+        ns_visitor.visit_program(&parsed.program);
+    }
+
     let mut dyn_visitor = DynamicImportVisitor::default();
     dyn_visitor.visit_program(&parsed.program);
     for (_, _, spec) in dyn_visitor.specs {
@@ -234,6 +292,29 @@ pub fn scan_script(source: &str, source_type: SourceType, scan: &mut AppImportSc
         }
     }
     true
+}
+
+struct UserNsMemberCollector<'a> {
+    ns_specs: &'a HashMap<String, String>,
+    imports: &'a mut BTreeMap<String, ImportUsage>,
+}
+
+impl<'a, 'b> Visit<'b> for UserNsMemberCollector<'a> {
+    fn visit_static_member_expression(&mut self, expr: &StaticMemberExpression<'b>) {
+        if let Expression::Identifier(id) = expr.object.without_parentheses() {
+            if let Some(spec) = self.ns_specs.get(id.name.as_str()) {
+                let prop = expr.property.name.as_str();
+                if prop != "default" && prop != "__esModule" && prop != "then" {
+                    self.imports
+                        .entry(spec.clone())
+                        .or_default()
+                        .ns_members
+                        .insert(prop.to_string());
+                }
+            }
+        }
+        oxc_ast_visit::walk::walk_static_member_expression(self, expr);
+    }
 }
 
 /// Extracts all static + nested dynamic JS module specifier spans `(start, end, spec)`
@@ -387,5 +468,39 @@ async function celebrate() {
             BTreeSet::from(["OrbitControls".into()])
         );
         assert!(scan.imports["canvas-confetti"].needs_full);
+    }
+
+    #[test]
+    fn collects_user_namespace_members_and_ignores_local_relative_css_imports() {
+        let code = r#"
+import * as formulajs from "@formulajs/formulajs";
+export const total = formulajs.SUM(1, 2) + formulajs.AVERAGE(3, 5);
+"#;
+        let mut scan = AppImportScan::default();
+        scan_script(code, SourceType::ts(), &mut scan);
+        assert!(scan.imports["@formulajs/formulajs"].needs_full);
+        assert_eq!(
+            scan.imports["@formulajs/formulajs"].ns_members,
+            BTreeSet::from(["AVERAGE".into(), "SUM".into()])
+        );
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("potto-css-rel-scan-{nanos}"));
+        fs::create_dir_all(dir.join("style/fonts")).unwrap();
+        fs::write(dir.join("style/fonts/clear-sans.css"), "@font-face{}\n").unwrap();
+        fs::write(dir.join("style/darcula.css"), ".cm {}\n").unwrap();
+        fs::write(
+            dir.join("style/main.css"),
+            "@import url(fonts/clear-sans.css);\n@import \"darcula.css\";\n@import \"katex/dist/katex.min.css\";\n",
+        )
+        .unwrap();
+        let app_scan = scan_app_imports(&dir).unwrap();
+        assert!(!app_scan.imports.contains_key("fonts/clear-sans.css"));
+        assert!(!app_scan.imports.contains_key("darcula.css"));
+        assert!(app_scan.imports.contains_key("katex/dist/katex.min.css"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -20,7 +20,10 @@ const WEB_BRIDGE_JS: &str = include_str!("../../runtime-js/web_bridge.js");
 pub fn pack_web(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> Result<Value> {
     let started = Instant::now();
     let (lock_opt, _) = deps::ensure_synced(app_dir, manifest, false)?;
-    let cfg = TranspileConfig::from_manifest(app_dir, manifest);
+    let mut cfg = TranspileConfig::from_manifest(app_dir, manifest);
+    if let Some(ref lock) = lock_opt {
+        cfg.import_map = lock.imports.clone();
+    }
 
     let folder = slugify_web_folder(&manifest.name);
     let out_dir = opts.out_dir.join(format!("{folder}-web"));
@@ -31,7 +34,8 @@ pub fn pack_web(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> R
 
     let mut exported = 0usize;
     let mut ts_rewrites: Vec<(String, String)> = Vec::new();
-    let reachable = pack_graph::collect_reachable_files(app_dir, manifest)?;
+    let reach = pack_graph::collect_reachable_files_with_warnings(app_dir, manifest)?;
+    let reachable = reach.files;
     export_reachable_files(app_dir, &out_dir, manifest, &cfg, &reachable, &mut exported, &mut ts_rewrites)?;
 
     // Copy mirrored offline packages into `__pkg__/`
@@ -99,12 +103,12 @@ pub fn pack_web(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> R
     let rel_html = make_html_paths_relative(&index_html, &web_entry);
     fs::write(out_dir.join("index.html"), rel_html)?;
 
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = reach.warnings;
     if !manifest.permissions.exec.is_empty() {
-        warnings.push("app.toml declares [permissions].exec (unavailable in browser web builds)");
+        warnings.push("app.toml declares [permissions].exec (unavailable in browser web builds)".into());
     }
     if manifest.permissions.db {
-        warnings.push("app.toml declares [permissions].db (SQLite is desktop-only; check potto.env === 'web' for browser fallback)");
+        warnings.push("app.toml declares [permissions].db (SQLite is desktop-only; check potto.env === 'web' for browser fallback)".into());
     }
 
     Ok(json!({
@@ -311,15 +315,15 @@ fn walk_and_finalize_js(
             Some("js") | Some("mjs")
         ) {
             let raw = fs::read_to_string(&path)?;
-            let mut updated = rewrite_js_module_specifiers_ast(&raw, ts_rewrites);
+            let rel = path.strip_prefix(out_root).unwrap_or(Path::new(""));
+            let depth = rel.components().count().saturating_sub(1);
+            let up = if depth == 0 {
+                "./".to_string()
+            } else {
+                "../".repeat(depth)
+            };
+            let mut updated = rewrite_js_module_specifiers_ast(&raw, &up, ts_rewrites);
             if updated.contains("/__potto__/css?href=") {
-                let rel = path.strip_prefix(out_root).unwrap_or(Path::new(""));
-                let depth = rel.components().count().saturating_sub(1);
-                let up = if depth == 0 {
-                    "./".to_string()
-                } else {
-                    "../".repeat(depth)
-                };
                 updated = materialize_css_imports(
                     &updated,
                     &up,
@@ -430,14 +434,23 @@ fn rewrite_script_ext(path: &str) -> String {
     path.to_string()
 }
 
-/// AST-safe rewrite of relative TS/TSX/JSX/MTS import specifiers to `.js` in exported static Web JS.
-fn rewrite_js_module_specifiers_ast(js: &str, _ts_rewrites: &[(String, String)]) -> String {
-    let spans = import_scan::extract_all_js_specifiers(js);
-    if spans.is_empty() {
-        return js.to_string();
-    }
+/// AST-safe rewrite of:
+/// 1. Relative TS/TSX/JSX/MTS import specifiers -> `.js`
+/// 2. Root-relative `/__pkg__/<file>` specifiers -> `{up_prefix}__pkg__/<file>` (subpath & Worker safe)
+/// 3. `new URL("./worker.ts", import.meta.url)` and `new Worker("./worker.ts", ...)` -> `.js`
+fn rewrite_js_module_specifiers_ast(
+    js: &str,
+    up_prefix: &str,
+    _ts_rewrites: &[(String, String)],
+) -> String {
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    for (start, end, spec) in spans {
+    for (start, end, spec) in import_scan::extract_all_js_specifiers(js) {
+        if let Some(pkg_rest) = spec.strip_prefix("/__pkg__/") {
+            if end > start + 2 && end <= js.len() {
+                edits.push((start + 1, end - 1, format!("{up_prefix}__pkg__/{pkg_rest}")));
+            }
+            continue;
+        }
         if !(spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/')) {
             continue;
         }
@@ -450,15 +463,73 @@ fn rewrite_js_module_specifiers_ast(js: &str, _ts_rewrites: &[(String, String)])
             edits.push((start + 1, end - 1, format!("{rewritten}{qs}")));
         }
     }
+
+    // Also rewrite `new URL("./worker.ts", import.meta.url)` / `new Worker("./worker.ts", ...)`
+    for (start, end, spec) in extract_worker_url_script_spans(js) {
+        let (clean, qs) = match spec.find(['?', '#']) {
+            Some(i) => (&spec[..i], &spec[i..]),
+            None => (spec.as_str(), ""),
+        };
+        let rewritten = rewrite_script_ext(clean);
+        if rewritten != clean && end > start + 2 && end <= js.len() {
+            edits.push((start + 1, end - 1, format!("{rewritten}{qs}")));
+        }
+    }
+
     if edits.is_empty() {
         return js.to_string();
     }
     edits.sort_by_key(|a| std::cmp::Reverse(a.0));
+    edits.dedup_by_key(|a| (a.0, a.1));
     let mut out = js.to_string();
     for (s, e, rep) in edits {
         out.replace_range(s..e, &rep);
     }
     out
+}
+
+fn extract_worker_url_script_spans(js: &str) -> Vec<(usize, usize, String)> {
+    use oxc_allocator::Allocator;
+    use oxc_ast::ast::{Argument, Expression, NewExpression};
+    use oxc_ast_visit::Visit;
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    if !js.contains("URL(") && !js.contains("Worker(") {
+        return Vec::new();
+    }
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, js, SourceType::mjs()).parse();
+    let mut spans = Vec::new();
+
+    struct UrlVisitor<'a> {
+        spans: &'a mut Vec<(usize, usize, String)>,
+    }
+    impl<'a, 'b> Visit<'b> for UrlVisitor<'a> {
+        fn visit_new_expression(&mut self, expr: &NewExpression<'b>) {
+            let callee_name = match &expr.callee {
+                Expression::Identifier(id) => Some(id.name.as_str()),
+                _ => None,
+            };
+            if matches!(callee_name, Some("URL" | "Worker" | "SharedWorker")) {
+                if let Some(Argument::StringLiteral(lit)) = expr.arguments.first() {
+                    let s = lit.value.as_str();
+                    if s.starts_with("./") || s.starts_with("../") || s.starts_with('/') {
+                        self.spans.push((
+                            lit.span.start as usize,
+                            lit.span.end as usize,
+                            s.to_string(),
+                        ));
+                    }
+                }
+            }
+            oxc_ast_visit::walk::walk_new_expression(self, expr);
+        }
+    }
+
+    let mut v = UrlVisitor { spans: &mut spans };
+    v.visit_program(&parsed.program);
+    spans
 }
 
 fn rewrite_specifiers(text: &str, rewrites: &[(String, String)]) -> String {
@@ -507,5 +578,17 @@ mod tests {
         let bridge = fs::read_to_string(web_dir.join("__potto__/bridge.js")).unwrap();
         assert!(bridge.contains("env: \"web\""));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewrites_worker_new_url_ts_and_subpath_pkg_imports_for_web() {
+        let js = r#"
+import { opt } from "/__pkg__/aaa-svgo.mjs";
+const w = new Worker(new URL("./workers/calc.ts", import.meta.url), { type: "module" });
+console.log(opt, w);
+"#;
+        let out = rewrite_js_module_specifiers_ast(js, "../", &[]);
+        assert!(out.contains("\"../__pkg__/aaa-svgo.mjs\""), "got: {out}");
+        assert!(out.contains("new URL(\"./workers/calc.js\", import.meta.url)"), "got: {out}");
     }
 }

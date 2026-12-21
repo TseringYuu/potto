@@ -49,7 +49,7 @@ If `potto migrate` reports `"tailwind_detected": true` (`TAILWIND_BUILD_PLUGIN` 
 **STOP and ask the user BEFORE rewriting or compiling Tailwind styles** (unless the user already specified their preference in the prompt):
 
 1. **(Recommended) Refactor CSS away from Tailwind**: Replace Tailwind utility classes and `@import "tailwindcss"` / `@tailwind` directives with clean, self-contained native CSS + CSS custom properties (`--var`). Results in a pure zero-toolchain `potto` app with no extra CSS compiler.
-2. **Use an external precompile plugin or BYO `dist/` build (if the user declines CSS refactoring)**: Potto ships no official Tailwind/Sass/Vue plugins; users or agents can attach any custom plugin implementing `--plugin-manifest` / `--plugin-run` (see `examples/plugins/potto-plugin-tailwind` for a standalone reference demo) via `potto plugin install <path> --save`, or build ahead-of-time via BYO `dist/`.
+2. **Attach an optional external precompile plugin (if the user declines CSS refactoring)**: Potto ships no official Tailwind/Sass/Vue plugins; users or agents can attach any custom plugin implementing `--plugin-manifest` / `--plugin-run` (see `examples/plugins/potto-plugin-tailwind` for a standalone reference demo) via `potto plugin install <path> --save`.
 
 ---
 
@@ -60,9 +60,9 @@ Inspect `todos[]`, `sync_error`, and `syntax_diagnostics` in the JSON output and
 | `todo.kind` | How to Migrate Cleanly |
 | :--- | :--- |
 | `CSS_MODULE` | Rename `Foo.module.css` → `Foo.css`, namespace class names (e.g. `.foo-card`), replace `import styles from "./Foo.module.css"` with side-effect `import "./Foo.css"`, and replace `styles.card` with `"foo-card"`. |
-| `TAILWIND_BUILD_PLUGIN` / `TAILWIND_DIRECTIVE` | **Ask the user first (Step 1.5)**: (1, Recommended) Refactor utility classes into native CSS + custom properties; (2) Otherwise use BYO `dist/` or an external plugin (`examples/plugins/potto-plugin-tailwind`). |
-| `PREPROCESSOR_CSS` | Convert `.scss`/`.less` files into modern native `.css` (WKWebView & Chromium natively support CSS nesting `&` and `--var`), or attach an external precompiler plugin / BYO `dist/`. |
-| `VUE_SFC` | Rewrite components using standard ESM/TSX or Vue 3 `h()` render functions, or attach an external precompiler plugin / BYO `dist/`. |
+| `TAILWIND_BUILD_PLUGIN` / `TAILWIND_DIRECTIVE` | **Ask the user first (Step 1.5)**: (1, Recommended) Refactor utility classes into native CSS + custom properties; (2) Otherwise attach an optional external `[plugins]` precompiler (`examples/plugins/potto-plugin-tailwind`). |
+| `PREPROCESSOR_CSS` | Convert `.scss`/`.less` files into modern native `.css` (WKWebView & Chromium natively support CSS nesting `&` and `--var`), or attach an optional external precompiler plugin. |
+| `VUE_SFC` | Rewrite components using standard ESM/TSX or Vue 3 `h()` render functions, or attach an optional external precompiler plugin. |
 | `VITE_QUERY_IMPORT` | `?raw` → export the string from a `.ts` file (or `await fetch(new URL("./f", import.meta.url)).then(r => r.text())`); `?url` → `new URL("./asset", import.meta.url).href`; `?react` SVG → small inline TSX `<svg>` component. |
 | `BROWSER_ROUTER` / `ROUTER_MODE` | Replace `BrowserRouter` with `HashRouter` from `react-router-dom` so routes work cleanly on `potto://localhost` and static Web subpaths without server rewrites. |
 | `VITE_GLOB` | Replace `import.meta.glob(...)` with explicit static `import` statements or a small index barrel file. |

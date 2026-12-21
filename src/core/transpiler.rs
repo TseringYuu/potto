@@ -1,6 +1,6 @@
 use crate::core::import_scan;
 use oxc_allocator::Allocator;
-use oxc_ast::ast::Statement;
+use oxc_ast::ast::{ImportDeclarationSpecifier, Statement};
 use oxc_codegen::Codegen;
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
@@ -8,16 +8,24 @@ use oxc_span::SourceType;
 use oxc_transformer::{JsxRuntime, TransformOptions, Transformer};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::core::IGNORED_DIRS;
+
+const STATIC_ASSET_IMPORT_EXTS: &[&str] = &[
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif", ".bmp",
+    ".webm", ".mp4", ".m4v", ".mp3", ".wav", ".ogg", ".oga", ".flac", ".m4a", ".aac",
+    ".woff2", ".woff", ".ttf", ".otf", ".eot", ".wasm", ".glb", ".gltf",
+];
 
 #[derive(Debug, Clone, Default)]
 pub struct TranspileConfig {
     pub jsx_import_source: Option<String>,
     pub app_dir: Option<PathBuf>,
     pub raw_dirs: Vec<String>,
+    pub import_map: BTreeMap<String, String>,
 }
 
 impl TranspileConfig {
@@ -26,6 +34,7 @@ impl TranspileConfig {
             jsx_import_source: manifest.effective_jsx_import_source(),
             app_dir: Some(app_dir.to_path_buf()),
             raw_dirs: manifest.build.raw_dirs.clone(),
+            import_map: BTreeMap::new(),
         }
     }
 }
@@ -115,13 +124,116 @@ pub fn transpile_source(
     };
 
     // Rewrite relative imports (extensionless, directory index, or external plugin siblings),
-    // then rewrite `.css` side-effect imports to `/__potto__/css?href=...`.
+    // lower static asset default imports (`import logo from "./logo.png"`),
+    // rewrite `.css` side-effect imports to `/__potto__/css?href=...`,
+    // and rewrite bare npm specifiers via `import_map` so Dedicated Module Web Workers work too.
     let after_rel = if let Some(ref app_dir) = cfg.app_dir {
         rewrite_extensionless_relative_imports(app_dir, rel_path, &js_code)
     } else {
         js_code
     };
-    Ok(rewrite_css_imports(rel_path, &after_rel))
+    let after_assets = rewrite_static_asset_imports(&after_rel);
+    let after_css = rewrite_css_imports(rel_path, &after_assets);
+    if cfg.import_map.is_empty() {
+        Ok(after_css)
+    } else {
+        Ok(rewrite_bare_specifiers_from_import_map(&after_css, &cfg.import_map))
+    }
+}
+
+/// Rewrites Vite/ESM static asset default imports (`import logo from "./logo.png"`) into
+/// browser-native `const logo = new URL("./logo.png", import.meta.url).href;`.
+fn rewrite_static_asset_imports(js_code: &str) -> String {
+    if !js_code.contains("import") {
+        return js_code.to_string();
+    }
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, js_code, SourceType::mjs()).parse();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+
+    for stmt in &parsed.program.body {
+        if let Statement::ImportDeclaration(decl) = stmt {
+            let spec = decl.source.value.as_str();
+            if !(spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/')) {
+                continue;
+            }
+            let clean_lower = spec
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(spec)
+                .to_ascii_lowercase();
+            if !STATIC_ASSET_IMPORT_EXTS.iter().any(|ext| clean_lower.ends_with(ext)) {
+                continue;
+            }
+            if let Some(specs) = &decl.specifiers {
+                if specs.len() == 1 {
+                    if let ImportDeclarationSpecifier::ImportDefaultSpecifier(def_spec) = &specs[0] {
+                        let local = def_spec.local.name.as_str();
+                        let spec_q = serde_json::to_string(spec).unwrap_or_else(|_| format!("\"{spec}\""));
+                        let repl = format!("const {local} = new URL({spec_q}, import.meta.url).href;");
+                        let start = decl.span.start as usize;
+                        let end = decl.span.end as usize;
+                        if end <= js_code.len() && start < end {
+                            edits.push((start, end, repl));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if edits.is_empty() {
+        return js_code.to_string();
+    }
+    edits.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut out = js_code.to_string();
+    for (s, e, rep) in edits {
+        out.replace_range(s..e, &rep);
+    }
+    out
+}
+
+/// Rewrites bare JS specifiers present in `potto.lock`'s import map (e.g. `"svgo"` ->
+/// `"/__pkg__/abc-svgo.mjs"`) so Dedicated Module Web Workers (which do not inherit document
+/// `<script type="importmap">`) resolve npm dependencies seamlessly alongside the main thread.
+fn rewrite_bare_specifiers_from_import_map(
+    js_code: &str,
+    import_map: &BTreeMap<String, String>,
+) -> String {
+    let spans = import_scan::extract_all_js_specifiers(js_code);
+    if spans.is_empty() {
+        return js_code.to_string();
+    }
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for (start, end, spec) in spans {
+        if !import_scan::is_bare_specifier(&spec) {
+            continue;
+        }
+        let mapped = import_map.get(&spec).cloned().or_else(|| {
+            import_map
+                .iter()
+                .filter(|(k, _)| k.ends_with('/') && spec.starts_with(k.as_str()))
+                .max_by_key(|(k, _)| k.len())
+                .map(|(k, v)| format!("{v}{}", &spec[k.len()..]))
+        });
+        if let Some(target) = mapped {
+            if target.to_ascii_lowercase().ends_with(".css") {
+                continue;
+            }
+            if end > start + 2 && end <= js_code.len() {
+                edits.push((start + 1, end - 1, target));
+            }
+        }
+    }
+    if edits.is_empty() {
+        return js_code.to_string();
+    }
+    edits.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut out = js_code.to_string();
+    for (s, e, rep) in edits {
+        out.replace_range(s..e, &rep);
+    }
+    out
 }
 
 /// Resolves extensionless relative TS/TSX/JS/JSX imports (`import App from "./App"`,
@@ -614,5 +726,34 @@ console.log(selfVal, parentVal, key);
         let js = transpile_source(Path::new("src/Badge.js"), src, &TranspileConfig::default()).unwrap();
         assert!(js.contains("jsx(") || js.contains("_jsx("), "expected JSX lowered: {js}");
         assert!(js.contains("react/jsx-runtime"), "expected automatic JSX runtime: {js}");
+    }
+
+    #[test]
+    fn lowers_static_asset_default_imports_and_rewrites_worker_bare_specifiers() {
+        let src = r#"
+import logo from "./assets/logo.png";
+import ping from "../sfx/ping.mp3";
+import { optimize } from "svgo";
+console.log(logo, ping, optimize);
+"#;
+        let mut imap = BTreeMap::new();
+        imap.insert("svgo".into(), "/__pkg__/abc123-svgo.mjs".into());
+        let cfg = TranspileConfig {
+            import_map: imap,
+            ..Default::default()
+        };
+        let js = transpile_source(Path::new("src/worker.ts"), src, &cfg).unwrap();
+        assert!(
+            js.contains("const logo = new URL(\"./assets/logo.png\", import.meta.url).href;"),
+            "got: {js}"
+        );
+        assert!(
+            js.contains("const ping = new URL(\"../sfx/ping.mp3\", import.meta.url).href;"),
+            "got: {js}"
+        );
+        assert!(
+            js.contains("\"/__pkg__/abc123-svgo.mjs\""),
+            "expected worker bare specifier rewrite: {js}"
+        );
     }
 }

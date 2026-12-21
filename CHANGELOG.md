@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.7.0] - 2026-12-22
+
+Pure zero-Node core hardening driven by a 20-repository blind migration stress test (~313k combined GitHub stars). Ships strictly two binaries (`potto` + `potto-runtime` at **1.27 MiB**, zero official compiler plugins).
+
+### Hardened — Pure Zero-Node Core Runtime & Host (`potto-runtime` stays ≤ `1.5 MiB`)
+- **Per-app origin isolation (`host/mod.rs`, `protocol.rs`, `window.rs`)**: isolates every app under `potto://<sanitized-app-id>/` (macOS/Linux) and `https://potto.<sanitized-app-id>.localhost/` (Windows) so `localStorage`, `IndexedDB`, and `CacheStorage` never leak across apps.
+- **Clean hot reload (`window.rs`)**: reloads via `window.location.reload()` without injecting `?__potto_reload=N` query strings, preserving `HashRouter` URLs (`#/route?tab=1`) and `location.search`.
+- **Media MIME types & deduplicated CSP (`protocol.rs`, `serve.rs`, `html_inject.rs`)**: adds audio/video/font/3D MIME types (`.mp3`, `.wav`, `.ogg`, `.flac`, `.m4a`, `.mp4`, `.webm`, `.avif`, `.otf`, `.eot`, `.gltf`), adds `data: blob:` to `style-src` and `font-src`, and strips preexisting `<meta http-equiv="Content-Security-Policy">` tags before injecting Potto's unified CSP.
+- **Dedicated Module Web Worker ESM & static asset imports (`transpiler.rs`, `pak.rs`, `pack/web.rs`)**: lowers `import asset from "./foo.{png,svg,mp3,woff2,...}"` to `new URL(..., import.meta.url).href`, rewrites bare npm specifiers via `import_map` so Module Web Workers work without document importmaps, and rewrites `new URL("./w.ts", import.meta.url)` -> `.js` in static Web exports.
+- **Reachability pack graph (`pack_graph.rs`)**: packs explicitly referenced `dist/` files without sweeping unreferenced `dist/` bundles, traces inline `<style>` `url(...)` inside HTML, probes bare relative asset literals (`'LDR_LLL1_0.png'`, `'music.mp3'`) when present on disk, and emits warnings for non-literal dynamic `import(...)`.
+- **`potto sync` mirror & CJS bridge (`mirror.rs`, `cjs_bridge.rs`, `import_scan/mod.rs`)**: auto-wraps bare JS-imported CSS npm packages into `.css.mjs` shims, strips `/* esm.sh ... */` banners before fixpoint SHA-256 module dedup, auto-pins same-`@scope/*` & peer families (`@react-three/fiber`, `prosemirror-*`, `markdown-it`, etc.), resolves bare transitive subpaths, supports `npm:real-pkg@ver` aliases in `[deps]`, marks implicit `react-dom/client` / `react/jsx-runtime` as fallback roots for React 16/17, strips invalid `export { default } from "..."` stubs, and bridges user-code `import * as ns` member accesses.
+- **`potto act` / `inspect` / `verify` / static audit (`inspect.js`, `bridge.js`, `window.rs`, `cli/mod.rs`, `verify/*`)**: populates WebKit-safe `keyCode`/`which` and submits `<form>` on `Enter`; supports SVG fallback & `--at x,y` coordinate clicks; accepts `set` alias and fires `keyup` on `type`/`set`; returns trailing expressions and fast-fails syntax errors in `eval-js`; queues cold-start `inspect`/`act` until `boot_ready`; waits 2× rAF before verify screenshots; settles finite headless WAAPI animations; formats `Event` rejections cleanly; scans all nested/ShadowRoot canvases; respects ancestor `overflow-x: hidden/clip`; excludes verify's own screenshot from stale-verdict hashes; fixes relative CSS `@import`, `new onnx.Function(...)`, unguarded `module.exports`, reachable-only `deps.unlocked_import`, and clean `--json` exit behavior.
+- **`potto migrate` scaffold (`cli/migrate/*`)**: supports static HTML repos without `package.json`, skips `docs/` only at repo root, suppresses `NODE_ONLY_DEP` errors for `devDependencies`, parses exact versions from `yarn.lock` and `pnpm-lock.yaml`, strips ES2025 `with { type: "json" }` on `.json.ts` conversion, decodes HTML entities in `<title>`, and resolves `tsconfig` `references` + `electron.vite.config.*` aliases.
+
+---
+
 ## [0.6.0] - 2026-12-21
 
 Decentralized zero-Node `potto plugin` ecosystem (`tailwind`, `sass`, `vue`) plus 10 converging runtime/mirror/migrator fixes driven by Wave-2 blind migration stress testing across 5 major repositories (~310k+ combined stars: `excalidraw`, `memos`, `jsoncrack`, `chatbox`, `yaak`). `potto-runtime` stays **1.3 MB** (`0 B` added by plugins).

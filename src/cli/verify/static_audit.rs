@@ -2,6 +2,7 @@ use crate::cli::verify::spec::{Finding, Severity, VerifyProfile};
 use crate::core::deps::{self, PKG_SUBDIR};
 use crate::core::import_scan;
 use crate::core::manifest::{AppManifest, ClipboardPermission};
+use crate::core::pack_graph;
 use crate::core::transpiler::{self, TranspileConfig};
 use crate::core::IGNORED_DIRS;
 use anyhow::Result;
@@ -140,8 +141,14 @@ pub fn run_static_audit(
         }
     }
 
-    // 4. Bare ESM specifier completeness proof (`deps.unlocked_import`)
-    let import_scan = import_scan::scan_app_imports_excluding(app_dir, &manifest.build.raw_dirs)?;
+    // 4. Bare ESM specifier completeness proof (`deps.unlocked_import`),
+    //    scoped to reachable app files so unreferenced Electron/Node scripts never cause noise.
+    let reachable_files = pack_graph::collect_reachable_files(app_dir, manifest).unwrap_or_default();
+    let import_scan = if !reachable_files.is_empty() {
+        import_scan::scan_specific_files(app_dir, &reachable_files, &manifest.build.raw_dirs)?
+    } else {
+        import_scan::scan_app_imports_excluding(app_dir, &manifest.build.raw_dirs)?
+    };
     let lock_imports: BTreeSet<String> = deps::load_lock(app_dir)
         .map(|l| l.imports.keys().cloned().collect())
         .unwrap_or_default();
@@ -222,7 +229,7 @@ fn audit_script_ast(
                             message: format!(
                                 "Unsupported bundler-only module import '{spec}' cannot execute in potto's zero-Node WebView"
                             ),
-                            hint: Some("Use standard ESM/TSX, build ahead-of-time via BYO dist/, or attach an external precompile plugin under `[plugins]` in app.toml.".into()),
+                            hint: Some("Use standard ESM/TSX or attach an external precompile plugin under `[plugins]` in app.toml.".into()),
                         });
                     }
                     if spec == "potto:sys" {
@@ -262,7 +269,7 @@ fn audit_script_ast(
                                     selector: Some(spec.to_string()),
                                     viewport: None,
                                     message: format!("Unsupported bundler-only re-export '{spec}' cannot execute in potto's zero-Node WebView"),
-                                    hint: Some("Replace bundler-only re-exports with standard ESM, BYO dist/, or an external `[plugins]` precompiler.".into()),
+                                    hint: Some("Replace bundler-only re-exports with standard ESM or an external `[plugins]` precompiler.".into()),
                                 });
                             }
                         }
@@ -284,7 +291,7 @@ fn audit_script_ast(
                                 selector: Some(spec.to_string()),
                                 viewport: None,
                                 message: format!("Unsupported bundler-only re-export '{spec}' cannot execute in potto's zero-Node WebView"),
-                                hint: Some("Replace bundler-only re-exports with standard ESM, BYO dist/, or an external `[plugins]` precompiler.".into()),
+                                hint: Some("Replace bundler-only re-exports with standard ESM or an external `[plugins]` precompiler.".into()),
                             });
                         }
                     }
@@ -294,12 +301,15 @@ fn audit_script_ast(
         }
     }
 
+    let has_umd_module_guard = source.contains("typeof module");
     let mut visitor = StaticAstVisitor {
         rel_file,
         source,
         manifest,
         severity,
         vendor_only_eval,
+        has_umd_module_guard,
+        reported_cjs: false,
         root_aliases,
         ns_aliases,
         reported_vendor_eval: false,
@@ -314,6 +324,8 @@ struct StaticAstVisitor<'s> {
     manifest: &'s AppManifest,
     severity: Severity,
     vendor_only_eval: bool,
+    has_umd_module_guard: bool,
+    reported_cjs: bool,
     root_aliases: BTreeSet<String>,
     ns_aliases: BTreeMap<String, String>,
     reported_vendor_eval: bool,
@@ -408,6 +420,30 @@ impl<'s> StaticAstVisitor<'s> {
 }
 
 impl<'a, 's> Visit<'a> for StaticAstVisitor<'s> {
+    fn visit_static_member_expression(&mut self, expr: &oxc_ast::ast::StaticMemberExpression<'a>) {
+        if !self.vendor_only_eval && !self.has_umd_module_guard && !self.reported_cjs {
+            if let Expression::Identifier(obj) = &expr.object {
+                if obj.name.as_str() == "module" && expr.property.name.as_str() == "exports" {
+                    self.reported_cjs = true;
+                    let (line, col) = line_col(self.source, expr.span.start as usize);
+                    self.findings.push(Finding {
+                        rule: "esm.commonjs_syntax".into(),
+                        severity: self.severity,
+                        layer: "static".into(),
+                        file: Some(self.rel_file.to_string()),
+                        line: Some(line),
+                        col: Some(col),
+                        selector: Some("module.exports".into()),
+                        viewport: None,
+                        message: "Unguarded CommonJS `module.exports` detected in browser ESM script".into(),
+                        hint: Some("Convert to standard ES `export default` / `export { ... }` (or guard UMD wrappers with `typeof module !== \"undefined\"`).".into()),
+                    });
+                }
+            }
+        }
+        oxc_ast_visit::walk::walk_static_member_expression(self, expr);
+    }
+
     fn visit_new_expression(&mut self, expr: &NewExpression<'a>) {
         if let Expression::Identifier(id) = &expr.callee {
             if id.name.as_str() == "Function" {
@@ -417,7 +453,14 @@ impl<'a, 's> Visit<'a> for StaticAstVisitor<'s> {
             expr.callee.as_member_expression()
         {
             if mem.property.name.as_str() == "Function" {
-                self.push_eval_finding(expr.span.start as usize, "new *.Function(...)");
+                if let Expression::Identifier(obj) = &mem.object {
+                    if matches!(obj.name.as_str(), "window" | "globalThis" | "self") {
+                        self.push_eval_finding(
+                            expr.span.start as usize,
+                            &format!("new {}.Function(...)", obj.name),
+                        );
+                    }
+                }
             }
         }
         oxc_ast_visit::walk::walk_new_expression(self, expr);
@@ -720,6 +763,49 @@ await fs.writeText("./out.txt", String(fn()));
             .filter(|f| f.rule == "deps.unsupported_bundler_module" && f.severity == Severity::Blocker)
             .collect();
         assert_eq!(blockers.len(), 2, "expected 2 blockers, got: {:?}", res.findings);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ignores_domain_function_constructors_detects_cjs_and_scopes_unlocked_imports_to_reachable() {
+        let dir = temp_app("v07-static");
+        fs::create_dir_all(dir.join("src/main")).unwrap();
+        fs::write(
+            dir.join("app.toml"),
+            "id = \"dev.potto.s7\"\nname = \"S7\"\nentry = \"index.html\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("index.html"), "<script type=\"module\" src=\"./src/app.js\"></script>").unwrap();
+        fs::write(
+            dir.join("src/app.js"),
+            "const onnx = { Function: class {} };\nconst fnObj = new onnx.Function();\nmodule.exports = fnObj;\n",
+        )
+        .unwrap();
+        // Unreachable Electron main file importing an undeclared package must NOT trigger deps.unlocked_import
+        fs::write(
+            dir.join("src/main/electron-only.js"),
+            "import updater from 'electron-updater';\nconsole.log(updater);\n",
+        )
+        .unwrap();
+
+        let manifest = AppManifest::load_from_dir(&dir).unwrap();
+        let res = run_static_audit(&dir, &manifest, VerifyProfile::Standard).unwrap();
+        assert!(
+            !res.findings.iter().any(|f| f.rule == "csp.no_dynamic_eval"),
+            "new onnx.Function() must not trigger csp.no_dynamic_eval: {:?}",
+            res.findings
+        );
+        assert!(
+            res.findings.iter().any(|f| f.rule == "esm.commonjs_syntax" && f.severity == Severity::Blocker),
+            "expected esm.commonjs_syntax finding: {:?}",
+            res.findings
+        );
+        assert!(
+            !res.findings.iter().any(|f| f.rule == "deps.unlocked_import"),
+            "unreachable file must not trigger deps.unlocked_import: {:?}",
+            res.findings
+        );
 
         let _ = fs::remove_dir_all(dir);
     }

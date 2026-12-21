@@ -8,7 +8,6 @@
 //! `scripts/`, unused modules) are never bundled into `.app`/`.exe`/Web artifacts.
 
 use crate::core::manifest::AppManifest;
-use crate::core::IGNORED_DIRS;
 use anyhow::Result;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -21,6 +20,29 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path};
 
+/// Directories always excluded from packing even if reached.
+/// Note: `"dist"` is intentionally NOT here so apps referencing prebuilt vendor files in `dist/`
+/// (via `index.html`, `[build].include`, or `raw_dirs`) pack cleanly while unreferenced `dist/`
+/// artifacts are never swept by reachability traversal.
+const PACK_HARD_EXCLUDED_DIRS: &[&str] = &[
+    ".potto",
+    ".git",
+    "target",
+    "node_modules",
+    "screenshots",
+    "tests",
+    "__tests__",
+    "exports",
+];
+
+const BARE_ASSET_LITERAL_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "avif", "bmp",
+    "mp3", "wav", "ogg", "oga", "flac", "m4a", "aac", "mp4", "m4v", "webm",
+    "woff", "woff2", "ttf", "otf", "eot",
+    "wasm", "glb", "gltf", "bin", "json", "csv", "xml",
+    "glsl", "vert", "frag", "obj", "mtl", "hdr", "exr", "ktx2", "dds", "pdf", "txt", "md",
+];
+
 const EXCLUDED_BASENAMES: &[&str] = &[
     ".DS_Store",
     "potto.verify.toml",
@@ -29,10 +51,26 @@ const EXCLUDED_BASENAMES: &[&str] = &[
     "potto.lock",
 ];
 
+#[derive(Debug, Clone, Default)]
+pub struct ReachabilityReport {
+    pub files: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
 /// Returns sorted app-relative POSIX paths of every file transitively required by the app.
 pub fn collect_reachable_files(app_dir: &Path, manifest: &AppManifest) -> Result<Vec<String>> {
+    Ok(collect_reachable_files_with_warnings(app_dir, manifest)?.files)
+}
+
+/// Traces all transitively reachable files and reports warnings for non-literal dynamic `import(...)`.
+pub fn collect_reachable_files_with_warnings(
+    app_dir: &Path,
+    manifest: &AppManifest,
+) -> Result<ReachabilityReport> {
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut warned_files: BTreeSet<String> = BTreeSet::new();
 
     let enqueue = |rel: String, visited: &mut BTreeSet<String>, queue: &mut VecDeque<String>| {
         if visited.insert(rel.clone()) {
@@ -102,11 +140,29 @@ pub fn collect_reachable_files(app_dir: &Path, manifest: &AppManifest) -> Result
                             enqueue(target, &mut visited, &mut queue);
                         }
                     }
+                    for style_block in extract_html_inline_styles(&html) {
+                        for candidate in extract_css_refs(&style_block) {
+                            if let Some(target) = resolve_asset_candidate(app_dir, Path::new(&rel), &candidate, false) {
+                                enqueue(target, &mut visited, &mut queue);
+                            }
+                        }
+                    }
                     for block in extract_html_inline_scripts(&html) {
-                        for candidate in extract_script_refs(Path::new("inline.mjs"), &block) {
+                        let (refs, bare_assets, has_dyn_tpl) = extract_script_refs(Path::new("inline.mjs"), &block);
+                        for candidate in refs {
                             if let Some(target) = resolve_asset_candidate(app_dir, Path::new(&rel), &candidate, true) {
                                 enqueue(target, &mut visited, &mut queue);
                             }
+                        }
+                        for bare in bare_assets {
+                            if let Some(target) = resolve_bare_asset_literal(app_dir, Path::new(&rel), &bare) {
+                                enqueue(target, &mut visited, &mut queue);
+                            }
+                        }
+                        if has_dyn_tpl && warned_files.insert(rel.clone()) {
+                            warnings.push(format!(
+                                "Non-literal dynamic import(...) in {rel} cannot be statically traced; add dynamically loaded files/dirs to [build].include in app.toml if needed."
+                            ));
                         }
                     }
                 }
@@ -122,10 +178,21 @@ pub fn collect_reachable_files(app_dir: &Path, manifest: &AppManifest) -> Result
             }
             "js" | "mjs" | "jsx" | "ts" | "mts" | "tsx" => {
                 if let Ok(src) = fs::read_to_string(&full) {
-                    for candidate in extract_script_refs(Path::new(&rel), &src) {
+                    let (refs, bare_assets, has_dyn_tpl) = extract_script_refs(Path::new(&rel), &src);
+                    for candidate in refs {
                         if let Some(target) = resolve_asset_candidate(app_dir, Path::new(&rel), &candidate, true) {
                             enqueue(target, &mut visited, &mut queue);
                         }
+                    }
+                    for bare in bare_assets {
+                        if let Some(target) = resolve_bare_asset_literal(app_dir, Path::new(&rel), &bare) {
+                            enqueue(target, &mut visited, &mut queue);
+                        }
+                    }
+                    if has_dyn_tpl && warned_files.insert(rel.clone()) {
+                        warnings.push(format!(
+                            "Non-literal dynamic import(...) in {rel} cannot be statically traced; add dynamically loaded files/dirs to [build].include in app.toml if needed."
+                        ));
                     }
                 }
             }
@@ -133,7 +200,10 @@ pub fn collect_reachable_files(app_dir: &Path, manifest: &AppManifest) -> Result
         }
     }
 
-    Ok(visited.into_iter().collect())
+    Ok(ReachabilityReport {
+        files: visited.into_iter().collect(),
+        warnings,
+    })
 }
 
 fn collect_include_pattern(
@@ -197,7 +267,10 @@ fn walk_dir_enqueue(
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if path.is_dir() {
-            if IGNORED_DIRS.contains(&name_str.as_ref()) {
+            if PACK_HARD_EXCLUDED_DIRS.contains(&name_str.as_ref())
+                || name_str.ends_with(".app")
+                || name_str.ends_with("-web")
+            {
                 continue;
             }
             walk_dir_enqueue(app_dir, &path, visited, queue);
@@ -212,8 +285,9 @@ fn walk_dir_enqueue(
     }
 }
 
-fn extract_script_refs(rel_path: &Path, source: &str) -> Vec<String> {
+fn extract_script_refs(rel_path: &Path, source: &str) -> (Vec<String>, Vec<String>, bool) {
     let mut out = Vec::new();
+    let mut bare_assets = Vec::new();
     let st = source_type_for(rel_path);
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, st).parse();
@@ -237,20 +311,29 @@ fn extract_script_refs(rel_path: &Path, source: &str) -> Vec<String> {
     }
 
     // 2. Dynamic `import("./...")`, `new URL("./...", import.meta.url)`, local `fetch("/...")`,
-    //    and JSX asset attributes (`<img src="/hero.png">`)
-    let mut visitor = AssetStringVisitor { refs: &mut out };
+    //    bare relative asset literals (`'LDR_LLL1_0.png'`, `'music.mp3'`), and JSX asset attributes
+    let mut visitor = AssetStringVisitor {
+        refs: &mut out,
+        bare_assets: &mut bare_assets,
+        has_dynamic_non_literal_import: false,
+    };
     visitor.visit_program(&parsed.program);
-    out
+    let has_dyn = visitor.has_dynamic_non_literal_import;
+    (out, bare_assets, has_dyn)
 }
 
 struct AssetStringVisitor<'a> {
     refs: &'a mut Vec<String>,
+    bare_assets: &'a mut Vec<String>,
+    has_dynamic_non_literal_import: bool,
 }
 
 impl<'a, 'b> Visit<'b> for AssetStringVisitor<'a> {
     fn visit_import_expression(&mut self, expr: &ImportExpression<'b>) {
         if let Expression::StringLiteral(lit) = &expr.source {
             self.refs.push(lit.value.to_string());
+        } else {
+            self.has_dynamic_non_literal_import = true;
         }
         oxc_ast_visit::walk::walk_import_expression(self, expr);
     }
@@ -259,6 +342,8 @@ impl<'a, 'b> Visit<'b> for AssetStringVisitor<'a> {
         let s = lit.value.as_str().trim();
         if looks_like_local_file_ref(s) {
             self.refs.push(s.to_string());
+        } else if looks_like_bare_asset_literal(s) {
+            self.bare_assets.push(s.to_string());
         }
     }
 
@@ -267,10 +352,52 @@ impl<'a, 'b> Visit<'b> for AssetStringVisitor<'a> {
             let s = lit.value.as_str().trim();
             if looks_like_local_file_ref(s) {
                 self.refs.push(s.to_string());
+            } else if looks_like_bare_asset_literal(s) {
+                self.bare_assets.push(s.to_string());
             }
         }
         oxc_ast_visit::walk::walk_jsx_attribute_value(self, val);
     }
+}
+
+fn looks_like_bare_asset_literal(s: &str) -> bool {
+    if s.len() < 4 || s.len() > 200 || s.contains('\n') || s.contains('\r') || s.contains(' ') {
+        return false;
+    }
+    if s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with('/')
+        || s.starts_with("http://")
+        || s.starts_with("https://")
+        || s.starts_with("data:")
+        || s.starts_with("blob:")
+        || s.starts_with("mailto:")
+        || s.starts_with("potto:")
+        || s.starts_with('@')
+    {
+        return false;
+    }
+    let clean = strip_query_hash(s);
+    let last = clean.rsplit('/').next().unwrap_or("");
+    if let Some((stem, ext)) = last.rsplit_once('.') {
+        !stem.is_empty() && BARE_ASSET_LITERAL_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+    } else {
+        false
+    }
+}
+
+fn resolve_bare_asset_literal(app_dir: &Path, importer_rel: &Path, raw_ref: &str) -> Option<String> {
+    let clean = strip_query_hash(raw_ref.trim());
+    // Probe relative to importer directory first, then relative to app root (document base).
+    let base = importer_rel.parent().unwrap_or_else(|| Path::new(""));
+    for candidate_path in [base.join(clean), Path::new(clean).to_path_buf()] {
+        if let Some(norm) = clean_components(&candidate_path) {
+            if !is_excluded_rel(&norm) && app_dir.join(&norm).is_file() {
+                return Some(norm);
+            }
+        }
+    }
+    None
 }
 
 fn looks_like_local_file_ref(s: &str) -> bool {
@@ -331,6 +458,26 @@ fn extract_html_refs(html: &str) -> Vec<String> {
         }
     }
     out
+}
+
+fn extract_html_inline_styles(html: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<style") {
+        let start = pos + rel;
+        let Some(open_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let open_end = start + open_rel + 1;
+        let Some(close_rel) = lower[open_end..].find("</style>") else {
+            break;
+        };
+        let close_start = open_end + close_rel;
+        blocks.push(html[open_end..close_start].to_string());
+        pos = close_start + "</style>".len();
+    }
+    blocks
 }
 
 fn extract_html_inline_scripts(html: &str) -> Vec<String> {
@@ -556,7 +703,7 @@ fn is_excluded_rel(rel: &str) -> bool {
         return true;
     }
     for seg in rel.split('/') {
-        if IGNORED_DIRS.contains(&seg) {
+        if PACK_HARD_EXCLUDED_DIRS.contains(&seg) {
             return true;
         }
     }
@@ -657,6 +804,49 @@ raw_dirs = ["resources"]
         assert!(!files.contains(&"README.md".to_string()));
         assert!(!files.contains(&"scripts/release.sh".to_string()));
         assert!(!files.contains(&"src/unused.ts".to_string()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn traces_referenced_dist_inline_style_urls_bare_asset_literals_and_warns_on_dynamic_import() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("potto-graph-v07-{nanos}"));
+        fs::create_dir_all(dir.join("dist")).unwrap();
+        fs::create_dir_all(dir.join("fonts")).unwrap();
+        fs::write(
+            dir.join("app.toml"),
+            "id = \"dev.test.v07\"\nname = \"V07\"\nentry = \"index.html\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("dist/vendor.js"), "console.log('vendor');\n").unwrap();
+        fs::write(dir.join("dist/unreferenced.js"), "console.log('dead');\n").unwrap();
+        fs::write(dir.join("fonts/display.woff2"), b"wOF2").unwrap();
+        fs::write(dir.join("LDR_LLL1_0.png"), b"\x89PNG").unwrap();
+        fs::write(dir.join("music.mp3"), b"ID3").unwrap();
+        fs::write(
+            dir.join("index.html"),
+            r#"<!doctype html><html><head><style>@font-face{src:url('fonts/display.woff2');}</style><script src="dist/vendor.js"></script></head><body><script type="module" src="./main.js"></script></body></html>"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("main.js"),
+            "const tex = 'LDR_LLL1_0.png';\nconst bgm = 'music.mp3';\nconst load = (n) => import(`./models/${n}.js`);\nconsole.log(tex, bgm, load);\n",
+        )
+        .unwrap();
+
+        let manifest = AppManifest::load_from_dir(&dir).unwrap();
+        let report = collect_reachable_files_with_warnings(&dir, &manifest).unwrap();
+        assert!(report.files.contains(&"dist/vendor.js".to_string()), "got: {:?}", report.files);
+        assert!(!report.files.contains(&"dist/unreferenced.js".to_string()), "got: {:?}", report.files);
+        assert!(report.files.contains(&"fonts/display.woff2".to_string()), "got: {:?}", report.files);
+        assert!(report.files.contains(&"LDR_LLL1_0.png".to_string()), "got: {:?}", report.files);
+        assert!(report.files.contains(&"music.mp3".to_string()), "got: {:?}", report.files);
+        assert_eq!(report.warnings.len(), 1, "expected dynamic import warning: {:?}", report.warnings);
+        assert!(report.warnings[0].contains("main.js"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -29,11 +29,16 @@
     ];
   }
 
-  function insideScrollableX(el) {
+  function isClippedOrScrollableX(el, vw) {
     let p = el.parentElement;
-    while (p && p !== document.body && p !== document.documentElement) {
+    while (p) {
       const ox = window.getComputedStyle(p).overflowX;
       if (ox === "auto" || ox === "scroll") return true;
+      if (ox === "hidden" || ox === "clip") {
+        if (p === document.body || p === document.documentElement) return true;
+        if (p.getBoundingClientRect().right <= vw + 2) return true;
+      }
+      if (p === document.documentElement) break;
       p = p.parentElement;
     }
     return false;
@@ -202,12 +207,64 @@
     }
   }
 
-  function runInspect(reqId) {
+  function collectAllCanvases(out, seen) {
+    function scanRoot(root) {
+      if (!root || out.length >= 32) return;
+      for (const c of root.querySelectorAll("canvas")) {
+        if (out.length >= 32) break;
+        if (seen.has(c)) continue;
+        seen.add(c);
+        const st = window.getComputedStyle(c);
+        if (!isVisibleStyle(st)) continue;
+        const r = c.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          out.push({
+            id: c.id || null,
+            selector: selectorHint(c),
+            rect: roundRect(r),
+            non_blank: probeCanvasNonBlank(c),
+          });
+        }
+      }
+      for (const el of root.querySelectorAll("*")) {
+        if (out.length >= 32) break;
+        if (el.shadowRoot) scanRoot(el.shadowRoot);
+      }
+    }
+    scanRoot(document);
+  }
+
+  function waitTwoAnimationFrames(cb) {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      cb();
+    };
+    const fallback = setTimeout(finish, 250);
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        clearTimeout(fallback);
+        finish();
+      });
+    });
+  }
+
+  function runInspect(reqId, waitPaint = false) {
+    if (waitPaint) {
+      waitTwoAnimationFrames(() => runInspectNow(reqId));
+    } else {
+      runInspectNow(reqId);
+    }
+  }
+
+  function runInspectNow(reqId) {
     refMap.clear();
     const layoutIssues = [];
     const interactiveTargets = [];
     const interactiveBoxes = [];
     const canvases = [];
+    const seenCanvases = new Set();
     let refCounter = 1;
     let nodeBudget = 160;
     let visibleBoxCount = 0;
@@ -244,8 +301,8 @@
 
       if (w <= 0 || h <= 0) return;
 
-      // 2. Horizontal viewport overflow (skip elements inside horizontally scrollable containers)
-      if (rect.right > vw + 2 && style.position !== "fixed" && el !== document.body && !insideScrollableX(el)) {
+      // 2. Horizontal viewport overflow (skip elements clipped/scrolled by an ancestor)
+      if (rect.right > vw + 2 && style.position !== "fixed" && el !== document.body && !isClippedOrScrollableX(el, vw)) {
         if (layoutIssues.length < 30) {
           layoutIssues.push({
             severity: "warn",
@@ -310,7 +367,8 @@
           interactiveBoxes.push({ ref, el, rect: vis, selector: selectorHint(el) });
         }
       }
-      if (tag === "canvas" && rect.width > 0 && rect.height > 0 && canvases.length < 16) {
+      if (tag === "canvas" && rect.width > 0 && rect.height > 0 && canvases.length < 32 && !seenCanvases.has(el)) {
+        seenCanvases.add(el);
         canvases.push({
           id: el.id || null,
           selector: selectorHint(el),
@@ -353,6 +411,8 @@
     }
 
     const tree = document.body ? walk(document.body, 0) : [];
+    // Deep-scan all visible canvases (including nested grids & shadow roots beyond depth/budget caps).
+    collectAllCanvases(canvases, seenCanvases);
 
     // 4. Overlap check between non-ancestor interactive targets (layer/overlay aware)
     for (let i = 0; i < interactiveBoxes.length; i++) {
@@ -468,6 +528,55 @@
     };
   }
 
+  function legacyKeyCodeFor(rawKey) {
+    const map = {
+      Backspace: 8, Tab: 9, Enter: 13, Shift: 16, Control: 17, Ctrl: 17, Alt: 18,
+      Pause: 19, CapsLock: 20, Escape: 27, Esc: 27, " ": 32, Space: 32,
+      PageUp: 33, PageDown: 34, End: 35, Home: 36,
+      ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40,
+      Insert: 45, Delete: 46, Meta: 91,
+      F1: 112, F2: 113, F3: 114, F4: 115, F5: 116, F6: 117,
+      F7: 118, F8: 119, F9: 120, F10: 121, F11: 122, F12: 123,
+      ";": 186, "=": 187, ",": 188, "-": 189, ".": 190, "/": 191, "`": 192,
+      "[": 219, "\\": 220, "]": 221, "'": 222,
+    };
+    if (Object.prototype.hasOwnProperty.call(map, rawKey)) return map[rawKey];
+    if (rawKey.length === 1) {
+      const up = rawKey.toUpperCase();
+      const ch = up.charCodeAt(0);
+      if ((ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57)) return ch;
+    }
+    return 0;
+  }
+
+  function makeKeyboardEvent(type, rawKey, chordKeys, action) {
+    const init = buildKeyInit(rawKey, chordKeys, action);
+    const kc = legacyKeyCodeFor(rawKey);
+    const ev = new KeyboardEvent(type, { ...init, keyCode: kc, which: kc });
+    try {
+      if (ev.keyCode !== kc) {
+        Object.defineProperty(ev, "keyCode", { configurable: true, get: () => kc });
+      }
+      if (ev.which !== kc) {
+        Object.defineProperty(ev, "which", { configurable: true, get: () => kc });
+      }
+    } catch (_) {}
+    return ev;
+  }
+
+  function parseClickCoords(action) {
+    if (typeof action.x === "number" && typeof action.y === "number") {
+      return { x: action.x, y: action.y };
+    }
+    if (typeof action.at === "string" && action.at.includes(",")) {
+      const [xs, ys] = action.at.split(",");
+      const x = Number(xs.trim());
+      const y = Number(ys.trim());
+      if (Number.isFinite(x) && Number.isFinite(y)) return { x, y };
+    }
+    return null;
+  }
+
   function keyPhase(reqId, action, phase) {
     try {
       const el = action.target ? resolveTarget(action.target) : (document.activeElement || document.body);
@@ -475,11 +584,11 @@
       const keys = parseChordKeys(action.key);
       if (phase === "down") {
         for (const k of keys) {
-          el.dispatchEvent(new KeyboardEvent("keydown", buildKeyInit(k, keys, action)));
+          el.dispatchEvent(makeKeyboardEvent("keydown", k, keys, action));
         }
       } else {
         for (const k of keys.slice().reverse()) {
-          el.dispatchEvent(new KeyboardEvent("keyup", buildKeyInit(k, keys, action)));
+          el.dispatchEvent(makeKeyboardEvent("keyup", k, keys, action));
         }
         window.__pottoInternal?.post({ type: "act_result", id: reqId, result: { ok: true, op: "key", keys } });
       }
@@ -515,16 +624,64 @@
       const op = action.op;
       let result = { ok: true, op };
       if (op === "click") {
-        const el = resolveTarget(action.target);
-        if (!el) throw new Error(`Target not found: ${action.target}`);
-        el.scrollIntoView({ block: "nearest", inline: "nearest" });
-        el.focus?.();
-        el.click();
+        const coords = parseClickCoords(action);
+        if (coords) {
+          const hit = document.elementFromPoint(coords.x, coords.y) || document.body;
+          if (!hit) throw new Error(`No element at (${coords.x}, ${coords.y})`);
+          hit.focus?.();
+          const mouseInit = {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            clientX: coords.x,
+            clientY: coords.y,
+            button: 0,
+            buttons: 1,
+            view: window,
+          };
+          if (typeof PointerEvent === "function") {
+            hit.dispatchEvent(new PointerEvent("pointerdown", { ...mouseInit, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+          }
+          hit.dispatchEvent(new MouseEvent("mousedown", mouseInit));
+          if (typeof PointerEvent === "function") {
+            hit.dispatchEvent(new PointerEvent("pointerup", { ...mouseInit, buttons: 0, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+          }
+          hit.dispatchEvent(new MouseEvent("mouseup", { ...mouseInit, buttons: 0 }));
+          hit.dispatchEvent(new MouseEvent("click", { ...mouseInit, buttons: 0 }));
+          result.x = coords.x;
+          result.y = coords.y;
+          result.target = selectorHint(hit);
+        } else {
+          const el = resolveTarget(action.target);
+          if (!el) throw new Error(`Target not found: ${action.target}`);
+          el.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+          el.focus?.();
+          if (typeof el.click === "function") {
+            el.click();
+          } else {
+            const r = el.getBoundingClientRect();
+            const cx = Math.round(r.left + r.width / 2);
+            const cy = Math.round(r.top + r.height / 2);
+            const mouseInit = {
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+              clientX: cx,
+              clientY: cy,
+              button: 0,
+              view: window,
+            };
+            el.dispatchEvent(new MouseEvent("mousedown", { ...mouseInit, buttons: 1 }));
+            el.dispatchEvent(new MouseEvent("mouseup", { ...mouseInit, buttons: 0 }));
+            el.dispatchEvent(new MouseEvent("click", { ...mouseInit, buttons: 0 }));
+          }
+        }
       } else if (op === "type" || op === "set") {
         const el = resolveTarget(action.target);
         if (!el) throw new Error(`Target not found: ${action.target}`);
         el.focus?.();
         const text = String(action.text ?? action.value ?? "");
+        const lastKey = text.length > 0 ? text[text.length - 1] : "Unidentified";
         if ("value" in el) {
           const nextVal = action.append ? `${el.value}${text}` : text;
           // Use the native prototype setter so React 18/19 controlled inputs (_valueTracker)
@@ -545,20 +702,41 @@
             : new Event("input", { bubbles: true, composed: true });
           el.dispatchEvent(inputEv);
           el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+          el.dispatchEvent(makeKeyboardEvent("keyup", lastKey, [lastKey], {}));
         } else if (el.isContentEditable) {
           el.textContent = action.append ? `${el.textContent}${text}` : text;
           el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+          el.dispatchEvent(makeKeyboardEvent("keyup", lastKey, [lastKey], {}));
         } else {
           throw new Error(`Target ${action.target} is not editable`);
         }
       } else if (op === "key") {
         const el = action.target ? resolveTarget(action.target) : (document.activeElement || document.body);
+        if (!el) throw new Error(`Target not found: ${action.target}`);
         const keys = parseChordKeys(action.key);
+        let prevented = false;
         for (const k of keys) {
-          el.dispatchEvent(new KeyboardEvent("keydown", buildKeyInit(k, keys, action)));
+          const kd = makeKeyboardEvent("keydown", k, keys, action);
+          if (!el.dispatchEvent(kd) || kd.defaultPrevented) prevented = true;
+        }
+        if (
+          !prevented &&
+          keys.length === 1 &&
+          keys[0] === "Enter" &&
+          !action.ctrl &&
+          !action.alt &&
+          !action.meta &&
+          el instanceof HTMLInputElement &&
+          el.form
+        ) {
+          if (typeof el.form.requestSubmit === "function") {
+            el.form.requestSubmit();
+          } else {
+            el.form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+          }
         }
         for (const k of keys.slice().reverse()) {
-          el.dispatchEvent(new KeyboardEvent("keyup", buildKeyInit(k, keys, action)));
+          el.dispatchEvent(makeKeyboardEvent("keyup", k, keys, action));
         }
         result.keys = keys;
       } else if (op === "scroll") {

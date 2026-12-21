@@ -525,10 +525,18 @@ fn count_runtime_errors(report: &Value) -> usize {
 
 fn build_action_json(act: &ContractAction) -> Result<Value> {
     match act.op.as_str() {
-        "click" => Ok(json!({
-            "op": "click",
-            "target": act.target.as_deref().ok_or_else(|| anyhow!("click action missing target"))?
-        })),
+        "click" => {
+            if let (Some(x), Some(y)) = (act.x, act.y) {
+                Ok(json!({ "op": "click", "x": x, "y": y }))
+            } else if let Some(ref at) = act.at {
+                Ok(json!({ "op": "click", "at": at }))
+            } else {
+                Ok(json!({
+                    "op": "click",
+                    "target": act.target.as_deref().ok_or_else(|| anyhow!("click action missing target or x/y"))?
+                }))
+            }
+        }
         "type" | "fill" => Ok(json!({
             "op": "type",
             "target": act.target.as_deref().ok_or_else(|| anyhow!("type/fill action missing target"))?,

@@ -53,6 +53,7 @@ fn collect_externals(manifest: &AppManifest) -> Vec<String> {
         "vue-router",
         "jotai",
         "three",
+        "@react-three/fiber",
     ] {
         if manifest.deps.contains_key(core) {
             externals.push(core.to_string());
@@ -77,16 +78,48 @@ fn collect_peer_pins(manifest: &AppManifest) -> Vec<(String, String)> {
         "@mui/material",
         "i18next",
         "three",
+        "@react-three/fiber",
         "zustand",
+        "redux",
+        "react-redux",
         "framer-motion",
         "motion",
+        "markdown-it",
+        "codemirror",
+        "prosemirror-state",
+        "prosemirror-view",
+        "prosemirror-model",
+        "slate",
+        "yjs",
+        "chart.js",
+        "echarts",
     ];
-    let mut pins = Vec::new();
+    let mut pins: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_pin = |pkg: &str, ver: &str| {
+        let (real_pkg, real_ver) = resolve_npm_alias(pkg, ver);
+        let v = real_ver.trim().trim_start_matches(['^', '~']);
+        if !v.is_empty() && v != "latest" && seen.insert(real_pkg.clone()) {
+            pins.push((real_pkg, v.to_string()));
+        }
+    };
     for key in PEER_FAMILIES {
         if let Some(ver) = manifest.deps.get(*key) {
-            let v = ver.trim();
-            if !v.is_empty() && v != "latest" {
-                pins.push(((*key).to_string(), v.to_string()));
+            push_pin(key, ver);
+        }
+    }
+    // Also collect same-`@scope/*` declared packages so multi-package scopes
+    // (`@react-three/*`, `@mantine/*`, `@tiptap/*`, `@codemirror/*`, `@lexical/*`) stay lockstep.
+    let mut scope_counts: HashMap<&str, usize> = HashMap::new();
+    for key in manifest.deps.keys() {
+        if let Some(scope) = scope_of_pkg(key) {
+            *scope_counts.entry(scope).or_default() += 1;
+        }
+    }
+    for (key, ver) in &manifest.deps {
+        if let Some(scope) = scope_of_pkg(key) {
+            if scope_counts.get(scope).copied().unwrap_or(0) > 1 {
+                push_pin(key, ver);
             }
         }
     }
@@ -94,13 +127,18 @@ fn collect_peer_pins(manifest: &AppManifest) -> Vec<(String, String)> {
     // companions like `@vueuse/head@1.0.0` (which declares `"@vueuse/shared": "*"`) don't pull v15+.
     if !manifest.deps.contains_key("@vueuse/shared") {
         if let Some(ver) = manifest.deps.get("@vueuse/core") {
-            let v = ver.trim();
-            if !v.is_empty() && v != "latest" {
-                pins.push(("@vueuse/shared".to_string(), v.to_string()));
-            }
+            push_pin("@vueuse/shared", ver);
         }
     }
     pins
+}
+
+fn scope_of_pkg(pkg: &str) -> Option<&str> {
+    if pkg.starts_with('@') {
+        pkg.split('/').next()
+    } else {
+        None
+    }
 }
 
 fn peer_pins_for_spec(
@@ -112,13 +150,20 @@ fn peer_pins_for_spec(
     if matches!(spec_pkg, "react" | "react-dom" | "preact" | "vue") {
         return Vec::new();
     }
-    all_pins
+    let spec_scope = scope_of_pkg(spec_pkg);
+    let mut out: Vec<(String, String)> = all_pins
         .iter()
         .filter(|(pkg, _)| {
-            if pkg.as_str() == spec_pkg || externals.iter().any(|e| e == pkg) {
+            let pk = pkg.as_str();
+            if pk == spec_pkg || externals.iter().any(|e| e == pkg) {
                 return false;
             }
-            match pkg.as_str() {
+            if let (Some(ss), Some(ps)) = (spec_scope, scope_of_pkg(pk)) {
+                if ss == ps {
+                    return true;
+                }
+            }
+            match pk {
                 "@vueuse/core" | "@vueuse/shared" => {
                     spec_pkg.starts_with("@vueuse/") || spec_pkg.contains("vue")
                 }
@@ -127,13 +172,30 @@ fn peer_pins_for_spec(
                     spec_pkg.starts_with("@mui/") || spec_pkg.starts_with("@emotion/")
                 }
                 "i18next" => spec_pkg.contains("i18next"),
-                "three" => spec_pkg.starts_with("@react-three/") || spec_pkg.starts_with("three-"),
+                "three" | "@react-three/fiber" => {
+                    spec_pkg.starts_with("@react-three/") || spec_pkg.starts_with("three-")
+                }
                 "pinia" | "vue-router" => spec_pkg.contains("vue") || spec_pkg.contains("pinia"),
-                _ => true,
+                "markdown-it" => spec_pkg.starts_with("markdown-it-"),
+                "codemirror" => spec_pkg.starts_with("@codemirror/") || spec_pkg.starts_with("codemirror-"),
+                "prosemirror-state" | "prosemirror-view" | "prosemirror-model" => {
+                    spec_pkg.starts_with("prosemirror-") || spec_pkg.starts_with("@tiptap/")
+                }
+                "slate" => spec_pkg.starts_with("slate-"),
+                "yjs" => spec_pkg.starts_with("y-") || spec_pkg.contains("yjs"),
+                "redux" | "react-redux" => {
+                    spec_pkg.contains("redux") || spec_pkg.starts_with("@reduxjs/")
+                }
+                "chart.js" => spec_pkg.contains("chartjs") || spec_pkg.contains("chart.js"),
+                "echarts" => spec_pkg.contains("echarts"),
+                "react" | "react-dom" | "preact" | "vue" | "zustand" | "framer-motion" | "motion" => true,
+                _ => false,
             }
         })
         .cloned()
-        .collect()
+        .collect();
+    out.truncate(12);
+    out
 }
 
 fn package_name_of_spec(spec: &str) -> &str {
@@ -180,7 +242,9 @@ fn externals_for_spec(spec: &str, all_externals: &[String]) -> Vec<String> {
                 "@tanstack/react-query" => spec_pkg.starts_with("@tanstack/"),
                 "pinia" | "vue-router" => spec_pkg.contains("vue") || spec_pkg.contains("pinia"),
                 "jotai" => spec_pkg.starts_with("jotai-") || spec_pkg.starts_with("@jotai/"),
-                "three" => spec_pkg.starts_with("@react-three/") || spec_pkg.starts_with("three-"),
+                "three" | "@react-three/fiber" => {
+                    spec_pkg.starts_with("@react-three/") || spec_pkg.starts_with("three-")
+                }
                 _ => false,
             }
         })
@@ -212,6 +276,8 @@ fn is_shared_family_core(dep_key: &str, deps: &BTreeMap<String, String>) -> bool
             | "vue-router"
             | "jotai"
             | "zustand"
+            | "three"
+            | "@react-three/fiber"
     ) {
         return true;
     }
@@ -290,19 +356,20 @@ pub(super) fn build_on_demand_roots(manifest: &AppManifest, scan: &AppImportScan
 
         if dep_key == "react" {
             if scan.has_jsx || matched.is_none() {
-                push_root("react/jsx-runtime".into(), ver, None, false, false);
-                push_root("react/jsx-dev-runtime".into(), ver, None, false, false);
+                push_root("react/jsx-runtime".into(), ver, None, false, true);
+                push_root("react/jsx-dev-runtime".into(), ver, None, false, true);
             }
             push_root("react".into(), ver, None, false, false);
         } else if dep_key == "react-dom" {
             if scan.has_jsx || matched.is_none() {
-                push_root("react-dom/client".into(), ver, None, false, false);
+                push_root("react-dom/client".into(), ver, None, false, true);
             }
+            push_root("react-dom".into(), ver, None, false, false);
         } else if dep_key == "preact" {
             if scan.has_jsx || matched.is_none() {
-                push_root("preact/hooks".into(), ver, None, false, false);
-                push_root("preact/jsx-runtime".into(), ver, None, false, false);
-                push_root("preact/compat".into(), ver, None, false, false);
+                push_root("preact/hooks".into(), ver, None, false, true);
+                push_root("preact/jsx-runtime".into(), ver, None, false, true);
+                push_root("preact/compat".into(), ver, None, false, true);
             }
             push_root("preact".into(), ver, None, false, false);
         }
@@ -343,6 +410,14 @@ pub(super) async fn mirror_all(
     let mut raw_modules: HashMap<String, (Url, Vec<u8>, String)> = HashMap::new();
     let mut root_urls: Vec<(String, String)> = Vec::new();
     let mut root_spec_set: BTreeSet<String> = BTreeSet::new();
+    let mut seen_pkg_versions: HashMap<String, String> = HashMap::new();
+    for (k, v) in &manifest.deps {
+        let (real_pkg, real_ver) = resolve_npm_alias(k, v);
+        let clean = real_ver.trim().trim_start_matches(['^', '~']);
+        if !clean.is_empty() && clean != "latest" {
+            seen_pkg_versions.insert(real_pkg, clean.to_string());
+        }
+    }
     let mut stats = MirrorStats::default();
 
     for r in roots.drain(..) {
@@ -426,13 +501,19 @@ pub(super) async fn mirror_all(
                 Ok(v) => v,
                 Err(err) => {
                     // Gracefully skip rootless umbrella packages (e.g. `@tiptap/pm`, `meta-json-schema`)
-                    // that are declared in `[deps]` but never imported via their bare root specifier.
-                    if fallback_root_urls.contains(&req_url) && err.to_string().contains("HTTP 404") {
+                    // and implicit helper roots (e.g. `react-dom/client` on React 16/17) that 404/400.
+                    let msg = err.to_string();
+                    if fallback_root_urls.contains(&req_url)
+                        && (msg.contains("HTTP 404") || msg.contains("HTTP 400"))
+                    {
                         continue;
                     }
                     return Err(err);
                 }
             };
+            if let Some((seen_pkg, seen_ver)) = extract_pkg_version_from_url(&final_url) {
+                seen_pkg_versions.entry(seen_pkg).or_insert(seen_ver);
+            }
             if from_global_cache {
                 stats.global_cache_hits += 1;
             } else {
@@ -458,6 +539,47 @@ pub(super) async fn mirror_all(
                     }
                 }
             }
+            // Auto-wrap bare JS-imported npm packages returning `text/css` (e.g. `import 'inter-ui'`)
+            // into a `.css.mjs` ESM loader shim while preserving & mirroring the underlying `.css`
+            // file and all its font/asset `url(...)` edges.
+            if is_css_content(&local_name, &content_type) && js_imported_urls.contains(&req_url) {
+                let css_local_name = local_name.clone();
+                let shim_name = format!("{css_local_name}.mjs");
+                let shim_src = build_pkg_css_shim_js(&css_local_name);
+                if let Ok(css) = std::str::from_utf8(&bytes) {
+                    for (_, _, raw_ref) in extract_css_asset_spans(css) {
+                        if let Some(child_url) =
+                            resolve_css_remote_url(&final_url, &raw_ref, &registry, &manifest.deps)
+                        {
+                            if !url_to_local.contains_key(&child_url) && enqueued.insert(child_url.clone()) {
+                                queue.push_back(child_url);
+                            }
+                        }
+                    }
+                }
+                url_to_local.insert(req_url.clone(), shim_name.clone());
+                url_to_local.insert(final_url.as_str().to_string(), shim_name.clone());
+                raw_modules.insert(css_local_name, (final_url.clone(), bytes, content_type));
+                raw_modules.insert(
+                    shim_name,
+                    (
+                        final_url,
+                        shim_src.into_bytes(),
+                        "application/javascript; charset=utf-8".to_string(),
+                    ),
+                );
+                let fetched_total = stats.global_cache_hits + stats.network_fetches;
+                if fetched_total > 0 && fetched_total % 50 == 0 {
+                    eprintln!(
+                        "[potto sync] mirrored {fetched_total} modules ({} network, {} cached, {} queued)...",
+                        stats.network_fetches,
+                        stats.global_cache_hits,
+                        queue.len()
+                    );
+                }
+                continue;
+            }
+
             let mut forwarded_target: Option<(String, BTreeSet<String>)> = None;
 
             if is_js_content(&local_name, &content_type) {
@@ -529,16 +651,31 @@ pub(super) async fn mirror_all(
                             if !url_to_local.contains_key(&child_url) && enqueued.insert(child_url.clone()) {
                                 queue.push_back(child_url);
                             }
-                        } else if is_bare_specifier(&spec) && !root_spec_set.contains(&spec) {
-                            if let Some((_, dep_ver)) = match_dep_for_specifier(&spec, &manifest.deps) {
+                        } else if is_bare_specifier(&spec)
+                            && !root_spec_set.contains(&spec)
+                            && !is_node_builtin_spec(&spec)
+                        {
+                            let resolved_ver = match_dep_for_specifier(&spec, &manifest.deps)
+                                .map(|(_, v)| v.to_string())
+                                .or_else(|| {
+                                    // Resolve transitive bare subpaths (e.g. `markdown-it/lib/token`
+                                    // -> `markdown-it@13.0.2/lib/token`) using already-seen versions.
+                                    let pkg = package_name_of_spec(&spec);
+                                    if pkg != spec {
+                                        seen_pkg_versions.get(pkg).cloned()
+                                    } else {
+                                        None
+                                    }
+                                });
+                            if let Some(dep_ver) = resolved_ver {
                                 root_spec_set.insert(spec.clone());
                                 let ext = externals_for_spec(&spec, &all_ext);
                                 let pins = peer_pins_for_spec(&spec, &ext, &all_pins);
                                 let lower_s = spec.to_ascii_lowercase();
                                 let raw_u = if lower_s.ends_with(".css") || lower_s.ends_with(".json") {
-                                    build_raw_asset_url(&registry, &spec, dep_ver)
+                                    build_raw_asset_url(&registry, &spec, &dep_ver)
                                 } else {
-                                    build_esm_url(&registry, &spec, dep_ver, &ext, &pins)
+                                    build_esm_url(&registry, &spec, &dep_ver, &ext, &pins)
                                 };
                                 let norm_u = Url::parse(&raw_u).map(|u| u.to_string()).unwrap_or(raw_u);
                                 if !lower_s.ends_with(".css") {
@@ -606,17 +743,16 @@ pub(super) async fn mirror_all(
         final_entries.push((local_name, final_url, Some(final_bytes)));
     }
 
-    // Pass named imports requested directly by user app source into the CJS named-export bridge
-    // (fixes default-only CJS packages such as crypto-js, file-saver, @lexical/*, sql-parser).
+    // Pass named imports AND namespace member accesses (`import * as ns from "pkg"; ns.FOO`)
+    // requested directly by user app source into the CJS named-export bridge.
     let mut user_demanded: HashMap<String, BTreeSet<String>> = HashMap::new();
     for (spec, req_url) in &root_urls {
         if let Some(usage) = scan.imports.get(spec) {
-            if !usage.named.is_empty() {
+            if !usage.named.is_empty() || !usage.ns_members.is_empty() {
                 if let Some(local_name) = url_to_local.get(req_url) {
-                    user_demanded
-                        .entry(local_name.clone())
-                        .or_default()
-                        .extend(usage.named.iter().cloned());
+                    let slot = user_demanded.entry(local_name.clone()).or_default();
+                    slot.extend(usage.named.iter().cloned());
+                    slot.extend(usage.ns_members.iter().cloned());
                 }
             }
         }
@@ -677,7 +813,8 @@ fn dedup_identical_js_modules(
     for _pass in 0..8 {
         let mut by_hash: HashMap<String, Vec<String>> = HashMap::new();
         for (name, body) in rewritten_js.iter() {
-            let hash = hex::encode(Sha256::digest(body.as_bytes()));
+            let normalized = strip_esm_sh_banner(body);
+            let hash = hex::encode(Sha256::digest(normalized.as_bytes()));
             by_hash.entry(hash).or_default().push(name.clone());
         }
         let mut alias_map: HashMap<String, String> = HashMap::new();
@@ -1036,7 +1173,91 @@ fn build_esm_url(
     url
 }
 
+fn strip_esm_sh_banner(body: &str) -> &str {
+    let trimmed = body.trim_start();
+    if trimmed.starts_with("/* esm.sh") {
+        if let Some(end) = trimmed.find("*/") {
+            return trimmed[end + 2..].trim_start();
+        }
+    }
+    body
+}
+
+fn build_pkg_css_shim_js(css_local_name: &str) -> String {
+    let rel_q = serde_json::to_string(&format!("./{css_local_name}"))
+        .unwrap_or_else(|_| format!("\"./{css_local_name}\""));
+    format!(
+        "/* potto CSS package ESM shim */\n\
+         const __href = new URL({rel_q}, import.meta.url).href;\n\
+         if (typeof document !== \"undefined\" && !document.querySelector(`link[data-potto-css=\"${{__href}}\"]`)) {{\n\
+           const __link = document.createElement(\"link\");\n\
+           __link.rel = \"stylesheet\";\n\
+           __link.href = __href;\n\
+           __link.dataset.pottoCss = __href;\n\
+           document.head.appendChild(__link);\n\
+         }}\n\
+         export default __href;\n"
+    )
+}
+
+fn extract_pkg_version_from_url(url: &Url) -> Option<(String, String)> {
+    let path = url.path().trim_start_matches('/');
+    if path.is_empty() {
+        return None;
+    }
+    let seg = if path.starts_with('@') {
+        let mut parts = path.splitn(3, '/');
+        match (parts.next(), parts.next()) {
+            (Some(scope), Some(name_ver)) => format!("{scope}/{name_ver}"),
+            _ => return None,
+        }
+    } else {
+        path.split('/').next()?.to_string()
+    };
+    let (pkg, ver_opt) = split_pkg_spec(&seg);
+    let ver = ver_opt?;
+    let clean = ver.trim().trim_start_matches(['^', '~']);
+    if !pkg.is_empty()
+        && !clean.is_empty()
+        && clean.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+    {
+        Some((pkg, clean.to_string()))
+    } else {
+        None
+    }
+}
+
+fn is_node_builtin_spec(spec: &str) -> bool {
+    spec.starts_with("node:")
+        || matches!(
+            spec,
+            "fs" | "fs/promises" | "path" | "os" | "crypto" | "child_process" | "http" | "https"
+                | "net" | "tls" | "url" | "stream" | "buffer" | "util" | "events" | "zlib"
+                | "worker_threads" | "readline" | "process" | "vm" | "module" | "assert"
+        )
+}
+
+/// Resolves npm alias version specs (`npm:real-pkg@^2.5.3`) into `(real_spec, real_ver)`,
+/// preserving any subpath after the alias name (e.g. `react-window-v2/foo` -> `react-window/foo`).
+fn resolve_npm_alias(spec: &str, ver: &str) -> (String, String) {
+    let trimmed = ver.trim();
+    let Some(rest) = trimmed.strip_prefix("npm:") else {
+        return (spec.to_string(), ver.to_string());
+    };
+    let (real_pkg, real_ver_opt) = split_pkg_spec(rest);
+    let real_ver = real_ver_opt
+        .map(|v| v.trim().trim_start_matches(['^', '~']).to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "latest".into());
+    let alias_pkg = package_name_of_spec(spec);
+    let subpath = spec.strip_prefix(alias_pkg).unwrap_or("");
+    (format!("{real_pkg}{subpath}"), real_ver)
+}
+
 fn inject_version_into_spec(spec: &str, ver: &str) -> String {
+    let (eff_spec, eff_ver) = resolve_npm_alias(spec, ver);
+    let spec = eff_spec.as_str();
+    let ver = eff_ver.as_str();
     let ver_part = if ver == "latest" || ver.is_empty() {
         String::new()
     } else {
@@ -1402,5 +1623,75 @@ import "katex/dist/katex.min.css";
         assert!(!js.contains_key("zzz-chart.mjs"));
         assert_eq!(url_to_local["https://esm.sh/chart.js@^4.1.1"], "aaa-chart.mjs");
         assert!(js["adapter.mjs"].contains("/__pkg__/aaa-chart.mjs"));
+    }
+
+    #[test]
+    fn dedups_modules_ignoring_esm_sh_version_banner_and_resolves_npm_aliases() {
+        let mut js = HashMap::new();
+        js.insert(
+            "aaa-time.mjs".into(),
+            "/* esm.sh - javascript-time-ago@2.6.4 */\nexport const LOCALES = new Map();".into(),
+        );
+        js.insert(
+            "zzz-time.mjs".into(),
+            "/* esm.sh - javascript-time-ago@^2.3.7 */\nexport const LOCALES = new Map();".into(),
+        );
+        let mut url_to_local = HashMap::new();
+        url_to_local.insert("u1".into(), "aaa-time.mjs".into());
+        url_to_local.insert("u2".into(), "zzz-time.mjs".into());
+        let removed = dedup_identical_js_modules(&mut js, &mut url_to_local);
+        assert!(removed.contains("zzz-time.mjs"));
+        assert_eq!(url_to_local["u2"], "aaa-time.mjs");
+
+        assert_eq!(
+            inject_version_into_spec("react-window-v2", "npm:react-window@^2.5.3"),
+            "react-window@2.5.3"
+        );
+        assert_eq!(
+            inject_version_into_spec("react-window-v2/dist/list", "npm:react-window@^2.5.3"),
+            "react-window@2.5.3/dist/list"
+        );
+
+        let shim = build_pkg_css_shim_js("abc123-inter.css");
+        assert!(shim.contains("new URL(\"./abc123-inter.css\", import.meta.url).href"));
+        assert!(shim.contains("export default __href;"));
+    }
+
+    #[test]
+    fn marks_implicit_react_subpaths_as_fallback_and_pins_same_scope_siblings() {
+        let manifest: AppManifest = toml::from_str(
+            r#"
+id = "dev.test.r16"
+name = "R16"
+[deps]
+react = "16.14.0"
+react-dom = "16.14.0"
+"@react-three/fiber" = "8.15.0"
+"@react-three/drei" = "9.92.0"
+"@react-three/cannon" = "6.6.0"
+three = "0.160.0"
+"#,
+        )
+        .unwrap();
+        let scan = AppImportScan {
+            has_jsx: true,
+            ..Default::default()
+        };
+        let roots = build_on_demand_roots(&manifest, &scan);
+        let rdc = roots.iter().find(|r| r.spec == "react-dom/client").unwrap();
+        assert!(rdc.is_fallback_root, "implicit react-dom/client must be fallback root");
+        let jsx_rt = roots.iter().find(|r| r.spec == "react/jsx-runtime").unwrap();
+        assert!(jsx_rt.is_fallback_root, "implicit react/jsx-runtime must be fallback root");
+
+        let exts = collect_externals(&manifest);
+        let pins = collect_peer_pins(&manifest);
+        let drei_ext = externals_for_spec("@react-three/drei", &exts);
+        assert!(drei_ext.contains(&"@react-three/fiber".to_string()));
+        assert!(drei_ext.contains(&"three".to_string()));
+        let drei_pins = peer_pins_for_spec("@react-three/drei", &drei_ext, &pins);
+        assert!(
+            drei_pins.iter().any(|(p, v)| p == "@react-three/cannon" && v == "6.6.0"),
+            "expected same-scope sibling pin, got: {drei_pins:?}"
+        );
     }
 }

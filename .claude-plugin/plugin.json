@@ -1,6 +1,6 @@
 {
   "name": "potto",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "A minimal app builder and runtime (macOS, Windows & Web) — zero Node.js, headless verification, and Vite migration skills.",
   "author": {
     "name": "Tsering Yuu",

@@ -51,7 +51,7 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
     let allows = spec_file.all_allows();
 
     let prev_verdict = load_verdict(&app_dir);
-    let source_sha256 = compute_source_sha256(&app_dir)?;
+    let mut source_sha256 = compute_source_sha256(&app_dir)?;
 
     let mut raw_findings: Vec<Finding> = Vec::new();
     let mut checks_total = 0usize;
@@ -427,6 +427,14 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
+    // Re-hash after writing any in-app screenshot so `potto verify --screenshot shot.png &&
+    // potto pack --verified` never treats verify's own screenshot output as a source edit.
+    if saved_screenshot.is_some() {
+        if let Ok(refreshed) = compute_source_sha256(&app_dir) {
+            source_sha256 = refreshed;
+        }
+    }
+
     let verdict = Verdict {
         schema: 1,
         ok,
@@ -506,7 +514,7 @@ fn collect_runtime_findings(
                         .as_deref()
                         .map(|u| {
                             u.starts_with("potto://")
-                                || u.starts_with("https://potto.localhost")
+                                || u.starts_with("https://potto.")
                                 || u.starts_with('/')
                                 || u.starts_with("./")
                         })

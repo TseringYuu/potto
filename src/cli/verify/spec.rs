@@ -129,6 +129,12 @@ pub struct ContractAction {
     pub code: Option<String>,
     #[serde(default)]
     pub append: Option<bool>,
+    #[serde(default)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    pub y: Option<f64>,
+    #[serde(default)]
+    pub at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

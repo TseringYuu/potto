@@ -9,6 +9,25 @@ use oxc_parser::Parser;
 use oxc_span::SourceType;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+#[derive(Default)]
+struct ModExports {
+    named: HashSet<String>,
+    star_targets: Vec<String>,
+    has_default: bool,
+    default_reexport_from: Option<String>,
+    default_local_ident: Option<String>,
+    default_cjs_ns_ident: Option<String>,
+}
+
+impl DefaultExportLookup for ModExports {
+    fn has_def(&self) -> bool {
+        self.has_default
+    }
+    fn def_reexport_target(&self) -> Option<&str> {
+        self.default_reexport_from.as_deref()
+    }
+}
+
 /// Generic CJS-to-ESM named export bridge across mirrored `/__pkg__/*.mjs` modules.
 /// Detects any `import { X } from "/__pkg__/target.mjs"` where `target.mjs` (and its
 /// `export *` chain) omits static export `X` due to dynamic CJS `Object.keys().forEach(...)`
@@ -18,16 +37,6 @@ pub fn patch_missing_cjs_named_exports(
     js_modules: &mut HashMap<String, String>,
     extra_demanded: &HashMap<String, BTreeSet<String>>,
 ) -> usize {
-    #[derive(Default)]
-    struct ModExports {
-        named: HashSet<String>,
-        star_targets: Vec<String>,
-        has_default: bool,
-        default_reexport_from: Option<String>,
-        default_local_ident: Option<String>,
-        default_cjs_ns_ident: Option<String>,
-    }
-
     let mut info: HashMap<String, ModExports> = HashMap::new();
     let mut demanded: HashMap<String, BTreeSet<String>> = extra_demanded.clone();
 
@@ -127,6 +136,26 @@ pub fn patch_missing_cjs_named_exports(
         info.insert(fname.clone(), me);
     }
 
+    fn has_real_default_export(
+        fname: &str,
+        info: &HashMap<String, ModExports>,
+        visited: &mut HashSet<String>,
+    ) -> bool {
+        if !visited.insert(fname.to_string()) {
+            return false;
+        }
+        let Some(me) = info.get(fname) else {
+            return true; // Unknown external target: do not strip conservatively
+        };
+        if !me.has_default {
+            return false;
+        }
+        if let Some(ref target) = me.default_reexport_from {
+            return has_real_default_export(target, info, visited);
+        }
+        true
+    }
+
     fn has_named_export(
         fname: &str,
         name: &str,
@@ -151,6 +180,34 @@ pub fn patch_missing_cjs_named_exports(
     }
 
     let mut patched_count = 0usize;
+
+    // 0a. Strip invalid `export { default } from "/__pkg__/target.mjs"` when `target.mjs`
+    //     has no `default` export (e.g. `esm.sh` wrapper stubs for named-only bundles like `recharts@2.12.5`),
+    //     preventing fatal `SyntaxError: Export 'default' is not defined` in WebKit/V8.
+    let invalid_default_reexporters: Vec<String> = info
+        .iter()
+        .filter_map(|(fname, me)| {
+            let target = me.default_reexport_from.as_ref()?;
+            if !has_real_default_export(target, &info, &mut HashSet::new()) {
+                Some(fname.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    for fname in invalid_default_reexporters {
+        if let Some(code) = js_modules.get_mut(&fname) {
+            let stripped = strip_invalid_default_reexports(code, &info);
+            if stripped != *code {
+                *code = stripped;
+                patched_count += 1;
+                if let Some(me) = info.get_mut(&fname) {
+                    me.has_default = false;
+                    me.default_reexport_from = None;
+                }
+            }
+        }
+    }
 
     // 0. Fix esm.sh CJS require() namespace helper so dynamically attached CJS exports
     //    on `m.default` are visible on `require(pkg)` alongside static ESM exports.
@@ -251,6 +308,99 @@ pub fn patch_missing_cjs_named_exports(
         }
     }
     patched_count
+}
+
+fn strip_invalid_default_reexports<T>(src: &str, info: &HashMap<String, T>) -> String
+where
+    T: DefaultExportLookup,
+{
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, src, SourceType::mjs()).parse();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+
+    for stmt in &parsed.program.body {
+        if let Statement::ExportNamedDeclaration(decl) = stmt {
+            let Some(ref source_lit) = decl.source else {
+                continue;
+            };
+            let Some(target) = source_lit.value.as_str().strip_prefix("/__pkg__/") else {
+                continue;
+            };
+            if target_has_default(target, info, &mut HashSet::new()) {
+                continue;
+            }
+            let has_default_spec = decl
+                .specifiers
+                .iter()
+                .any(|s| export_name_str(&s.exported) == "default" || export_name_str(&s.local) == "default");
+            if !has_default_spec {
+                continue;
+            }
+            let kept: Vec<String> = decl
+                .specifiers
+                .iter()
+                .filter(|s| {
+                    export_name_str(&s.exported) != "default" && export_name_str(&s.local) != "default"
+                })
+                .map(|s| {
+                    let loc = export_name_str(&s.local);
+                    let exp = export_name_str(&s.exported);
+                    if loc == exp {
+                        loc
+                    } else {
+                        format!("{loc} as {exp}")
+                    }
+                })
+                .collect();
+            let repl = if kept.is_empty() {
+                "/* potto stripped invalid default re-export */".to_string()
+            } else {
+                let src_q = serde_json::to_string(source_lit.value.as_str())
+                    .unwrap_or_else(|_| format!("\"{}\"", source_lit.value));
+                format!("export {{ {} }} from {src_q};", kept.join(", "))
+            };
+            let s = decl.span.start as usize;
+            let e = decl.span.end as usize;
+            if e <= src.len() && s < e {
+                edits.push((s, e, repl));
+            }
+        }
+    }
+
+    if edits.is_empty() {
+        return src.to_string();
+    }
+    edits.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut out = src.to_string();
+    for (s, e, rep) in edits {
+        out.replace_range(s..e, &rep);
+    }
+    out
+}
+
+trait DefaultExportLookup {
+    fn has_def(&self) -> bool;
+    fn def_reexport_target(&self) -> Option<&str>;
+}
+
+fn target_has_default<T: DefaultExportLookup>(
+    fname: &str,
+    info: &HashMap<String, T>,
+    visited: &mut HashSet<String>,
+) -> bool {
+    if !visited.insert(fname.to_string()) {
+        return false;
+    }
+    let Some(me) = info.get(fname) else {
+        return true;
+    };
+    if !me.has_def() {
+        return false;
+    }
+    if let Some(t) = me.def_reexport_target() {
+        return target_has_default(t, info, visited);
+    }
+    true
 }
 
 struct NsMemberCollector<'a> {
@@ -410,5 +560,22 @@ mod tests {
         assert!(mods["zod-v4.mjs"].contains("export { __potto_cjs_exp_lazy as lazy };"));
         assert!(mods["zod-v4.mjs"].contains("export { __potto_cjs_exp_union as union };"));
         assert!(mods["zod-v4.mjs"].contains("export { __potto_cjs_exp_string as string };"));
+    }
+
+    #[test]
+    fn strips_invalid_default_reexport_when_target_lacks_default() {
+        let mut mods = HashMap::new();
+        mods.insert(
+            "recharts-stub.mjs".into(),
+            "export * from \"/__pkg__/recharts-inner.mjs\";\nexport { default } from \"/__pkg__/recharts-inner.mjs\";\n".into(),
+        );
+        mods.insert(
+            "recharts-inner.mjs".into(),
+            "export const LineChart = () => null;\nexport const BarChart = () => null;\n".into(),
+        );
+        let patched = patch_missing_cjs_named_exports(&mut mods, &HashMap::new());
+        assert_eq!(patched, 1);
+        assert!(!mods["recharts-stub.mjs"].contains("export { default }"));
+        assert!(mods["recharts-stub.mjs"].contains("export * from \"/__pkg__/recharts-inner.mjs\";"));
     }
 }
