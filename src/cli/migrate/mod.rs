@@ -254,22 +254,6 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
                 let _ = fs::copy(dst_dir.join("index.html"), backup.join("index.html"));
             }
         }
-        // Preserve `tailwind.config.*` under `.potto/` (ignored by JS transpiler/import scan)
-        // so `potto-tailwind` can still read project-specific custom `screens` breakpoints.
-        for tw_cfg in [
-            "tailwind.config.js",
-            "tailwind.config.ts",
-            "tailwind.config.cjs",
-            "tailwind.config.mjs",
-        ] {
-            let src_tw = src_dir.join(tw_cfg);
-            if src_tw.is_file() {
-                let potto_dir = dst_dir.join(".potto");
-                let _ = fs::create_dir_all(&potto_dir);
-                let _ = fs::copy(&src_tw, potto_dir.join(tw_cfg));
-                break;
-            }
-        }
     }
 
     // 5. Hoist `public/` files into app root
@@ -490,47 +474,20 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
     let tailwind_detected = todos
         .iter()
         .any(|t| matches!(t.kind, "TAILWIND_BUILD_PLUGIN" | "TAILWIND_DIRECTIVE"));
-    let sass_detected = todos
-        .iter()
-        .any(|t| matches!(t.kind, "CSS_PREPROCESSOR" | "PREPROCESSOR_CSS"));
-    let vue_detected = !vue_files.is_empty()
-        || todos.iter().any(|t| t.kind == "VUE_SFC_IMPORT");
-    let mut recommended_plugins: Vec<Value> = Vec::new();
-    if sass_detected {
-        recommended_plugins.push(json!({
-            "name": "sass",
-            "install": "potto plugin install sass --save",
-            "reason": "Project uses .scss/.sass stylesheets; zero-Node Dart Sass companion precompiler compiles them automatically."
-        }));
-    }
-    if vue_detected {
-        recommended_plugins.push(json!({
-            "name": "vue",
-            "install": "potto plugin install vue --save",
-            "reason": "Project uses Vue 3 .vue Single File Components; zero-Node Vue SFC companion precompiler compiles them into .vue.ts + .vue.css."
-        }));
-    }
-    if tailwind_detected {
-        recommended_plugins.push(json!({
-            "name": "tailwind",
-            "install": "potto plugin install tailwind --save",
-            "reason": "Optional ONLY if user declines refactoring Tailwind CSS to native CSS."
-        }));
-    }
     let user_decision_required = if tailwind_detected {
         json!({
             "topic": "tailwind_css",
-            "prompt_for_user": "This project uses Tailwind CSS. Would you like to refactor the CSS away from Tailwind into clean native CSS (Recommended), or keep Tailwind using the zero-Node `potto-tailwind` companion compiler?",
+            "prompt_for_user": "This project uses Tailwind CSS. Would you like to refactor the CSS into clean native CSS (Recommended for zero-Node potto apps), keep your existing Vite/Tailwind build via BYO dist/, or attach an external precompile plugin?",
             "options": [
                 {
                     "id": "refactor_native_css",
                     "recommended": true,
-                    "summary": "Refactor Tailwind utility classes into clean native CSS + CSS custom properties (zero extra compiler)."
+                    "summary": "Refactor Tailwind utility classes into clean native CSS + CSS custom properties (100% zero-Node, zero extra compiler)."
                 },
                 {
-                    "id": "use_potto_tailwind",
+                    "id": "use_external_plugin_or_byo",
                     "recommended": false,
-                    "summary": "Keep Tailwind classes via the standalone zero-Node `potto-tailwind` compiler (`[build] tailwind = true` in app.toml)."
+                    "summary": "Either build with your existing toolchain (BYO dist/) or attach a custom external plugin under `[plugins]` (see examples/plugins/potto-plugin-tailwind)."
                 }
             ]
         })
@@ -578,7 +535,6 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
             "total": todos.len(),
         },
         "tailwind_detected": tailwind_detected,
-        "recommended_plugins": recommended_plugins,
         "user_decision_required": user_decision_required,
         "sync": sync_report,
         "sync_error": sync_error,

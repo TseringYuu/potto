@@ -451,7 +451,7 @@ pub(super) fn audit_css_file(rel: &str, raw: &str, todos: &mut Vec<MigrateTodo>)
                 file: rel.to_string(),
                 line: idx + 1,
                 message: format!("Tailwind build directive `{t}` will not be processed without Node/PostCSS."),
-                hint: "ASK THE USER FIRST: (1, Recommended) Refactor CSS away from Tailwind into native CSS + custom properties; (2) If the user declines refactoring, enable `[build] tailwind = true` in `app.toml` and run `potto-tailwind <dir> --rewrite-entry` to compile Tailwind with zero Node.js.".into(),
+                hint: "ASK THE USER FIRST: (1, Recommended) Refactor CSS away from Tailwind into native CSS + custom properties; (2) Use BYO dist/ build or attach a custom external precompile plugin (see examples/plugins/potto-plugin-tailwind).".into(),
             });
         } else if t.contains("@import \"tw-animate-css\"") || t.contains("@import 'tw-animate-css'") {
             todos.push(MigrateTodo {
@@ -459,8 +459,8 @@ pub(super) fn audit_css_file(rel: &str, raw: &str, todos: &mut Vec<MigrateTodo>)
                 kind: "TW_ANIMATE_CSS",
                 file: rel.to_string(),
                 line: idx + 1,
-                message: format!("Directive `{t}` will 404 unless removed or rewritten by `potto-tailwind --rewrite-entry`."),
-                hint: "Run `potto-tailwind <dir> --rewrite-entry` or remove the `@import 'tw-animate-css'` line.".into(),
+                message: format!("Directive `{t}` will 404 unless removed or precompiled externally."),
+                hint: "Remove `@import 'tw-animate-css'` and use native CSS animations, or precompile externally.".into(),
             });
         } else if t.starts_with("@config ") {
             todos.push(MigrateTodo {
@@ -469,7 +469,7 @@ pub(super) fn audit_css_file(rel: &str, raw: &str, todos: &mut Vec<MigrateTodo>)
                 file: rel.to_string(),
                 line: idx + 1,
                 message: format!("Tailwind CSS directive `{t}` is ignored by native browsers."),
-                hint: "Remove `@config` or run `potto-tailwind --rewrite-entry`.".into(),
+                hint: "Remove `@config` when refactoring to native CSS, or precompile externally.".into(),
             });
         }
     }

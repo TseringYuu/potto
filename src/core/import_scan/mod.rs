@@ -91,7 +91,12 @@ fn walk_dir(root: &Path, dir: &Path, raw_dirs: &[String], scan: &mut AppImportSc
             match ext.as_str() {
                 "js" | "mjs" => {
                     if let Ok(src) = fs::read_to_string(&path) {
-                        scan_script(&src, SourceType::mjs(), scan);
+                        if !scan_script(&src, SourceType::mjs(), scan)
+                            && ext == "js"
+                            && scan_script(&src, SourceType::jsx(), scan)
+                        {
+                            scan.has_jsx = true;
+                        }
                     }
                 }
                 "ts" | "mts" => {
@@ -135,9 +140,12 @@ fn walk_dir(root: &Path, dir: &Path, raw_dirs: &[String], scan: &mut AppImportSc
     Ok(())
 }
 
-pub fn scan_script(source: &str, source_type: SourceType, scan: &mut AppImportScan) {
+pub fn scan_script(source: &str, source_type: SourceType, scan: &mut AppImportScan) -> bool {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, source_type).parse();
+    if !parsed.errors.is_empty() && !source_type.is_jsx() {
+        return false;
+    }
 
     for stmt in &parsed.program.body {
         match stmt {
@@ -225,6 +233,7 @@ pub fn scan_script(source: &str, source_type: SourceType, scan: &mut AppImportSc
             }
         }
     }
+    true
 }
 
 /// Extracts all static + nested dynamic JS module specifier spans `(start, end, spec)`

@@ -137,7 +137,7 @@ fn tool_sync(args: &Value) -> Result<Value> {
 fn tool_check(args: &Value) -> Result<Value> {
     let dir = dir_arg(args);
     let m = AppManifest::load_from_dir(&dir)?;
-    crate::core::tailwind_hook::ensure_compiled(&dir, &m)?;
+    let _ = crate::core::plugin_host::run_precompile_plugins(&dir, &m, "auto")?;
     let _p = PermissionPolicy::from_config(&dir, &m.permissions)?;
     let cfg = TranspileConfig::from_manifest(&dir, &m);
     let diagnostics = transpiler::check_app_scripts(&dir, &cfg)?;
@@ -165,7 +165,7 @@ fn tool_eval(args: &Value) -> Result<Value> {
     let dir = dir_arg(args);
     let headless = args.get("headless").and_then(Value::as_bool).unwrap_or(true);
     let m = AppManifest::load_from_dir(&dir)?;
-    crate::core::tailwind_hook::ensure_compiled(&dir, &m)?;
+    let _ = crate::core::plugin_host::run_precompile_plugins(&dir, &m, "auto")?;
     let _p = PermissionPolicy::from_config(&dir, &m.permissions)?;
     let (_, sync_report) = deps::ensure_synced(&dir, &m, false)?;
     let cfg = TranspileConfig::from_manifest(&dir, &m);
@@ -349,7 +349,7 @@ fn tool_definitions() -> Value {
         { "name": "potto_events", "description": "Drain GUI-to-Agent events or push an Agent-to-GUI event.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "wait_ms": { "type": "integer" }, "push": { "type": "object" } } } },
         { "name": "potto_pack", "description": "Package app with zero compiler into macOS .app, Windows .exe, or static Web (set verified=true to gate on a fresh passing potto_verify verdict).", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "target": { "type": "string", "enum": ["macos", "windows", "web"] }, "out": { "type": "string" }, "sign": { "type": "string" }, "verified": { "type": "boolean" } } } },
         { "name": "potto_migrate", "description": "Migrate an existing Node.js + Vite + React/Preact/Vue app into a zero-Node potto project (scaffolds app.toml, rewrites aliases/env/JSON/asset imports, hoists public/, syncs deps, and reports remaining todos).", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "out": { "type": "string" }, "dry_run": { "type": "boolean" }, "no_sync": { "type": "boolean" } } } },
-        { "name": "potto_plugin", "description": "Search, list, install, remove, or run zero-Node companion precompiler plugins (tailwind, sass, vue, or custom) from the potto plugin registry.", "inputSchema": { "type": "object", "properties": { "action": { "type": "string", "enum": ["search", "list", "install", "remove", "run"] }, "query": { "type": "string" }, "name": { "type": "string" }, "dir": { "type": "string" }, "save": { "type": "boolean" } }, "required": ["action"] } }
+        { "name": "potto_plugin", "description": "Manage and run external user/community precompile plugins speaking the Potto JSON hook protocol (`--plugin-manifest` / `--plugin-run`). Potto ships no official plugins (see examples/plugins/potto-plugin-tailwind).", "inputSchema": { "type": "object", "properties": { "action": { "type": "string", "enum": ["search", "list", "install", "remove", "run"] }, "query": { "type": "string" }, "name": { "type": "string" }, "dir": { "type": "string" }, "save": { "type": "boolean" } }, "required": ["action"] } }
     ])
 }
 

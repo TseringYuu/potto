@@ -113,9 +113,8 @@ install_skills() {
 install_from_source() {
   command -v cargo >/dev/null 2>&1 || die "Rust toolchain (cargo) not found. Install from https://rustup.rs"
   [ -f "$SCRIPT_DIR/Cargo.toml" ] || die "--from-source must be run from a cloned potto repository."
-  info "Building potto + potto-runtime (ultra-lean stub) + official zero-Node plugins (tailwind, sass, vue) from source..."
-  (cd "$SCRIPT_DIR" && cargo build --release --bin potto --bin potto-tailwind --bin potto-plugin-vue)
-  (cd "$SCRIPT_DIR" && cargo build --release --features plugin-sass --bin potto-plugin-sass)
+  info "Building potto (CLI) + potto-runtime (ultra-lean stub) from source..."
+  (cd "$SCRIPT_DIR" && cargo build --release --bin potto)
   os="$(uname -s)"
   if [ "$os" = "Darwin" ]; then
     (cd "$SCRIPT_DIR" && cargo build --release --no-default-features --bin potto-runtime)
@@ -125,11 +124,8 @@ install_from_source() {
   mkdir -p "$INSTALL_DIR"
   cp "$SCRIPT_DIR/target/release/potto" "$INSTALL_DIR/potto"
   cp "$SCRIPT_DIR/target/release/potto-runtime" "$INSTALL_DIR/potto-runtime"
-  cp "$SCRIPT_DIR/target/release/potto-tailwind" "$INSTALL_DIR/potto-tailwind"
-  cp "$SCRIPT_DIR/target/release/potto-plugin-sass" "$INSTALL_DIR/potto-plugin-sass"
-  cp "$SCRIPT_DIR/target/release/potto-plugin-vue" "$INSTALL_DIR/potto-plugin-vue"
-  chmod 755 "$INSTALL_DIR/potto" "$INSTALL_DIR/potto-runtime" "$INSTALL_DIR/potto-tailwind" "$INSTALL_DIR/potto-plugin-sass" "$INSTALL_DIR/potto-plugin-vue"
-  info "Installed potto + potto-runtime + potto-tailwind + potto-plugin-sass + potto-plugin-vue -> $INSTALL_DIR"
+  chmod 755 "$INSTALL_DIR/potto" "$INSTALL_DIR/potto-runtime"
+  info "Installed potto + potto-runtime -> $INSTALL_DIR"
 }
 
 install_from_release() {
@@ -184,13 +180,7 @@ install_from_release() {
   cp "$tmp_dir/potto" "$INSTALL_DIR/potto"
   cp "$tmp_dir/potto-runtime" "$INSTALL_DIR/potto-runtime"
   chmod 755 "$INSTALL_DIR/potto" "$INSTALL_DIR/potto-runtime"
-  for plugin_bin in potto-tailwind potto-plugin-sass potto-plugin-vue; do
-    if [ -f "$tmp_dir/$plugin_bin" ]; then
-      cp "$tmp_dir/$plugin_bin" "$INSTALL_DIR/$plugin_bin"
-      chmod 755 "$INSTALL_DIR/$plugin_bin"
-    fi
-  done
-  info "Installed potto ${VERSION} + potto-runtime (+ bundled plugins) -> $INSTALL_DIR"
+  info "Installed potto ${VERSION} + potto-runtime -> $INSTALL_DIR"
 
   # Optionally cache Windows runtime stub for macOS -> Windows cross-packing if published
   win_stub="potto-runtime-${VERSION}-x86_64-pc-windows-msvc.exe"

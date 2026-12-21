@@ -13,8 +13,6 @@ pub mod policy;
 #[cfg(feature = "dev-cli")]
 pub mod snapshot;
 #[cfg(feature = "dev-cli")]
-pub mod tailwind_hook;
-#[cfg(feature = "dev-cli")]
 pub mod transpiler;
 #[cfg(feature = "dev-cli")]
 pub mod types_gen;

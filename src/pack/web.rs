@@ -22,9 +22,7 @@ pub fn pack_web(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> R
     let (lock_opt, _) = deps::ensure_synced(app_dir, manifest, false)?;
     let cfg = TranspileConfig::from_manifest(app_dir, manifest);
 
-    let folder = sanitize_bundle_name(&manifest.name)
-        .replace(' ', "-")
-        .to_ascii_lowercase();
+    let folder = slugify_web_folder(&manifest.name);
     let out_dir = opts.out_dir.join(format!("{folder}-web"));
     if out_dir.exists() {
         fs::remove_dir_all(&out_dir)?;
@@ -393,6 +391,27 @@ fn materialize_css_imports(
     }
     out.push_str(rest);
     Ok(out)
+}
+
+fn slugify_web_folder(raw: &str) -> String {
+    let base = sanitize_bundle_name(raw).to_ascii_lowercase();
+    let mut out = String::with_capacity(base.len());
+    let mut prev_dash = true;
+    for ch in base.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "potto-app".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn make_html_paths_relative(html: &str, web_entry: &str) -> String {

@@ -320,7 +320,7 @@ pub fn run_host(
 ) -> anyhow::Result<()> {
     let app_dir = app_dir.canonicalize()?;
     let manifest = AppManifest::load_from_dir(&app_dir)?;
-    crate::core::tailwind_hook::ensure_compiled(&app_dir, &manifest)?;
+    let _ = crate::core::plugin_host::run_precompile_plugins(&app_dir, &manifest, "auto")?;
     let (lock, _) = deps::ensure_synced(&app_dir, &manifest, false)?;
     let import_map = lock.map(|l| l.imports).unwrap_or_default();
     let policy = PermissionPolicy::from_config(&app_dir, &manifest.permissions)?;
@@ -699,7 +699,7 @@ fn reload_manifest_and_policy(
     app_dir: &Path,
 ) -> Result<(AppManifest, PermissionPolicy, BTreeMap<String, String>), String> {
     let m = AppManifest::load_from_dir(app_dir).map_err(|e| e.to_string())?;
-    let _ = crate::core::tailwind_hook::ensure_compiled(app_dir, &m);
+    let _ = crate::core::plugin_host::run_precompile_plugins(app_dir, &m, "auto");
     let p = PermissionPolicy::from_config(app_dir, &m.permissions).map_err(|e| e.to_string())?;
     let (lock, _) = deps::ensure_synced(app_dir, &m, false).map_err(|e| e.to_string())?;
     let imap = lock.map(|l| l.imports).unwrap_or_default();

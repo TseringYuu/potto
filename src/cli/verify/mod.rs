@@ -44,7 +44,7 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
         .with_context(|| format!("app directory not found: {}", opts.app_dir.display()))?;
 
     let manifest = AppManifest::load_from_dir(&app_dir)?;
-    crate::core::tailwind_hook::ensure_compiled(&app_dir, &manifest)?;
+    let _ = crate::core::plugin_host::run_precompile_plugins(&app_dir, &manifest, "verify")?;
     let _policy = PermissionPolicy::from_config(&app_dir, &manifest.permissions)?;
     let spec_file = VerifySpecFile::load_optional(&app_dir)?;
     let profile = resolve_profile(opts.profile.as_deref(), &spec_file, &manifest)?;
@@ -538,10 +538,38 @@ fn collect_runtime_findings(
                     });
                 }
                 _ => {
-                    // `console.error`: Advisory in migrated & standard; Blocker only in strict.
-                    let severity = match profile {
-                        VerifyProfile::Strict => Severity::Blocker,
-                        VerifyProfile::Migrated | VerifyProfile::Standard => Severity::Advisory,
+                    // `console.error`: Advisory in migrated & standard; Blocker in strict.
+                    // ALSO promote fatal JS error types (`EvalError`/`TypeError`/`ReferenceError`/
+                    // `SyntaxError`) to Blocker when the page is effectively blank/unmounted so
+                    // framework-caught crash white-screens never return a false `ok: true`.
+                    let dom_nodes = report
+                        .get("perf")
+                        .and_then(|p| p.get("dom_nodes"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let interactive_empty = report
+                        .get("interactive_targets")
+                        .and_then(Value::as_array)
+                        .map(|a| a.is_empty())
+                        .unwrap_or(true);
+                    let has_empty_root = report
+                        .get("layout_issues")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .any(|li| li.get("code").and_then(Value::as_str) == Some("EMPTY_ROOT"))
+                        })
+                        .unwrap_or(false);
+                    let is_fatal_js_err = msg.contains("EvalError:")
+                        || msg.contains("TypeError:")
+                        || msg.contains("ReferenceError:")
+                        || msg.contains("SyntaxError:");
+                    let blank_crash = (has_empty_root || (dom_nodes <= 40 && interactive_empty))
+                        && is_fatal_js_err;
+                    let severity = if profile == VerifyProfile::Strict || blank_crash {
+                        Severity::Blocker
+                    } else {
+                        Severity::Advisory
                     };
                     out.push(Finding {
                         rule: "runtime.console_error".into(),
@@ -553,7 +581,11 @@ fn collect_runtime_findings(
                         selector: None,
                         viewport: Some(viewport.into()),
                         message: msg,
-                        hint: Some("Logged via console.error (Advisory in migrated/standard; Blocker only in strict).".into()),
+                        hint: Some(if blank_crash {
+                            "Fatal JS error logged via console.error while page root rendered blank/empty.".into()
+                        } else {
+                            "Logged via console.error (Advisory in migrated/standard; Blocker only in strict).".into()
+                        }),
                     });
                 }
             }

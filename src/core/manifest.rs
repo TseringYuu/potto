@@ -49,8 +49,8 @@ pub struct AppManifest {
     pub permissions: PermissionsConfig,
     #[serde(default)]
     pub verify: VerifyManifestConfig,
-    /// Optional companion plugins declared under `[plugins]` (dev-cli only; 0 bytes in potto-runtime).
-    /// Example: `tailwind = "^0.6"`, `sass = true`, or `vue = { version = "^0.6" }`.
+    /// Optional external plugins declared under `[plugins]` (dev-cli only; 0 bytes in potto-runtime).
+    /// Example: `my_plugin = true` or `my_plugin = { version = "^0.1", order = 50 }`.
     #[cfg(feature = "dev-cli")]
     #[serde(default)]
     pub plugins: BTreeMap<String, PluginEntry>,
@@ -114,14 +114,6 @@ pub struct BuildConfig {
     /// loaded via dynamically constructed paths (e.g. `include = ["levels", "assets/sfx"]`).
     #[serde(default)]
     pub include: Vec<String>,
-    /// Opt-in companion `potto-tailwind` compiler for migrated Tailwind apps whose owner
-    /// declined refactoring CSS to native stylesheets.
-    #[serde(default)]
-    pub tailwind: bool,
-    #[serde(default)]
-    pub tailwind_entry: Option<String>,
-    #[serde(default)]
-    pub tailwind_out: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

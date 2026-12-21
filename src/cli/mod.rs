@@ -143,7 +143,7 @@ fn cmd_check(args: &[String]) -> Result<()> {
     let (dir, json_mode) = parse_dir_and_json(args)?;
     let manifest = AppManifest::load_from_dir(&dir)?;
     let _ = crate::core::types_gen::ensure_sys_types(&dir);
-    crate::core::tailwind_hook::ensure_compiled(&dir, &manifest)?;
+    let _ = crate::core::plugin_host::run_precompile_plugins(&dir, &manifest, "auto")?;
     let _policy = PermissionPolicy::from_config(&dir, &manifest.permissions)?;
     let cfg = TranspileConfig::from_manifest(&dir, &manifest);
     let syntax_errors = transpiler::check_app_scripts(&dir, &cfg)?;
@@ -247,7 +247,7 @@ fn cmd_eval(args: &[String]) -> Result<()> {
         }
     }
     let manifest = AppManifest::load_from_dir(&dir)?;
-    crate::core::tailwind_hook::ensure_compiled(&dir, &manifest)?;
+    let _ = crate::core::plugin_host::run_precompile_plugins(&dir, &manifest, "auto")?;
     let _policy = PermissionPolicy::from_config(&dir, &manifest.permissions)?;
     let (_, sync_report) = deps::ensure_synced(&dir, &manifest, false)?;
     let cfg = TranspileConfig::from_manifest(&dir, &manifest);
@@ -493,7 +493,7 @@ fn cmd_stop(args: &[String]) -> Result<()> {
 fn cmd_dev(args: &[String]) -> Result<()> {
     let (dir, _) = parse_dir_and_json(args)?;
     if let Ok(manifest) = AppManifest::load_from_dir(&dir) {
-        let _ = crate::core::tailwind_hook::ensure_compiled(&dir, &manifest);
+        let _ = crate::core::plugin_host::run_precompile_plugins(&dir, &manifest, "auto");
     }
     let sock = socket_path_for_dir(&dir);
     window::run_host(dir, Some(sock), false, true)

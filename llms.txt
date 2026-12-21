@@ -11,19 +11,17 @@ Targets: macOS (`.app`), Windows (`.exe`), Static Web (CSR/SPA)
 
 `potto` is a minimal, zero-Node, 100% content-agnostic application builder and runtime for macOS, Windows, and Static Web. Like Electron and Tauri, it turns standard web code (HTML, CSS, JS, TS, JSX, TSX) into native desktop applications and static web bundles — without `Node.js`, without `node_modules`, without user-side Rust toolchains, and without injecting any CSS or DOM into `<body>`.
 
-It ships two core native binaries plus an opt-in decentralized plugin ecosystem (zero bytes added to `potto-runtime`):
+It ships **only two core native binaries** (zero official compiler plugins; `potto-runtime` stays `1.3 MB`):
 - `potto` (~4.8 MB): developer & AI-agent CLI + 14-tool MCP server (`init`, `add`, `sync`, `check`, `verify`, `eval`, `inspect`, `act`, `patch`, `rollback`, `events`, `pack`, `migrate`, `plugin`, `serve`, `dev`, `stop`, `mcp`).
 - `potto-runtime` (~1.3 MB): ultra-lean standalone runtime stub embedded into packaged macOS `.app` and Windows `.exe` bundles.
-- Opt-in zero-Node companion plugins (`potto plugin search|list|install|remove|run`, declared in `app.toml [plugins]`):
-  - `tailwind` (`potto-tailwind`): zero-Node Tailwind CSS v3/v4 companion compiler (for migrated Tailwind projects whose owner declined refactoring CSS).
-  - `sass` (`potto-plugin-sass`): pure-Rust Dart Sass (`.scss`/`.sass` -> `.css`) precompiler powered by `grass`.
-  - `vue` (`potto-plugin-vue`): zero-Node, CSP-strict Vue 3 SFC (`.vue` -> `.vue.ts` + `.vue.css`) precompiler powered by OXC.
+- External Plugin Hook Protocol (`potto plugin <list|install|remove|run>`, declared in `app.toml [plugins]`): lets users, communities, or AI agents plug in any external precompiler binary speaking `--plugin-manifest` / `--plugin-run` JSON without bloating `potto` core. Potto does **not** maintain official plugins; see `examples/plugins/potto-plugin-tailwind` for a standalone reference demo.
 
 ### Scope & intentional non-goals
 
 - Supported targets: macOS (`.app`, arm64 & x64), Windows (`.exe`, x64), Static Web (CSR/SPA).
-- Precompiler plugins: `.scss`/`.sass`, `.vue` SFCs, and legacy Tailwind CSS work with zero Node.js via opt-in `potto plugin install <name> --save`.
-- Intentional non-goals: Mobile (iOS/Android), SSR / Node backend frameworks (Next.js/Nuxt server routes), and Node.js C++ native addons (`sharp`, `better-sqlite3`, `node-pty`).
+- Built-in web standards: HTML, native CSS, JS/TS/JSX/TSX, modern ESM libraries.
+- `potto migrate` is an **AI migration assistant scaffold** (plus optional external plugins).
+- Intentional non-goals: Mobile (iOS/Android), SSR / Node backend frameworks (Next.js/Nuxt server routes), Node.js C++ native addons (`sharp`, `better-sqlite3`, `node-pty`), and officially maintaining legacy bundler/SFC/Tailwind compilers inside `potto` core.
 
 ---
 
@@ -242,10 +240,9 @@ background = "#0b0d12"            # optional: native first-frame backdrop (zero 
 
 [build]
 jsx_import_source = "react"       # optional: auto-detected from [plugins]
-# Optional zero-Node companion precompilers (`potto plugin search --json`)
-# sass = "^0.6"                   # pure-Rust Dart Sass (.scss/.sass -> .css)
-# vue = "^0.6"                    # CSP-strict Vue 3 SFC (.vue -> .vue.ts + .vue.css)
-# tailwind = "^0.6"               # migrated Tailwind v3/v4 projects only
+# Optional external/community precompile plugins (`potto plugin install ./path/to/plugin --save`)
+# Potto ships no official plugins; see `examples/plugins/potto-plugin-tailwind` for a reference demo.
+# my_plugin = { version = "^0.1", order = 50 }
 
 [deps] ("react" | "preact")
 # registry = "https://esm.sh"     # optional custom ESM registry
@@ -254,10 +251,9 @@ jsx_import_source = "react"       # optional: auto-detected from [plugins]
 # tailwind = false                # optional: only for migrated Tailwind projects using `potto-tailwind`
 
 [plugins]
-# Optional zero-Node companion precompilers (`potto plugin search --json`)
-# sass = "^0.6"                   # pure-Rust Dart Sass (.scss/.sass -> .css)
-# vue = "^0.6"                    # CSP-strict Vue 3 SFC (.vue -> .vue.ts + .vue.css)
-# tailwind = "^0.6"               # migrated Tailwind v3/v4 projects only
+# Optional external/community precompile plugins (`potto plugin install ./path/to/plugin --save`)
+# Potto ships no official plugins; see `examples/plugins/potto-plugin-tailwind` for a reference demo.
+# my_plugin = { version = "^0.1", order = 50 }
 
 [deps]
 react = "19.0.0"
@@ -296,18 +292,16 @@ Permission tokens:
 ---
 
 ## Zero-Node Open-Source Ecosystem (`[plugins]
-# Optional zero-Node companion precompilers (`potto plugin search --json`)
-# sass = "^0.6"                   # pure-Rust Dart Sass (.scss/.sass -> .css)
-# vue = "^0.6"                    # CSP-strict Vue 3 SFC (.vue -> .vue.ts + .vue.css)
-# tailwind = "^0.6"               # migrated Tailwind v3/v4 projects only
+# Optional external/community precompile plugins (`potto plugin install ./path/to/plugin --save`)
+# Potto ships no official plugins; see `examples/plugins/potto-plugin-tailwind` for a reference demo.
+# my_plugin = { version = "^0.1", order = 50 }
 
 [deps]`)
 
 - Use standard npm packages (`react`, `preact`, `vue`, `antd`, `echarts`, `recharts`, `three`, `katex`, `highlight.js`, `marked`, `lucide-react`, `zustand`, `zod`, `date-fns`, `@tanstack/react-table`, `d3`, `immer`, `clsx`, `xlsx`, etc.) by declaring them in `[plugins]
-# Optional zero-Node companion precompilers (`potto plugin search --json`)
-# sass = "^0.6"                   # pure-Rust Dart Sass (.scss/.sass -> .css)
-# vue = "^0.6"                    # CSP-strict Vue 3 SFC (.vue -> .vue.ts + .vue.css)
-# tailwind = "^0.6"               # migrated Tailwind v3/v4 projects only
+# Optional external/community precompile plugins (`potto plugin install ./path/to/plugin --save`)
+# Potto ships no official plugins; see `examples/plugins/potto-plugin-tailwind` for a reference demo.
+# my_plugin = { version = "^0.1", order = 50 }
 
 [deps]` or running `potto add`. See `docs/compatibility.md` for the live-measured 16/16 compatibility matrix.
 - Downloaded ESM modules are cached globally across projects (`~/Library/Caches/potto/pkg` on macOS, `%LOCALAPPDATA%\potto\pkg` on Windows; override via `POTTO_CACHE_DIR`, disable via `POTTO_NO_CACHE=1`, customize registries via `POTTO_REGISTRY` / `POTTO_FALLBACK_REGISTRY`).
@@ -375,10 +369,9 @@ potto migrate ./my-vite-app --out ./my-potto-app --json
 
 Automatically handled:
 - Converts `package.json` dependencies into `app.toml [plugins]
-# Optional zero-Node companion precompilers (`potto plugin search --json`)
-# sass = "^0.6"                   # pure-Rust Dart Sass (.scss/.sass -> .css)
-# vue = "^0.6"                    # CSP-strict Vue 3 SFC (.vue -> .vue.ts + .vue.css)
-# tailwind = "^0.6"               # migrated Tailwind v3/v4 projects only
+# Optional external/community precompile plugins (`potto plugin install ./path/to/plugin --save`)
+# Potto ships no official plugins; see `examples/plugins/potto-plugin-tailwind` for a reference demo.
+# my_plugin = { version = "^0.1", order = 50 }
 
 [deps]` (skipping build-only tools like `vite`, `typescript`, `eslint`, `@types/*`, `@tauri-apps/*`, `src-tauri/`, `target/`, `__tests__/`).
 - If `src-tauri/tauri.conf.json` exists, imports window dimensions/titlebar (`overlay`/`native`), `icon.png`, and `src-tauri/resources/` (setting `[build] raw_dirs = ["resources"]`).
@@ -399,17 +392,15 @@ Every CLI subcommand supports `-h` / `--help` and `--json`.
 | :--- | :--- | :--- |
 | `potto init [dir] [--template minimal\|ts\|react] [--name <t>]` | `potto_init` | Scaffold a zero-Node app with native CSS, `potto.verify.toml`, and `.potto/potto-sys.d.ts` |
 | `potto add [--dir <d>] <pkg[@ver]...>` | `potto_add` | Add npm ESM package(s) to `[plugins]
-# Optional zero-Node companion precompilers (`potto plugin search --json`)
-# sass = "^0.6"                   # pure-Rust Dart Sass (.scss/.sass -> .css)
-# vue = "^0.6"                    # CSP-strict Vue 3 SFC (.vue -> .vue.ts + .vue.css)
-# tailwind = "^0.6"               # migrated Tailwind v3/v4 projects only
+# Optional external/community precompile plugins (`potto plugin install ./path/to/plugin --save`)
+# Potto ships no official plugins; see `examples/plugins/potto-plugin-tailwind` for a reference demo.
+# my_plugin = { version = "^0.1", order = 50 }
 
 [deps]` and mirror offline to `.potto/pkg/` + `potto.lock` |
 | `potto sync [dir] [--force]` | `potto_sync` | Sync `[plugins]
-# Optional zero-Node companion precompilers (`potto plugin search --json`)
-# sass = "^0.6"                   # pure-Rust Dart Sass (.scss/.sass -> .css)
-# vue = "^0.6"                    # CSP-strict Vue 3 SFC (.vue -> .vue.ts + .vue.css)
-# tailwind = "^0.6"               # migrated Tailwind v3/v4 projects only
+# Optional external/community precompile plugins (`potto plugin install ./path/to/plugin --save`)
+# Potto ships no official plugins; see `examples/plugins/potto-plugin-tailwind` for a reference demo.
+# my_plugin = { version = "^0.1", order = 50 }
 
 [deps]` with AST on-demand tree-shaking and cross-project offline cache |
 | `potto check [dir]` | `potto_check` | Validate `app.toml` schema, permissions, and JS/JSX/TS/TSX syntax |

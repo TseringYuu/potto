@@ -15,7 +15,7 @@ description: >-
 ## Hard Boundaries & Styling Policy
 - **Supported targets**: macOS `.app`, Windows `.exe`, static Web SPA (`potto pack --target macos|windows|web`).
 - **Out of scope**: Mobile (iOS/Android), SSR/Node backend servers, and Node.js C++ native addons (`sharp`, `better-sqlite3`, `node-pty`). Use `potto:sys` (`db` SQLite, `fs`, `exec`, `net`, `dialog`, `clipboard`) instead.
-- **Styling Policy for NEW Apps**: **Do NOT use Tailwind CSS or Node CSS preprocessors when creating a new `potto` app.** Write clean native CSS directly (modern WKWebView & Chromium support CSS Custom Properties `--var`, CSS Grid/Flexbox, `:has()`, `color-mix()`, and native CSS nesting with zero build step). Opt-in zero-Node precompiler plugins (`sass`, `vue`, and migrated-only `tailwind`) are available via `potto plugin search` / `potto plugin install <name> --save` (`[plugins]` in `app.toml`, adding `0 B` to `potto-runtime`).
+- **Styling Policy for NEW Apps**: **Do NOT use Tailwind CSS or Node CSS preprocessors when creating a new `potto` app.** Write clean native CSS directly (modern WKWebView & Chromium support CSS Custom Properties `--var`, CSS Grid/Flexbox, `:has()`, `color-mix()`, and native CSS nesting with zero build step). Potto core ships zero official compiler plugins; external user/community precompilers can be attached via `potto plugin install <path> --save` (`[plugins]` in `app.toml`, adding `0 B` to `potto-runtime`; see `examples/plugins/potto-plugin-tailwind` for a reference demo).
 
 ---
 

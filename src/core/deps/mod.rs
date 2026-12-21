@@ -121,9 +121,8 @@ pub fn ensure_synced(
             },
         ));
     }
-    // Run enabled precompile plugins (e.g. `vue`, `sass`) before AST import scanning so
-    // bare npm imports inside `.vue` `<script setup>` or `.scss` stylesheets are discovered.
-    crate::core::tailwind_hook::ensure_compiled(app_dir, manifest)?;
+    // Run any user-declared external precompile plugins before AST import scanning.
+    let _ = crate::core::plugin_host::run_precompile_plugins(app_dir, manifest, "auto")?;
     let scan = scan_app_imports_excluding(app_dir, &manifest.build.raw_dirs).unwrap_or_default();
     if !force {
         if let Some(lock) = load_fresh_lock(app_dir, manifest, &scan) {

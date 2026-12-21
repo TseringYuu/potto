@@ -441,16 +441,20 @@ pub(super) async fn mirror_all(
             let wanted = wanted_by_url.get(&req_url).cloned().flatten();
 
             let mut local_name = local_filename_for(&final_url, &content_type, wanted.as_ref());
-            // Wrap JS-imported `.json` modules into valid ES modules so WebViews never fail with
-            // `'application/json' is not a valid JavaScript MIME type for module script`.
-            if is_json_content(&local_name, &content_type) && js_imported_urls.contains(&req_url) {
+            // Ensure JS-imported `.json` modules ALWAYS have a `.mjs` extension and valid ESM
+            // body (wrapping raw JSON via `wrap_json_as_esm`, or keeping already-ESM `.json`
+            // responses from `esm.sh`) so WebViews never fail with application/json MIME errors.
+            if (is_json_content(&local_name, &content_type)
+                || local_name.to_ascii_lowercase().ends_with(".json"))
+                && js_imported_urls.contains(&req_url)
+            {
                 if let Ok(json_text) = std::str::from_utf8(&bytes) {
                     if let Some(esm_wrapped) = wrap_json_as_esm(json_text) {
                         bytes = esm_wrapped.into_bytes();
-                        content_type = "application/javascript; charset=utf-8".to_string();
-                        if !local_name.ends_with(".mjs") {
-                            local_name.push_str(".mjs");
-                        }
+                    }
+                    content_type = "application/javascript; charset=utf-8".to_string();
+                    if !local_name.ends_with(".mjs") {
+                        local_name.push_str(".mjs");
                     }
                 }
             }
@@ -564,6 +568,15 @@ pub(super) async fn mirror_all(
             }
 
             raw_modules.insert(local_name, (final_url, bytes, content_type));
+            let fetched_total = stats.global_cache_hits + stats.network_fetches;
+            if fetched_total > 0 && fetched_total % 50 == 0 {
+                eprintln!(
+                    "[potto sync] mirrored {fetched_total} modules ({} network, {} cached, {} queued)...",
+                    stats.network_fetches,
+                    stats.global_cache_hits,
+                    queue.len()
+                );
+            }
         }
     }
 
@@ -609,9 +622,15 @@ pub(super) async fn mirror_all(
         }
     }
     let _cjs_bridged = patch_missing_cjs_named_exports(&mut rewritten_js, &user_demanded);
+    // Fixpoint content-hash deduplication across mirrored `.mjs` modules so identical bundles
+    // fetched via distinct semver/query URLs share a single ES module singleton in the WebView.
+    let deduped_names = dedup_identical_js_modules(&mut rewritten_js, &mut url_to_local);
 
     let mut locked_files = BTreeMap::new();
     for (local_name, final_url, raw_opt) in final_entries {
+        if raw_opt.is_none() && deduped_names.contains(&local_name) {
+            continue;
+        }
         let final_bytes = match raw_opt {
             Some(b) => b,
             None => rewritten_js.remove(&local_name).unwrap_or_default().into_bytes(),
@@ -645,6 +664,61 @@ pub(super) async fn mirror_all(
     };
     fs::write(app_dir.join(LOCK_FILE), serde_json::to_vec_pretty(&lock)?)?;
     Ok((lock, stats))
+}
+
+/// Iteratively collapses mirrored `.mjs` modules with identical SHA-256 content into a single
+/// canonical filename and rewrites all `/__pkg__/` references + `url_to_local` mappings until
+/// fixpoint. Prevents duplicate ES module singletons (e.g. Chart.js registries, React Contexts).
+fn dedup_identical_js_modules(
+    rewritten_js: &mut HashMap<String, String>,
+    url_to_local: &mut HashMap<String, String>,
+) -> HashSet<String> {
+    let mut removed_all = HashSet::new();
+    for _pass in 0..8 {
+        let mut by_hash: HashMap<String, Vec<String>> = HashMap::new();
+        for (name, body) in rewritten_js.iter() {
+            let hash = hex::encode(Sha256::digest(body.as_bytes()));
+            by_hash.entry(hash).or_default().push(name.clone());
+        }
+        let mut alias_map: HashMap<String, String> = HashMap::new();
+        for mut group in by_hash.into_values() {
+            if group.len() < 2 {
+                continue;
+            }
+            group.sort();
+            let canonical = group[0].clone();
+            for dup in group.into_iter().skip(1) {
+                alias_map.insert(dup, canonical.clone());
+            }
+        }
+        if alias_map.is_empty() {
+            break;
+        }
+        for dup in alias_map.keys() {
+            rewritten_js.remove(dup);
+            removed_all.insert(dup.clone());
+        }
+        // Rewrite `/__pkg__/<dup>` -> `/__pkg__/<canonical>` in remaining modules
+        for body in rewritten_js.values_mut() {
+            if !body.contains("/__pkg__/") {
+                continue;
+            }
+            for (dup, canonical) in &alias_map {
+                let needle = format!("/__pkg__/{dup}");
+                if body.contains(&needle) {
+                    let repl = format!("/__pkg__/{canonical}");
+                    *body = body.replace(&needle, &repl);
+                }
+            }
+        }
+        // Update url_to_local map so importmap entries point directly to the canonical module
+        for target in url_to_local.values_mut() {
+            if let Some(canonical) = alias_map.get(target.as_str()) {
+                *target = canonical.clone();
+            }
+        }
+    }
+    removed_all
 }
 
 fn merge_wanted(
@@ -766,7 +840,7 @@ async fn fetch_with_retry(client: &reqwest::Client, url: &str) -> Result<(Url, V
                             last_err = Some(anyhow::Error::new(e).context(format!("failed reading body of {url}")));
                         }
                     }
-                } else if status.as_u16() == 429 || status.is_server_error() {
+                } else if status.as_u16() == 408 || status.as_u16() == 429 || status.is_server_error() {
                     last_err = Some(anyhow::anyhow!("HTTP {status} fetching dependency {url}"));
                 } else {
                     bail!("HTTP {status} fetching dependency {url}");
@@ -888,7 +962,7 @@ async fn resolve_latest_from_registry(
                         }
                     }
                     return Ok("latest".into());
-                } else if status.as_u16() == 429 || status.is_server_error() {
+                } else if status.as_u16() == 408 || status.as_u16() == 429 || status.is_server_error() {
                     last_err = Some(anyhow::anyhow!(
                         "failed to resolve latest version for '{pkg}' (HTTP {status})"
                     ));
@@ -1308,5 +1382,25 @@ import "katex/dist/katex.min.css";
                 "https://esm.sh/date-fns@%3E=2.0.0/format?target=es2022".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn dedups_identical_mirrored_js_modules_and_rewrites_transitive_importers() {
+        let mut js = HashMap::new();
+        js.insert("aaa-chart.mjs".into(), "export const REGISTRY = new Map();".into());
+        js.insert("zzz-chart.mjs".into(), "export const REGISTRY = new Map();".into());
+        js.insert(
+            "adapter.mjs".into(),
+            "import { REGISTRY } from \"/__pkg__/zzz-chart.mjs\"; export default REGISTRY;".into(),
+        );
+        let mut url_to_local = HashMap::new();
+        url_to_local.insert("https://esm.sh/chart.js@4.6.3".into(), "aaa-chart.mjs".into());
+        url_to_local.insert("https://esm.sh/chart.js@^4.1.1".into(), "zzz-chart.mjs".into());
+
+        let removed = dedup_identical_js_modules(&mut js, &mut url_to_local);
+        assert!(removed.contains("zzz-chart.mjs"));
+        assert!(!js.contains_key("zzz-chart.mjs"));
+        assert_eq!(url_to_local["https://esm.sh/chart.js@^4.1.1"], "aaa-chart.mjs");
+        assert!(js["adapter.mjs"].contains("/__pkg__/aaa-chart.mjs"));
     }
 }

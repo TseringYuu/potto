@@ -20,9 +20,6 @@ class Potto < Formula
   def install
     bin.install "potto"
     bin.install "potto-runtime"
-    bin.install "potto-tailwind" if File.exist?("potto-tailwind")
-    bin.install "potto-plugin-sass" if File.exist?("potto-plugin-sass")
-    bin.install "potto-plugin-vue" if File.exist?("potto-plugin-vue")
   end
 
   test do

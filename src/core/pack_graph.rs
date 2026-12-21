@@ -456,20 +456,26 @@ fn resolve_asset_candidate(
         return None;
     }
 
-    // Plugin-precompiled siblings take precedence over raw `.vue` / `.scss` / `.sass` sources
-    // so `potto pack` traces & bundles the compiled `.vue.ts` / `.css` outputs instead of raw source.
+    // Generic external-plugin precompiled siblings take precedence over non-native source files
+    // so `potto pack` traces & bundles the compiled `.ts`/`.js`/`.css` outputs instead of raw source.
     if allow_script_ext_probe && !candidate_rel.is_empty() {
         let lower = candidate_rel.to_ascii_lowercase();
-        if lower.ends_with(".vue") {
-            let compiled = format!("{candidate_rel}.ts");
-            if !is_excluded_rel(&compiled) && app_dir.join(&compiled).is_file() {
-                return Some(compiled);
-            }
-        } else if lower.ends_with(".scss") || lower.ends_with(".sass") {
-            let stem = &candidate_rel[..candidate_rel.len() - 5];
-            let compiled = format!("{stem}.css");
-            if !is_excluded_rel(&compiled) && app_dir.join(&compiled).is_file() {
-                return Some(compiled);
+        if let Some((_, ext)) = lower.rsplit_once('.') {
+            if !matches!(
+                ext,
+                "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "css" | "json"
+            ) {
+                for out_ext in [".ts", ".js"] {
+                    let compiled = format!("{candidate_rel}{out_ext}");
+                    if !is_excluded_rel(&compiled) && app_dir.join(&compiled).is_file() {
+                        return Some(compiled);
+                    }
+                }
+                let stem = &candidate_rel[..candidate_rel.len() - ext.len() - 1];
+                let compiled_css = format!("{stem}.css");
+                if !is_excluded_rel(&compiled_css) && app_dir.join(&compiled_css).is_file() {
+                    return Some(compiled_css);
+                }
             }
         }
     }
@@ -487,10 +493,6 @@ fn resolve_asset_candidate(
                 if !is_excluded_rel(&with_ext) && app_dir.join(&with_ext).is_file() {
                     return Some(with_ext);
                 }
-            }
-            let vue_compiled = format!("{candidate_rel}.vue.ts");
-            if !is_excluded_rel(&vue_compiled) && app_dir.join(&vue_compiled).is_file() {
-                return Some(vue_compiled);
             }
         }
         for idx in ["index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs"] {
@@ -572,7 +574,7 @@ fn source_type_for(path: &Path) -> SourceType {
     {
         "ts" | "mts" => SourceType::ts(),
         "tsx" => SourceType::tsx(),
-        "jsx" => SourceType::jsx(),
+        "jsx" | "js" => SourceType::jsx(),
         _ => SourceType::mjs(),
     }
 }

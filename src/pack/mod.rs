@@ -18,7 +18,7 @@ pub struct PackOptions {
 pub fn run_pack(opts: PackOptions) -> Result<Value> {
     let app_dir = opts.app_dir.canonicalize()?;
     let manifest = AppManifest::load_from_dir(&app_dir)?;
-    crate::core::tailwind_hook::ensure_compiled(&app_dir, &manifest)?;
+    let _ = crate::core::plugin_host::run_precompile_plugins(&app_dir, &manifest, "pack")?;
     std::fs::create_dir_all(&opts.out_dir)?;
 
     match opts.target.to_ascii_lowercase().as_str() {

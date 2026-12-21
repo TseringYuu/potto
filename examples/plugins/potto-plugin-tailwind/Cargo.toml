@@ -1,0 +1,19 @@
+[package]
+name = "potto-plugin-tailwind"
+version = "0.6.0"
+edition = "2021"
+license = "MIT"
+description = "Reference demo plugin for Potto demonstrating the `--plugin-manifest` / `--plugin-run` JSON hook protocol (not officially maintained)."
+
+[[bin]]
+name = "potto-plugin-tailwind"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "z"
+panic = "abort"

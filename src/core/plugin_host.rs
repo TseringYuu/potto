@@ -1,8 +1,9 @@
-//! Decentralized `potto plugin` host & registry runner (`#[cfg(feature = "dev-cli")]`).
+//! Generic external `potto plugin` host & runner (`#[cfg(feature = "dev-cli")]`).
 //!
-//! Keeps `potto-runtime` at 0 bytes overhead while letting apps opt into zero-Node
-//! companion precompilers (`tailwind`, `sass`, `vue`, or third-party `potto-plugin-<name>`)
-//! via `app.toml [plugins]` and a static verifiable `plugins.json` store index.
+//! Keeps `potto-runtime` at 0 bytes overhead and `potto` core 100% framework-agnostic.
+//! Community or AI-authored external precompilers (`potto-plugin-<name>`) speak a simple
+//! JSON stdin/stdout hook protocol (`--plugin-manifest` / `--plugin-run`) and opt in via
+//! `app.toml [plugins]`. Potto ships no official plugins (see `examples/plugins/potto-plugin-tailwind`).
 
 use crate::core::manifest::AppManifest;
 use anyhow::{anyhow, bail, Context, Result};
@@ -214,15 +215,10 @@ fn resolve_sibling_plugin_binary(clean: &str) -> Option<PathBuf> {
 }
 
 fn candidate_binary_names(clean_name: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    if clean_name == "tailwind" {
-        out.push("potto-tailwind".to_string());
-        out.push("potto-plugin-tailwind".to_string());
-    } else {
-        out.push(format!("potto-plugin-{clean_name}"));
-        out.push(format!("potto-{clean_name}"));
-    }
-    out
+    vec![
+        format!("potto-plugin-{clean_name}"),
+        format!("potto-{clean_name}"),
+    ]
 }
 
 pub fn sanitize_plugin_name(raw: &str) -> Option<String> {
@@ -252,26 +248,14 @@ pub fn probe_plugin_manifest(bin: &Path) -> Option<PluginManifest> {
     serde_json::from_slice::<PluginManifest>(&out.stdout).ok()
 }
 
-/// Runs all enabled `precompile` plugins declared in `app.toml [plugins]` (plus legacy
-/// `[build] tailwind = true`) in deterministic order: `vue` -> `svelte` -> `mdx` -> `sass` -> others -> `tailwind`.
+/// Runs all enabled external `precompile` plugins declared in `app.toml [plugins]`
+/// in deterministic order (sorted by optional integer `order`, default `100`, then plugin name).
 pub fn run_precompile_plugins(
     app_dir: &Path,
     manifest: &AppManifest,
     mode: &str,
 ) -> Result<Vec<PluginRunReport>> {
-    let mut active: BTreeMap<String, Value> = BTreeMap::new();
-
-    if manifest.build.tailwind {
-        let mut cfg = serde_json::Map::new();
-        if let Some(ref e) = manifest.build.tailwind_entry {
-            cfg.insert("entry".into(), Value::String(e.clone()));
-        }
-        if let Some(ref o) = manifest.build.tailwind_out {
-            cfg.insert("out".into(), Value::String(o.clone()));
-        }
-        cfg.insert("rewrite_entry".into(), Value::Bool(true));
-        active.insert("tailwind".into(), Value::Object(cfg));
-    }
+    let mut active: Vec<(i64, String, Value)> = Vec::new();
 
     for (name, entry) in &manifest.plugins {
         if !entry.is_enabled() {
@@ -280,49 +264,22 @@ pub fn run_precompile_plugins(
         let Some(clean) = sanitize_plugin_name(name) else {
             bail!("invalid plugin name '{name}' in app.toml [plugins]");
         };
-        let mut cfg_val = entry.config_json();
-        if clean == "tailwind" {
-            if let Some(obj) = cfg_val.as_object_mut() {
-                if !obj.contains_key("entry") {
-                    if let Some(ref e) = manifest.build.tailwind_entry {
-                        obj.insert("entry".into(), Value::String(e.clone()));
-                    }
-                }
-                if !obj.contains_key("out") {
-                    if let Some(ref o) = manifest.build.tailwind_out {
-                        obj.insert("out".into(), Value::String(o.clone()));
-                    }
-                }
-                obj.entry("rewrite_entry".to_string())
-                    .or_insert(Value::Bool(true));
-            }
-        }
-        active.insert(clean, cfg_val);
+        let cfg_val = entry.config_json();
+        let order = cfg_val
+            .get("order")
+            .and_then(Value::as_i64)
+            .unwrap_or(100);
+        active.push((order, clean, cfg_val));
     }
 
     if active.is_empty() {
         return Ok(Vec::new());
     }
 
-    // Run SFC precompilers (`vue`, `svelte`, `mdx`) before `sass` (so `<style lang="scss">`
-    // extracted by SFC plugins gets compiled too), and run utility CSS scanners (`tailwind`) last
-    // so all generated `.css` / `.vue.ts` files are visible to Tailwind and OXC!
-    let mut ordered: Vec<(String, Value)> = Vec::new();
-    for priority in ["vue", "svelte", "mdx", "sass"] {
-        if let Some(cfg) = active.remove(priority) {
-            ordered.push((priority.to_string(), cfg));
-        }
-    }
-    let tailwind_cfg = active.remove("tailwind");
-    for (k, v) in active {
-        ordered.push((k, v));
-    }
-    if let Some(tw) = tailwind_cfg {
-        ordered.push(("tailwind".to_string(), tw));
-    }
+    active.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut reports = Vec::new();
-    for (plugin_name, cfg) in ordered {
+    for (_, plugin_name, cfg) in active {
         let rep = invoke_plugin_hook(&plugin_name, "precompile", app_dir, mode, &cfg)?;
         reports.push(rep);
     }
@@ -414,15 +371,9 @@ pub fn invoke_plugin_hook(
     })
 }
 
-/// Checks whether a given plugin is enabled in `manifest` (either `[plugins]` or legacy `[build]`).
-pub fn is_plugin_enabled(manifest: &AppManifest, name: &str) -> bool {
-    if name == "tailwind" && manifest.build.tailwind {
-        return true;
-    }
-    manifest
-        .plugins
-        .iter()
-        .any(|(k, v)| sanitize_plugin_name(k).as_deref() == Some(name) && v.is_enabled())
+/// Checks whether any external plugin is enabled in `manifest [plugins]`.
+pub fn has_enabled_plugins(manifest: &AppManifest) -> bool {
+    manifest.plugins.values().any(|v| v.is_enabled())
 }
 
 /// Installs a plugin from:
@@ -631,14 +582,6 @@ pub fn list_installed_plugins() -> Vec<Value> {
             }
         }
     }
-    // Also detect official bundled plugins installed alongside `potto`
-    for official in ["tailwind", "sass", "vue"] {
-        if !found.contains_key(official) {
-            if let Some(bin) = resolve_plugin_binary(official) {
-                found.insert(official.to_string(), bin);
-            }
-        }
-    }
     found
         .into_iter()
         .map(|(name, bin)| {
@@ -686,13 +629,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loads_embedded_registry_with_official_plugins() {
+    fn loads_embedded_registry_schema() {
         let idx = load_registry_index(false).unwrap();
         assert_eq!(idx.schema, 1);
-        let names: Vec<&str> = idx.plugins.iter().map(|p| p.name.as_str()).collect();
-        assert!(names.contains(&"tailwind"));
-        assert!(names.contains(&"sass"));
-        assert!(names.contains(&"vue"));
     }
 
     #[test]
@@ -703,16 +642,17 @@ id = "dev.potto.plug"
 name = "Plug"
 
 [plugins]
-tailwind = "^0.6"
-sass = true
-vue = { version = "^0.6", enabled = true }
+custom_a = "^0.1"
+custom_b = true
+custom_c = { version = "^0.2", enabled = true, order = 10 }
 disabled_one = false
 "#,
         )
         .unwrap();
-        assert!(is_plugin_enabled(&m, "tailwind"));
-        assert!(is_plugin_enabled(&m, "sass"));
-        assert!(is_plugin_enabled(&m, "vue"));
-        assert!(!is_plugin_enabled(&m, "disabled_one"));
+        assert!(has_enabled_plugins(&m));
+        assert!(m.plugins.get("custom_a").unwrap().is_enabled());
+        assert!(m.plugins.get("custom_b").unwrap().is_enabled());
+        assert!(m.plugins.get("custom_c").unwrap().is_enabled());
+        assert!(!m.plugins.get("disabled_one").unwrap().is_enabled());
     }
 }

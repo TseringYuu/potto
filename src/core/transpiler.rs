@@ -57,10 +57,21 @@ pub fn transpile_source(
     cfg: &TranspileConfig,
 ) -> Result<String, Vec<SyntaxDiagnostic>> {
     let file_label = rel_path.to_string_lossy().replace('\\', "/");
-    let source_type = source_type_for(rel_path);
+    let mut source_type = source_type_for(rel_path);
     let allocator = Allocator::default();
 
-    let parsed = Parser::new(&allocator, source, source_type).parse();
+    let mut parsed = Parser::new(&allocator, source, source_type).parse();
+    // Gracefully support JSX inside `.js` files (common in React/CRA/Rsbuild repos) without
+    // penalizing valid plain `.js`: only retry with `SourceType::jsx()` if plain `.mjs` fails.
+    let mut inferred_jsx = false;
+    if !parsed.errors.is_empty() && ext_lower(rel_path) == "js" {
+        let jsx_parsed = Parser::new(&allocator, source, SourceType::jsx()).parse();
+        if jsx_parsed.errors.is_empty() {
+            parsed = jsx_parsed;
+            source_type = SourceType::jsx();
+            inferred_jsx = true;
+        }
+    }
     if !parsed.errors.is_empty() {
         let diags = parsed
             .errors
@@ -70,7 +81,7 @@ pub fn transpile_source(
         return Err(diags);
     }
 
-    let js_code = if needs_transform(rel_path) {
+    let js_code = if needs_transform(rel_path) || inferred_jsx {
         let mut program = parsed.program;
         let scoping = SemanticBuilder::new()
             .with_excess_capacity(2.0)
@@ -103,8 +114,8 @@ pub fn transpile_source(
         source.to_string()
     };
 
-    // Rewrite side-effect `.scss`/`.sass` imports when a precompiled sibling `.css` exists,
-    // THEN rewrite extensionless / `.vue` relative imports, THEN rewrite `.css` side-effect imports.
+    // Rewrite relative imports (extensionless, directory index, or external plugin siblings),
+    // then rewrite `.css` side-effect imports to `/__potto__/css?href=...`.
     let after_rel = if let Some(ref app_dir) = cfg.app_dir {
         rewrite_extensionless_relative_imports(app_dir, rel_path, &js_code)
     } else {
@@ -156,22 +167,28 @@ fn resolve_relative_spec_on_disk(app_dir: &Path, importer_rel: &Path, spec: &str
 
     let base_dir = importer_rel.parent().unwrap_or_else(|| Path::new(""));
     let norm = normalize_rel_path(&base_dir.join(clean_spec))?;
-    // Support plugin-precompiled `.vue` -> `.vue.ts` (from `potto-plugin-vue`)
-    // and `.scss`/`.sass` -> `.css` (from `potto-plugin-sass`) seamlessly!
+    // Generic external-plugin precompiled sibling resolution: if an import targets a
+    // non-native source extension (not JS/TS/CSS/JSON) and an external plugin emitted a
+    // compiled `<file>.ts`, `<file>.js`, or `<stem>.css` sibling on disk, resolve to it.
     let lower = clean_spec.to_ascii_lowercase();
-    if lower.ends_with(".vue") {
-        let compiled_cand = format!("{norm}.ts");
-        if app_dir.join(&compiled_cand).is_file() {
-            return Some(format!("{clean_spec}.ts{suffix_qs}"));
-        }
-    }
-    for sass_ext in [".scss", ".sass"] {
-        if lower.ends_with(sass_ext) {
-            let norm_stem = &norm[..norm.len().saturating_sub(sass_ext.len())];
-            let css_cand = format!("{norm_stem}.css");
-            if app_dir.join(&css_cand).is_file() {
-                let spec_stem = &clean_spec[..clean_spec.len() - sass_ext.len()];
-                return Some(format!("{spec_stem}.css{suffix_qs}"));
+    if let Some((_, ext)) = lower.rsplit_once('.') {
+        if !matches!(
+            ext,
+            "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "css" | "json"
+        ) && !norm.is_empty()
+        {
+            for out_ext in [".ts", ".js"] {
+                let compiled_cand = format!("{norm}{out_ext}");
+                if app_dir.join(&compiled_cand).is_file() {
+                    return Some(format!("{clean_spec}{out_ext}{suffix_qs}"));
+                }
+            }
+            if let Some(norm_stem) = norm.strip_suffix(&format!(".{ext}")) {
+                let css_cand = format!("{norm_stem}.css");
+                if app_dir.join(&css_cand).is_file() {
+                    let spec_stem = &clean_spec[..clean_spec.len() - ext.len() - 1];
+                    return Some(format!("{spec_stem}.css{suffix_qs}"));
+                }
             }
         }
     }
@@ -589,5 +606,13 @@ console.log(selfVal, parentVal, key);
         assert!(js.contains("\"../../shortcut.ts\""), "double slash should collapse: {js}");
         assert!(!js.contains("//shortcut"), "got: {js}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn falls_back_to_jsx_transform_for_js_files_containing_jsx() {
+        let src = "export function Badge({ label }) { return <span className=\"b\">{label}</span>; }\n";
+        let js = transpile_source(Path::new("src/Badge.js"), src, &TranspileConfig::default()).unwrap();
+        assert!(js.contains("jsx(") || js.contains("_jsx("), "expected JSX lowered: {js}");
+        assert!(js.contains("react/jsx-runtime"), "expected automatic JSX runtime: {js}");
     }
 }

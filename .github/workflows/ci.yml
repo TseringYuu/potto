@@ -30,8 +30,7 @@ jobs:
       - name: Lint all binaries with clippy
         shell: bash
         run: |
-          cargo clippy --bin potto --bin potto-tailwind --bin potto-plugin-vue -- -D warnings
-          cargo clippy --features plugin-sass --bin potto-plugin-sass -- -D warnings
+          cargo clippy --bin potto -- -D warnings
           if [ "$RUNNER_OS" = "macOS" ]; then
             cargo clippy --no-default-features --bin potto-runtime -- -D warnings
           else
@@ -42,9 +41,6 @@ jobs:
         shell: bash
         run: |
           cargo test --bin potto --verbose
-          cargo test --bin potto-tailwind --verbose
-          cargo test --bin potto-plugin-vue --verbose
-          cargo test --features plugin-sass --bin potto-plugin-sass --verbose
           if [ "$RUNNER_OS" = "macOS" ]; then
             cargo test --no-default-features --bin potto-runtime --verbose
           else
@@ -54,8 +50,7 @@ jobs:
       - name: Build release binaries
         shell: bash
         run: |
-          cargo build --release --bin potto --bin potto-tailwind --bin potto-plugin-vue
-          cargo build --release --features plugin-sass --bin potto-plugin-sass
+          cargo build --release --bin potto
           if [ "$RUNNER_OS" = "macOS" ]; then
             cargo build --release --no-default-features --bin potto-runtime
           else
@@ -67,10 +62,8 @@ jobs:
         run: |
           set -euo pipefail
           BIN="./target/release/potto"
-          TW="./target/release/potto-tailwind"
-          [ "$RUNNER_OS" = "Windows" ] && BIN="./target/release/potto.exe" && TW="./target/release/potto-tailwind.exe"
+          [ "$RUNNER_OS" = "Windows" ] && BIN="./target/release/potto.exe"
           "$BIN" --version
-          "$TW" --version
           "$BIN" check examples/minimal --json
           "$BIN" check examples/data-studio --json
           "$BIN" check examples/ts-starter --json

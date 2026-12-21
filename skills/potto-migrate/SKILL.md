@@ -49,16 +49,7 @@ If `potto migrate` reports `"tailwind_detected": true` (`TAILWIND_BUILD_PLUGIN` 
 **STOP and ask the user BEFORE rewriting or compiling Tailwind styles** (unless the user already specified their preference in the prompt):
 
 1. **(Recommended) Refactor CSS away from Tailwind**: Replace Tailwind utility classes and `@import "tailwindcss"` / `@tailwind` directives with clean, self-contained native CSS + CSS custom properties (`--var`). Results in a pure zero-toolchain `potto` app with no extra CSS compiler.
-2. **Keep Tailwind via `potto-tailwind` (if the user declines CSS refactoring)**: Enable the zero-Node companion compiler in `app.toml`:
-   ```toml
-   [build]
-   tailwind = true
-   ```
-   Then run:
-   ```bash
-   potto-tailwind <potto-dst-dir> --rewrite-entry --json
-   ```
-   `potto-tailwind` (~410 KB standalone binary, zero Node.js) scans all HTML/JSX/TSX files in milliseconds, generates `tailwind.generated.css`, and rewrites `@import "tailwindcss"` / `@tailwind` into `@import "./tailwind.generated.css"`. When `[build] tailwind = true` is set, `potto check`, `potto verify`, `potto dev`, and `potto pack` automatically re-run `potto-tailwind` whenever sources change.
+2. **Use an external precompile plugin or BYO `dist/` build (if the user declines CSS refactoring)**: Potto ships no official Tailwind/Sass/Vue plugins; users or agents can attach any custom plugin implementing `--plugin-manifest` / `--plugin-run` (see `examples/plugins/potto-plugin-tailwind` for a standalone reference demo) via `potto plugin install <path> --save`, or build ahead-of-time via BYO `dist/`.
 
 ---
 
@@ -69,9 +60,9 @@ Inspect `todos[]`, `sync_error`, and `syntax_diagnostics` in the JSON output and
 | `todo.kind` | How to Migrate Cleanly |
 | :--- | :--- |
 | `CSS_MODULE` | Rename `Foo.module.css` → `Foo.css`, namespace class names (e.g. `.foo-card`), replace `import styles from "./Foo.module.css"` with side-effect `import "./Foo.css"`, and replace `styles.card` with `"foo-card"`. |
-| `TAILWIND_BUILD_PLUGIN` / `TAILWIND_DIRECTIVE` | **Ask the user first (Step 1.5)**: (1, Recommended) Refactor utility classes into native CSS + custom properties; (2) If the user declines refactoring, set `[build] tailwind = true` in `app.toml` and run `potto-tailwind <dir> --rewrite-entry --json` (zero-Node companion compiler). |
-| `PREPROCESSOR_CSS` | Option A: Convert small `.scss`/`.less` files into modern native `.css` (both WKWebView and Chromium natively support CSS nesting `&` and `--var`). Option B (recommended for large Sass projects like Excalidraw): install & enable the zero-Node Dart Sass plugin via `potto plugin install sass --save` (`[plugins] sass = "^0.6"` in `app.toml`). |
-| `VUE_SFC` | Install & enable the zero-Node CSP-strict Vue 3 SFC plugin via `potto plugin install vue --save` (`[plugins] vue = "^0.6"` in `app.toml`) — compiles `.vue` (`<script setup lang="ts">`, `<template>`, `<style scoped>`) directly into `.vue.ts` + `.vue.css`. |
+| `TAILWIND_BUILD_PLUGIN` / `TAILWIND_DIRECTIVE` | **Ask the user first (Step 1.5)**: (1, Recommended) Refactor utility classes into native CSS + custom properties; (2) Otherwise use BYO `dist/` or an external plugin (`examples/plugins/potto-plugin-tailwind`). |
+| `PREPROCESSOR_CSS` | Convert `.scss`/`.less` files into modern native `.css` (WKWebView & Chromium natively support CSS nesting `&` and `--var`), or attach an external precompiler plugin / BYO `dist/`. |
+| `VUE_SFC` | Rewrite components using standard ESM/TSX or Vue 3 `h()` render functions, or attach an external precompiler plugin / BYO `dist/`. |
 | `VITE_QUERY_IMPORT` | `?raw` → export the string from a `.ts` file (or `await fetch(new URL("./f", import.meta.url)).then(r => r.text())`); `?url` → `new URL("./asset", import.meta.url).href`; `?react` SVG → small inline TSX `<svg>` component. |
 | `BROWSER_ROUTER` / `ROUTER_MODE` | Replace `BrowserRouter` with `HashRouter` from `react-router-dom` so routes work cleanly on `potto://localhost` and static Web subpaths without server rewrites. |
 | `VITE_GLOB` | Replace `import.meta.glob(...)` with explicit static `import` statements or a small index barrel file. |
