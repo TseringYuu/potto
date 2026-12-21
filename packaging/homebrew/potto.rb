@@ -1,10 +1,10 @@
 # Homebrew Formula template for TseringYuu/homebrew-tap
-# After publishing GitHub Release v0.4.0, replace the two sha256 placeholders
+# After publishing GitHub Release v0.5.0, replace the two sha256 placeholders
 # with the exact hashes from SHA256SUMS.txt and push to TseringYuu/homebrew-tap.
 class Potto < Formula
   desc "Minimal zero-Node app builder and runtime (macOS, Windows & Web)"
   homepage "https://potto.aiware.store"
-  version "0.4.0"
+  version "0.5.0"
   license "MIT"
 
   on_macos do

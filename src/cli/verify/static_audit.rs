@@ -38,7 +38,7 @@ pub fn run_static_audit(
     profile: VerifyProfile,
 ) -> Result<StaticAuditResult> {
     let mut out = StaticAuditResult {
-        checks_run: 4,
+        checks_run: 5,
         ..Default::default()
     };
 
@@ -148,7 +148,7 @@ pub fn run_static_audit(
     let html_importmap_keys = read_html_importmap_keys(app_dir, manifest);
 
     for spec in import_scan.imports.keys() {
-        if spec == "potto:sys" {
+        if spec == "potto:sys" || spec.starts_with("virtual:") || spec.starts_with("~icons/") {
             continue;
         }
         let covered_by_deps = import_scan::match_dep_for_specifier(spec, &manifest.deps).is_some();
@@ -204,26 +204,93 @@ fn audit_script_ast(
 
     if !vendor_only_eval {
         for stmt in &parsed.program.body {
-            if let Statement::ImportDeclaration(decl) = stmt {
-                if decl.source.value.as_str() == "potto:sys" {
-                    if let Some(specs) = &decl.specifiers {
-                        for spec in specs {
-                            match spec {
-                                ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
-                                    root_aliases.insert(s.local.name.to_string());
-                                }
-                                ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
-                                    root_aliases.insert(s.local.name.to_string());
-                                }
-                                ImportDeclarationSpecifier::ImportSpecifier(s) => {
-                                    let imported = s.imported.name().to_string();
-                                    let local = s.local.name.to_string();
-                                    ns_aliases.insert(local, imported);
+            match stmt {
+                Statement::ImportDeclaration(decl) => {
+                    let spec = decl.source.value.as_str();
+                    if !decl.import_kind.is_type() && is_unsupported_bundler_module(spec) {
+                        let (line, col) = line_col(source, decl.span.start as usize);
+                        findings.push(Finding {
+                            rule: "deps.unsupported_bundler_module".into(),
+                            severity: Severity::Blocker,
+                            layer: "static".into(),
+                            file: Some(rel_file.to_string()),
+                            line: Some(line),
+                            col: Some(col),
+                            selector: Some(spec.to_string()),
+                            viewport: None,
+                            message: format!(
+                                "Unsupported bundler-only module import '{spec}' cannot execute in potto's zero-Node WebView"
+                            ),
+                            hint: Some(if spec.to_ascii_lowercase().ends_with(".vue") {
+                                "Compile `.vue` SFCs ahead of time or replace with Vue 3 `h()` render functions / React/Preact TSX.".into()
+                            } else {
+                                "Remove Vite virtual module imports (`virtual:*`, `~icons/*`) and replace with native CSS, inline SVG, or static ESM.".into()
+                            }),
+                        });
+                    }
+                    if spec == "potto:sys" {
+                        if let Some(specs) = &decl.specifiers {
+                            for spec in specs {
+                                match spec {
+                                    ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                                        root_aliases.insert(s.local.name.to_string());
+                                    }
+                                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                                        root_aliases.insert(s.local.name.to_string());
+                                    }
+                                    ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                                        let imported = s.imported.name().to_string();
+                                        let local = s.local.name.to_string();
+                                        ns_aliases.insert(local, imported);
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                Statement::ExportNamedDeclaration(decl) => {
+                    if !decl.export_kind.is_type() {
+                        if let Some(ref src) = decl.source {
+                            let spec = src.value.as_str();
+                            if is_unsupported_bundler_module(spec) {
+                                let (line, col) = line_col(source, decl.span.start as usize);
+                                findings.push(Finding {
+                                    rule: "deps.unsupported_bundler_module".into(),
+                                    severity: Severity::Blocker,
+                                    layer: "static".into(),
+                                    file: Some(rel_file.to_string()),
+                                    line: Some(line),
+                                    col: Some(col),
+                                    selector: Some(spec.to_string()),
+                                    viewport: None,
+                                    message: format!("Unsupported bundler-only re-export '{spec}' cannot execute in potto's zero-Node WebView"),
+                                    hint: Some("Replace `.vue` SFC or Vite virtual module re-exports with native ESM modules.".into()),
+                                });
+                            }
+                        }
+                    }
+                }
+                Statement::ExportAllDeclaration(decl) => {
+                    if !decl.export_kind.is_type() {
+                        let spec = decl.source.value.as_str();
+                        if is_unsupported_bundler_module(spec) {
+                            let (line, col) = line_col(source, decl.span.start as usize);
+                            findings.push(Finding {
+                                rule: "deps.unsupported_bundler_module".into(),
+                                severity: Severity::Blocker,
+                                layer: "static".into(),
+                                file: Some(rel_file.to_string()),
+                                line: Some(line),
+                                col: Some(col),
+                                selector: Some(spec.to_string()),
+                                viewport: None,
+                                message: format!("Unsupported bundler-only re-export '{spec}' cannot execute in potto's zero-Node WebView"),
+                                hint: Some("Replace `.vue` SFC or Vite virtual module re-exports with native ESM modules.".into()),
+                            });
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -521,6 +588,12 @@ fn read_html_importmap_keys(app_dir: &Path, manifest: &AppManifest) -> BTreeSet<
     keys
 }
 
+fn is_unsupported_bundler_module(spec: &str) -> bool {
+    spec.starts_with("virtual:")
+        || spec.starts_with("~icons/")
+        || spec.to_ascii_lowercase().ends_with(".vue")
+}
+
 fn source_type_for(path: &Path) -> SourceType {
     let ext = path
         .extension()
@@ -614,6 +687,33 @@ await fs.writeText("./out.txt", String(fn()));
         assert_eq!(res.findings.len(), 1);
         assert_eq!(res.findings[0].rule, "csp.no_dynamic_eval");
         assert_eq!(res.findings[0].severity, Severity::Advisory);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn flags_vue_sfc_and_virtual_modules_as_blocker_even_in_migrated_profile() {
+        let dir = temp_app("vue-virtual");
+        fs::write(
+            dir.join("app.toml"),
+            "id = \"dev.potto.vv\"\nname = \"VV\"\nentry = \"index.html\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("index.html"), "<script type=\"module\" src=\"./main.ts\"></script>").unwrap();
+        fs::write(
+            dir.join("main.ts"),
+            "import 'virtual:uno.css';\nimport App from './App.vue';\nconsole.log(App);\n",
+        )
+        .unwrap();
+
+        let manifest = AppManifest::load_from_dir(&dir).unwrap();
+        let res = run_static_audit(&dir, &manifest, VerifyProfile::Migrated).unwrap();
+        let blockers: Vec<&Finding> = res
+            .findings
+            .iter()
+            .filter(|f| f.rule == "deps.unsupported_bundler_module" && f.severity == Severity::Blocker)
+            .collect();
+        assert_eq!(blockers.len(), 2, "expected 2 blockers, got: {:?}", res.findings);
 
         let _ = fs::remove_dir_all(dir);
     }

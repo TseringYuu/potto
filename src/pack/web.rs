@@ -68,8 +68,15 @@ pub fn pack_web(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> R
     fs::write(out_dir.join("__potto__/sys.js"), SYS_JS)?;
 
     // Materialize `/__potto__/css?href=...` imports into real static ESM CSS loader files
-    // and rewrite TS/JSX extensions across all exported JS files.
-    let css_shims = finalize_exported_js(&out_dir, &out_dir, &ts_rewrites, &web_imports)?;
+    // across BOTH user exported JS AND mirrored `__pkg__/*.mjs` modules (e.g. Semi UI),
+    // and rewrite bare CSS `@import "pkg/file.css"` in exported user CSS files.
+    let mut created_shims = BTreeMap::<String, String>::new();
+    walk_and_finalize_js(&out_dir, &out_dir, &ts_rewrites, &web_imports, &mut created_shims)?;
+    let pkg_out_dir = out_dir.join("__pkg__");
+    if pkg_out_dir.is_dir() {
+        finalize_pkg_css_imports(&out_dir, &pkg_out_dir, &web_imports, &mut created_shims)?;
+    }
+    let css_shims = created_shims.len();
     exported += css_shims;
 
     let entry_norm = manifest.entry.trim_start_matches("./").trim_start_matches('/');
@@ -160,17 +167,88 @@ fn export_reachable_files(
     Ok(())
 }
 
-/// Rewrites TS/JSX extensions and materializes `/__potto__/css?href=...` dynamic protocol
-/// imports into real static ESM files under `__potto__/css_<hash>.js` so static hosts work!
-fn finalize_exported_js(
+/// Materializes `/__potto__/css?href=...` inside mirrored `__pkg__/*.mjs` files so static Web
+/// hosts never serve `.css` files with JS module MIME expectations (e.g. Semi UI component CSS).
+fn finalize_pkg_css_imports(
     out_root: &Path,
-    dir: &Path,
-    ts_rewrites: &[(String, String)],
+    pkg_dir: &Path,
     web_imports: &BTreeMap<String, String>,
-) -> Result<usize> {
-    let mut created_shims = BTreeMap::<String, String>::new();
-    walk_and_finalize_js(out_root, dir, ts_rewrites, web_imports, &mut created_shims)?;
-    Ok(created_shims.len())
+    created_shims: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    for entry in fs::read_dir(pkg_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_file()
+            && matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("js") | Some("mjs")
+            )
+        {
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if raw.contains("/__potto__/css?href=") {
+                    let updated = materialize_css_imports(
+                        &raw,
+                        "../",
+                        out_root,
+                        web_imports,
+                        created_shims,
+                    )?;
+                    if updated != raw {
+                        fs::write(&path, updated)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_user_css_bare_imports(
+    css: &str,
+    up_prefix: &str,
+    web_imports: &BTreeMap<String, String>,
+) -> String {
+    if !css.contains("@import") || web_imports.is_empty() {
+        return css.to_string();
+    }
+    let bytes = css.as_bytes();
+    let len = bytes.len();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'@' && bytes[i..].starts_with(b"@import") {
+            let mut j = i + 7;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < len && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                let q = bytes[j];
+                let start = j + 1;
+                if let Some(rel_end) = bytes[start..].iter().position(|&b| b == q) {
+                    let end = start + rel_end;
+                    if let Some(raw) = css.get(start..end) {
+                        let spec = raw.trim();
+                        if let Some(mapped) = web_imports.get(spec) {
+                            let clean = mapped.trim_start_matches("./");
+                            edits.push((start, end, format!("{up_prefix}{clean}")));
+                        }
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if edits.is_empty() {
+        return css.to_string();
+    }
+    edits.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut out = css.to_string();
+    for (s, e, rep) in edits {
+        out.replace_range(s..e, &rep);
+    }
+    out
 }
 
 fn walk_and_finalize_js(
@@ -189,6 +267,23 @@ fn walk_and_finalize_js(
                 continue;
             }
             walk_and_finalize_js(out_root, &path, ts_rewrites, web_imports, created_shims)?;
+        } else if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("css")
+        ) {
+            if let Ok(raw) = fs::read_to_string(&path) {
+                let rel = path.strip_prefix(out_root).unwrap_or(Path::new(""));
+                let depth = rel.components().count().saturating_sub(1);
+                let up = if depth == 0 {
+                    "./".to_string()
+                } else {
+                    "../".repeat(depth)
+                };
+                let updated = rewrite_user_css_bare_imports(&raw, &up, web_imports);
+                if updated != raw {
+                    fs::write(&path, updated)?;
+                }
+            }
         } else if matches!(
             path.extension().and_then(|e| e.to_str()),
             Some("js") | Some("mjs")

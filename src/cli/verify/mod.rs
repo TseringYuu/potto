@@ -392,7 +392,11 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
     let checks_passed = checks_total.saturating_sub(failed_unique_rules.len());
     let ok = blockers.is_empty();
 
-    let regression = prev_verdict.as_ref().map(|v| v.ok).unwrap_or(false) && !ok;
+    let regression = prev_verdict
+        .as_ref()
+        .map(|v| v.ok && (!v.static_only || opts.static_only))
+        .unwrap_or(false)
+        && !ok;
     let rollback_hint = if regression {
         Some("Previously passing verdict regressed. Run `potto rollback` to restore the last verified snapshot.".into())
     } else {
@@ -534,6 +538,37 @@ fn collect_runtime_findings(
                     });
                 }
             }
+        }
+    }
+
+    // 1b. Protocol-level 4xx/5xx local & package requests captured by Rust custom scheme handler
+    // (gives exact failing module URLs even when WKWebView only logs generic "Load failed").
+    if let Some(failed) = report.get("failed_requests").and_then(Value::as_array) {
+        let already_reported: std::collections::BTreeSet<String> = out
+            .iter()
+            .filter(|f| f.rule == "runtime.missing_local_resource")
+            .filter_map(|f| f.file.clone())
+            .collect();
+        for req in failed {
+            let status = req.get("status").and_then(Value::as_u64).unwrap_or(404);
+            let Some(path) = req.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            if already_reported.iter().any(|u| u == path || u.ends_with(path)) {
+                continue;
+            }
+            out.push(Finding {
+                rule: "runtime.missing_local_resource".into(),
+                severity: Severity::Blocker,
+                layer: "runtime".into(),
+                file: Some(path.to_string()),
+                line: None,
+                col: None,
+                selector: None,
+                viewport: Some(viewport.into()),
+                message: format!("Local/package request failed with HTTP {status}: {path}"),
+                hint: Some("Check that this local file or mirrored package asset exists and fix the broken import/URL.".into()),
+            });
         }
     }
 

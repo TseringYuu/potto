@@ -220,6 +220,8 @@ fn run_standalone_loop(
         headless: false,
         #[cfg(feature = "dev-cli")]
         mock_dialogs: Arc::new(Mutex::new(VecDeque::new())),
+        #[cfg(feature = "dev-cli")]
+        failed_requests: Arc::new(Mutex::new(Vec::new())),
     }));
 
     let (window, webview) = build_window_and_webview(
@@ -369,6 +371,7 @@ fn run_event_loop(
         reload_epoch: 1,
         headless,
         mock_dialogs: Arc::new(Mutex::new(VecDeque::new())),
+        failed_requests: Arc::new(Mutex::new(Vec::new())),
     }));
 
     let (window, webview) = build_window_and_webview(
@@ -471,7 +474,21 @@ fn run_event_loop(
                     "inspect_result" => {
                         let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                         if let Some(mut item) = pending_inspect.remove(&id) {
-                            item.report = msg.get("report").cloned();
+                            let mut rep = msg.get("report").cloned().unwrap_or_else(|| json!({}));
+                            if let Ok(guard) = shared.read() {
+                                if let Ok(reqs) = guard.failed_requests.lock() {
+                                    if !reqs.is_empty() {
+                                        if let Some(obj) = rep.as_object_mut() {
+                                            let failed_json: Vec<Value> = reqs
+                                                .iter()
+                                                .map(|(st, p)| json!({ "status": st, "path": p }))
+                                                .collect();
+                                            obj.insert("failed_requests".into(), Value::Array(failed_json));
+                                        }
+                                    }
+                                }
+                            }
+                            item.report = Some(rep);
                             if item.png_ready { finish_inspect(item); } else { pending_inspect.insert(id, item); }
                         }
                     }
@@ -703,6 +720,9 @@ fn update_shared(
     g.policy = p;
     g.import_map = imap;
     g.reload_epoch += 1;
+    if let Ok(mut reqs) = g.failed_requests.lock() {
+        reqs.clear();
+    }
     Ok(g.reload_epoch)
 }
 

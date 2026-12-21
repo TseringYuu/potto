@@ -6,8 +6,9 @@ use crate::core::import_scan::{
 };
 use crate::core::manifest::AppManifest;
 use anyhow::{bail, Context, Result};
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -29,6 +30,8 @@ pub(super) struct RootEntry {
     pub spec: String,
     pub url: String,
     pub wanted: Option<BTreeSet<String>>,
+    pub is_fallback_root: bool,
+    pub is_css: bool,
 }
 
 fn collect_externals(manifest: &AppManifest) -> Vec<String> {
@@ -39,6 +42,97 @@ fn collect_externals(manifest: &AppManifest) -> Vec<String> {
         }
     }
     externals
+}
+
+fn collect_peer_pins(manifest: &AppManifest) -> Vec<(String, String)> {
+    const PEER_FAMILIES: &[&str] = &[
+        "react",
+        "react-dom",
+        "preact",
+        "vue",
+        "pinia",
+        "vue-router",
+        "@vueuse/core",
+        "@vueuse/shared",
+        "lexical",
+        "@emotion/react",
+        "@emotion/styled",
+        "@mui/material",
+        "i18next",
+        "three",
+        "zustand",
+        "framer-motion",
+        "motion",
+    ];
+    let mut pins = Vec::new();
+    for key in PEER_FAMILIES {
+        if let Some(ver) = manifest.deps.get(*key) {
+            let v = ver.trim();
+            if !v.is_empty() && v != "latest" {
+                pins.push(((*key).to_string(), v.to_string()));
+            }
+        }
+    }
+    // `@vueuse/core` and `@vueuse/shared` release in lockstep; pin `@vueuse/shared` too so
+    // companions like `@vueuse/head@1.0.0` (which declares `"@vueuse/shared": "*"`) don't pull v15+.
+    if !manifest.deps.contains_key("@vueuse/shared") {
+        if let Some(ver) = manifest.deps.get("@vueuse/core") {
+            let v = ver.trim();
+            if !v.is_empty() && v != "latest" {
+                pins.push(("@vueuse/shared".to_string(), v.to_string()));
+            }
+        }
+    }
+    pins
+}
+
+fn peer_pins_for_spec(
+    spec: &str,
+    externals: &[String],
+    all_pins: &[(String, String)],
+) -> Vec<(String, String)> {
+    let spec_pkg = package_name_of_spec(spec);
+    if matches!(spec_pkg, "react" | "react-dom" | "preact" | "vue") {
+        return Vec::new();
+    }
+    all_pins
+        .iter()
+        .filter(|(pkg, _)| {
+            if pkg.as_str() == spec_pkg || externals.iter().any(|e| e == pkg) {
+                return false;
+            }
+            match pkg.as_str() {
+                "@vueuse/core" | "@vueuse/shared" => {
+                    spec_pkg.starts_with("@vueuse/") || spec_pkg.contains("vue")
+                }
+                "lexical" => spec_pkg.starts_with("@lexical/"),
+                "@emotion/react" | "@emotion/styled" | "@mui/material" => {
+                    spec_pkg.starts_with("@mui/") || spec_pkg.starts_with("@emotion/")
+                }
+                "i18next" => spec_pkg.contains("i18next"),
+                "three" => spec_pkg.starts_with("@react-three/") || spec_pkg.starts_with("three-"),
+                "pinia" | "vue-router" => spec_pkg.contains("vue") || spec_pkg.contains("pinia"),
+                _ => true,
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+fn package_name_of_spec(spec: &str) -> &str {
+    if let Some(rest) = spec.strip_prefix('@') {
+        if let Some(slash1) = rest.find('/') {
+            let after_scope = &rest[slash1 + 1..];
+            if let Some(slash2) = after_scope.find('/') {
+                return &spec[..1 + slash1 + 1 + slash2];
+            }
+        }
+        spec
+    } else if let Some(slash) = spec.find('/') {
+        &spec[..slash]
+    } else {
+        spec
+    }
 }
 
 fn externals_for_spec(spec: &str, all_externals: &[String]) -> Vec<String> {
@@ -65,6 +159,7 @@ fn externals_for_spec(spec: &str, all_externals: &[String]) -> Vec<String> {
 pub(super) fn build_on_demand_roots(manifest: &AppManifest, scan: &AppImportScan) -> Vec<RootEntry> {
     let registry = manifest.effective_registry();
     let all_ext = collect_externals(manifest);
+    let all_pins = collect_peer_pins(manifest);
     let mut roots: Vec<RootEntry> = Vec::new();
     let mut seen_specs: BTreeSet<String> = BTreeSet::new();
 
@@ -75,18 +170,31 @@ pub(super) fn build_on_demand_roots(manifest: &AppManifest, scan: &AppImportScan
         }
     }
 
-    let mut push_root = |spec: String, ver: &str, wanted: Option<BTreeSet<String>>, is_css: bool| {
+    let mut push_root = |spec: String,
+                         ver: &str,
+                         wanted: Option<BTreeSet<String>>,
+                         is_css: bool,
+                         is_fallback_root: bool| {
         if !seen_specs.insert(spec.clone()) {
             return;
         }
-        let url = if is_css || spec.to_ascii_lowercase().ends_with(".css") {
+        let lower = spec.to_ascii_lowercase();
+        let is_raw = is_css || lower.ends_with(".css") || lower.ends_with(".json");
+        let url = if is_raw {
             build_raw_asset_url(&registry, &spec, ver)
         } else {
             let ext = externals_for_spec(&spec, &all_ext);
-            build_esm_url(&registry, &spec, ver, &ext)
+            let pins = peer_pins_for_spec(&spec, &ext, &all_pins);
+            build_esm_url(&registry, &spec, ver, &ext, &pins)
         };
         let norm = Url::parse(&url).map(|u| u.to_string()).unwrap_or(url);
-        roots.push(RootEntry { spec, url: norm, wanted });
+        roots.push(RootEntry {
+            spec,
+            url: norm,
+            wanted,
+            is_fallback_root,
+            is_css: is_css || lower.ends_with(".css"),
+        });
     };
 
     for (dep_key, ver) in &manifest.deps {
@@ -99,29 +207,30 @@ pub(super) fn build_on_demand_roots(manifest: &AppManifest, scan: &AppImportScan
                 } else {
                     None
                 };
-                push_root(spec.to_string(), ver, wanted, usage.is_css);
+                push_root(spec.to_string(), ver, wanted, usage.is_css, false);
             }
         } else {
-            push_root(dep_key.clone(), ver, None, false);
+            let is_core = matches!(dep_key.as_str(), "react" | "react-dom" | "preact");
+            push_root(dep_key.clone(), ver, None, false, !is_core);
         }
 
         if dep_key == "react" {
             if scan.has_jsx || matched.is_none() {
-                push_root("react/jsx-runtime".into(), ver, None, false);
-                push_root("react/jsx-dev-runtime".into(), ver, None, false);
+                push_root("react/jsx-runtime".into(), ver, None, false, false);
+                push_root("react/jsx-dev-runtime".into(), ver, None, false, false);
             }
-            push_root("react".into(), ver, None, false);
+            push_root("react".into(), ver, None, false, false);
         } else if dep_key == "react-dom" {
             if scan.has_jsx || matched.is_none() {
-                push_root("react-dom/client".into(), ver, None, false);
+                push_root("react-dom/client".into(), ver, None, false, false);
             }
         } else if dep_key == "preact" {
             if scan.has_jsx || matched.is_none() {
-                push_root("preact/hooks".into(), ver, None, false);
-                push_root("preact/jsx-runtime".into(), ver, None, false);
-                push_root("preact/compat".into(), ver, None, false);
+                push_root("preact/hooks".into(), ver, None, false, false);
+                push_root("preact/jsx-runtime".into(), ver, None, false, false);
+                push_root("preact/compat".into(), ver, None, false, false);
             }
-            push_root("preact".into(), ver, None, false);
+            push_root("preact".into(), ver, None, false, false);
         }
     }
 
@@ -135,6 +244,7 @@ pub(super) async fn mirror_all(
 ) -> Result<(PottoLock, MirrorStats)> {
     let registry = manifest.effective_registry();
     let all_ext = collect_externals(manifest);
+    let all_pins = collect_peer_pins(manifest);
     let client = build_http_client()?;
     let pkg_dir = app_dir.join(PKG_SUBDIR);
     if pkg_dir.exists() {
@@ -153,6 +263,8 @@ pub(super) async fn mirror_all(
     let mut url_to_local: HashMap<String, String> = HashMap::new();
     let mut enqueued: BTreeSet<String> = BTreeSet::new();
     let mut wanted_by_url: HashMap<String, Option<BTreeSet<String>>> = HashMap::new();
+    let mut fallback_root_urls: HashSet<String> = HashSet::new();
+    let mut js_imported_urls: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
     let mut raw_modules: HashMap<String, (Url, Vec<u8>, String)> = HashMap::new();
     let mut root_urls: Vec<(String, String)> = Vec::new();
@@ -161,6 +273,12 @@ pub(super) async fn mirror_all(
 
     for r in roots.drain(..) {
         root_spec_set.insert(r.spec.clone());
+        if r.is_fallback_root {
+            fallback_root_urls.insert(r.url.clone());
+        }
+        if !r.is_css {
+            js_imported_urls.insert(r.url.clone());
+        }
         merge_wanted(&mut wanted_by_url, &r.url, r.wanted);
         if enqueued.insert(r.url.clone()) {
             queue.push_back(r.url.clone());
@@ -206,7 +324,17 @@ pub(super) async fn mirror_all(
 
         while let Some(joined) = join_set.join_next().await {
             let (req_url, res) = joined?;
-            let (mut final_url, mut bytes, mut content_type, from_global_cache) = res?;
+            let (mut final_url, mut bytes, mut content_type, from_global_cache) = match res {
+                Ok(v) => v,
+                Err(err) => {
+                    // Gracefully skip rootless umbrella packages (e.g. `@tiptap/pm`, `meta-json-schema`)
+                    // that are declared in `[deps]` but never imported via their bare root specifier.
+                    if fallback_root_urls.contains(&req_url) && err.to_string().contains("HTTP 404") {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
             if from_global_cache {
                 stats.global_cache_hits += 1;
             } else {
@@ -215,6 +343,19 @@ pub(super) async fn mirror_all(
             let wanted = wanted_by_url.get(&req_url).cloned().flatten();
 
             let mut local_name = local_filename_for(&final_url, &content_type, wanted.as_ref());
+            // Wrap JS-imported `.json` modules into valid ES modules so WebViews never fail with
+            // `'application/json' is not a valid JavaScript MIME type for module script`.
+            if is_json_content(&local_name, &content_type) && js_imported_urls.contains(&req_url) {
+                if let Ok(json_text) = std::str::from_utf8(&bytes) {
+                    if let Some(esm_wrapped) = wrap_json_as_esm(json_text) {
+                        bytes = esm_wrapped.into_bytes();
+                        content_type = "application/javascript; charset=utf-8".to_string();
+                        if !local_name.ends_with(".mjs") {
+                            local_name.push_str(".mjs");
+                        }
+                    }
+                }
+            }
             let mut forwarded_target: Option<(String, BTreeSet<String>)> = None;
 
             if is_js_content(&local_name, &content_type) {
@@ -273,6 +414,7 @@ pub(super) async fn mirror_all(
                 if let Ok(text) = std::str::from_utf8(&bytes) {
                     for (_, _, spec) in extract_all_js_specifiers(text) {
                         if let Some(child_url) = resolve_remote_spec(&final_url, &spec) {
+                            js_imported_urls.insert(child_url.clone());
                             if let Some((ref f_url, ref f_wanted)) = forwarded_target {
                                 if &child_url == f_url {
                                     merge_wanted(&mut wanted_by_url, &child_url, Some(f_wanted.clone()));
@@ -289,12 +431,17 @@ pub(super) async fn mirror_all(
                             if let Some((_, dep_ver)) = match_dep_for_specifier(&spec, &manifest.deps) {
                                 root_spec_set.insert(spec.clone());
                                 let ext = externals_for_spec(&spec, &all_ext);
-                                let raw_u = if spec.to_ascii_lowercase().ends_with(".css") {
+                                let pins = peer_pins_for_spec(&spec, &ext, &all_pins);
+                                let lower_s = spec.to_ascii_lowercase();
+                                let raw_u = if lower_s.ends_with(".css") || lower_s.ends_with(".json") {
                                     build_raw_asset_url(&registry, &spec, dep_ver)
                                 } else {
-                                    build_esm_url(&registry, &spec, dep_ver, &ext)
+                                    build_esm_url(&registry, &spec, dep_ver, &ext, &pins)
                                 };
                                 let norm_u = Url::parse(&raw_u).map(|u| u.to_string()).unwrap_or(raw_u);
+                                if !lower_s.ends_with(".css") {
+                                    js_imported_urls.insert(norm_u.clone());
+                                }
                                 root_urls.push((spec, norm_u.clone()));
                                 merge_wanted(&mut wanted_by_url, &norm_u, None);
                                 if !url_to_local.contains_key(&norm_u) && enqueued.insert(norm_u.clone()) {
@@ -345,7 +492,22 @@ pub(super) async fn mirror_all(
         final_entries.push((local_name, final_url, Some(final_bytes)));
     }
 
-    let _cjs_bridged = patch_missing_cjs_named_exports(&mut rewritten_js);
+    // Pass named imports requested directly by user app source into the CJS named-export bridge
+    // (fixes default-only CJS packages such as crypto-js, file-saver, @lexical/*, sql-parser).
+    let mut user_demanded: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for (spec, req_url) in &root_urls {
+        if let Some(usage) = scan.imports.get(spec) {
+            if !usage.named.is_empty() {
+                if let Some(local_name) = url_to_local.get(req_url) {
+                    user_demanded
+                        .entry(local_name.clone())
+                        .or_default()
+                        .extend(usage.named.iter().cloned());
+                }
+            }
+        }
+    }
+    let _cjs_bridged = patch_missing_cjs_named_exports(&mut rewritten_js, &user_demanded);
 
     let mut locked_files = BTreeMap::new();
     for (local_name, final_url, raw_opt) in final_entries {
@@ -441,7 +603,18 @@ async fn fetch_cached(
     let (final_url, bytes, content_type) = match fetch_with_retry(client, url).await {
         Ok(ok) => ok,
         Err(primary_err) => {
-            if let Some(fb_url) = rewrite_to_fallback_registry(url, primary_registry, fallback_registry) {
+            let mut recovered = None;
+            if primary_err.to_string().contains("HTTP 404") {
+                for compat_url in esm_sh_404_compat_fallbacks(url) {
+                    if let Ok(ok) = fetch_with_retry(client, &compat_url).await {
+                        recovered = Some(ok);
+                        break;
+                    }
+                }
+            }
+            if let Some(ok) = recovered {
+                ok
+            } else if let Some(fb_url) = rewrite_to_fallback_registry(url, primary_registry, fallback_registry) {
                 fetch_with_retry(client, &fb_url)
                     .await
                     .with_context(|| format!("primary fetch failed ({primary_err}); fallback {fb_url} also failed"))?
@@ -504,6 +677,44 @@ async fn fetch_with_retry(client: &reqwest::Client, url: &str) -> Result<(Url, V
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to fetch {url}")))
+}
+
+/// Generates targeted compatibility fallback URLs when `esm.sh` returns HTTP 404 on a
+/// transitive subpath import:
+/// 1. Semver range lower-bound major pin: `date-fns@%3E=2.0.0/format/index?...` -> `date-fns@2/format/index?...`
+///    (fixes packages like `@douyinfe/semi-ui` whose `>=2.0.0` peer resolves to v4 where `/format/index` was removed).
+/// 2. Trailing `/index` strip: `pkg@ver/sub/index?...` -> `pkg@ver/sub?...`.
+fn esm_sh_404_compat_fallbacks(url: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let (base, query) = match url.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (url, None),
+    };
+    let append_q = |b: String| match query {
+        Some(q) => format!("{b}?{q}"),
+        None => b,
+    };
+
+    for marker in ["@%3E=", "@%3e=", "@>="] {
+        if let Some(idx) = base.find(marker) {
+            let after_marker = &base[idx + marker.len()..];
+            let range_end = after_marker.find('/').unwrap_or(after_marker.len());
+            let range_str = &after_marker[..range_end];
+            let major: String = range_str.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !major.is_empty() {
+                let tail = &after_marker[range_end..];
+                let pinned = format!("{}@{major}{tail}", &base[..idx]);
+                out.push(append_q(pinned));
+            }
+            break;
+        }
+    }
+
+    if let Some(stripped) = base.strip_suffix("/index") {
+        out.push(append_q(stripped.to_string()));
+    }
+
+    out
 }
 
 fn rewrite_to_fallback_registry(
@@ -626,12 +837,26 @@ fn build_raw_asset_url(registry: &str, spec: &str, ver: &str) -> String {
     format!("{registry}/{}", inject_version_into_spec(spec, ver))
 }
 
-fn build_esm_url(registry: &str, spec: &str, ver: &str, externals: &[String]) -> String {
+fn build_esm_url(
+    registry: &str,
+    spec: &str,
+    ver: &str,
+    externals: &[String],
+    peer_pins: &[(String, String)],
+) -> String {
     let pkg_with_ver = inject_version_into_spec(spec, ver);
     let mut url = format!("{registry}/{pkg_with_ver}?target=es2022");
     if !externals.is_empty() {
         url.push_str("&external=");
         url.push_str(&externals.join(","));
+    }
+    if !peer_pins.is_empty() {
+        url.push_str("&deps=");
+        let joined: Vec<String> = peer_pins
+            .iter()
+            .map(|(p, v)| format!("{p}@{v}"))
+            .collect();
+        url.push_str(&joined.join(","));
     }
     url
 }
@@ -683,7 +908,14 @@ fn rewrite_js_specifiers(source: &str, base: &Url, map: &HashMap<String, String>
         if let Some(abs_url) = resolve_remote_spec(base, &spec) {
             if let Some(local) = map.get(&abs_url) {
                 if end > start + 2 && end <= source.len() {
-                    edits.push((start + 1, end - 1, format!("/__pkg__/{local}")));
+                    let target = if local.to_ascii_lowercase().ends_with(".css") {
+                        let href = format!("/__pkg__/{local}");
+                        let encoded = utf8_percent_encode(&href, NON_ALPHANUMERIC).to_string();
+                        format!("/__potto__/css?href={encoded}")
+                    } else {
+                        format!("/__pkg__/{local}")
+                    };
+                    edits.push((start + 1, end - 1, target));
                 }
             }
         }
@@ -765,9 +997,46 @@ fn is_css_content(filename: &str, content_type: &str) -> bool {
     filename.ends_with(".css") || content_type.contains("text/css")
 }
 
+fn is_json_content(filename: &str, content_type: &str) -> bool {
+    filename.to_ascii_lowercase().ends_with(".json") || content_type.contains("application/json")
+}
+
+fn wrap_json_as_esm(json_text: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(json_text).ok()?;
+    let trimmed = json_text.trim();
+    let mut out = format!("const __potto_json = {trimmed};\nexport default __potto_json;\n");
+    if let Some(obj) = val.as_object() {
+        for key in obj.keys() {
+            if is_safe_js_export_ident(key) {
+                let kq = serde_json::to_string(key).unwrap_or_else(|_| format!("\"{key}\""));
+                out.push_str(&format!("export const {key} = __potto_json[{kq}];\n"));
+            }
+        }
+    }
+    Some(out)
+}
+
+fn is_safe_js_export_ident(s: &str) -> bool {
+    if matches!(
+        s,
+        "default" | "class" | "function" | "var" | "let" | "const" | "return" | "import" | "export"
+            | "new" | "delete" | "in" | "instanceof" | "typeof" | "void" | "with" | "yield"
+            | "await" | "break" | "case" | "catch" | "continue" | "debugger" | "do" | "else"
+            | "finally" | "for" | "if" | "switch" | "this" | "throw" | "try" | "while" | "enum"
+            | "null" | "true" | "false"
+    ) {
+        return false;
+    }
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else { return false };
+    (first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
 pub(super) fn build_http_client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(90))
         .user_agent(concat!("potto/", env!("CARGO_PKG_VERSION")))
         .build()?)
 }
@@ -885,6 +1154,20 @@ import "katex/dist/katex.min.css";
                 Some("https://esm.sh")
             ),
             None
+        );
+    }
+
+    #[test]
+    fn generates_esm_sh_404_compat_fallbacks_for_gte_ranges_and_trailing_index() {
+        let fb = esm_sh_404_compat_fallbacks(
+            "https://esm.sh/date-fns@%3E=2.0.0/format/index?target=es2022",
+        );
+        assert_eq!(
+            fb,
+            vec![
+                "https://esm.sh/date-fns@2/format/index?target=es2022".to_string(),
+                "https://esm.sh/date-fns@%3E=2.0.0/format?target=es2022".to_string(),
+            ]
         );
     }
 }

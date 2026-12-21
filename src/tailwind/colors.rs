@@ -1,26 +1,54 @@
-//! Tailwind v3/v4 color palette & opacity modifier resolver (zero external crates).
+//! Tailwind v3/v4 color palette, `@theme` semantic token & opacity modifier resolver (zero external crates).
 
-pub fn resolve_color(raw: &str) -> Option<String> {
+use std::collections::BTreeMap;
+
+pub fn resolve_color(raw: &str, custom_colors: &BTreeMap<String, String>) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
 
+    // Tailwind v4 CSS var shorthand: `(--my-color)` or `(--my-color)/50`
+    if let Some(after_open) = trimmed.strip_prefix("(--") {
+        if let Some(close) = after_open.find(')') {
+            let var_name = &after_open[..close];
+            let tail = &after_open[close + 1..];
+            let val = format!("var(--{var_name})");
+            if let Some(alpha) = tail.strip_prefix('/') {
+                return Some(apply_alpha(&val, alpha));
+            }
+            if tail.is_empty() {
+                return Some(val);
+            }
+        }
+    }
+
     // Arbitrary color: `[#abc]`, `[var(--bg-canvas)]`, `[rgba(0,0,0,0.5)]`, `[color:...]`
     if let Some(arb) = strip_arbitrary(trimmed) {
         let (base, alpha) = split_arbitrary_alpha(arb);
-        let val = base.strip_prefix("color:").unwrap_or(base).replace('_', " ");
+        let clean = base.strip_prefix("color:").unwrap_or(base).trim();
+        if base.starts_with("length:") || looks_like_length(clean) {
+            return None;
+        }
+        let val = clean.replace('_', " ");
         if let Some(a) = alpha {
             return Some(apply_alpha(&val, a));
         }
         return Some(val);
     }
 
-    // Named color with optional `/opacity` suffix (e.g. `slate-900/80`, `black/50`, `white/[0.08]`)
+    // Named color with optional `/opacity` suffix (e.g. `slate-900/80`, `primary/90`, `white/[0.08]`)
     let (base, alpha) = match trimmed.split_once('/') {
         Some((b, a)) => (b, Some(a)),
         None => (trimmed, None),
     };
+
+    if let Some(custom_val) = custom_colors.get(base) {
+        return Some(match alpha {
+            Some(a) => apply_alpha(custom_val, a),
+            None => custom_val.clone(),
+        });
+    }
 
     let hex = lookup_palette(base)?;
     if let Some(a) = alpha {
@@ -28,6 +56,34 @@ pub fn resolve_color(raw: &str) -> Option<String> {
     } else {
         Some(hex.to_string())
     }
+}
+
+pub fn looks_like_length(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t == "0"
+        || t.starts_with("length:")
+        || t.starts_with("calc(")
+        || t.starts_with("min(")
+        || t.starts_with("max(")
+        || t.starts_with("clamp(")
+        || t.contains("--spacing(")
+    {
+        return true;
+    }
+    for unit in [
+        "px", "rem", "em", "%", "vh", "vw", "svh", "svw", "dvh", "dvw", "lvh", "lvw", "ch", "ex",
+        "cm", "mm", "in", "pt", "pc", "vmin", "vmax",
+    ] {
+        if let Some(num) = t.strip_suffix(unit) {
+            if !num.is_empty() && num.parse::<f64>().is_ok() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn looks_like_arbitrary_color(inner: &str) -> bool {

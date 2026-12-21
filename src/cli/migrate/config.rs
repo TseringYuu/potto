@@ -1,12 +1,14 @@
 use super::MigrateTodo;
+use crate::core::import_scan::{is_bare_specifier, AppImportScan};
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
 pub(super) fn classify_package_deps(
     pkg: &Value,
+    lock_versions: &BTreeMap<String, String>,
 ) -> (BTreeMap<String, String>, Vec<String>, Vec<MigrateTodo>) {
     let mut deps_map = BTreeMap::new();
     let mut dropped = Vec::new();
@@ -28,13 +30,121 @@ pub(super) fn classify_package_deps(
             }
             check_special_package(name, &mut todos);
             let raw_ver = ver_val.as_str().unwrap_or("latest");
-            deps_map.insert(name.clone(), normalize_semver(raw_ver));
+            match normalize_semver(raw_ver) {
+                Some(norm) => {
+                    let chosen = lock_versions
+                        .get(name)
+                        .cloned()
+                        .unwrap_or(norm);
+                    deps_map.insert(name.clone(), chosen);
+                }
+                None => {
+                    dropped.push(name.clone());
+                    todos.push(MigrateTodo {
+                        severity: "warn",
+                        kind: "NON_NPM_DEP",
+                        file: "package.json".into(),
+                        line: 1,
+                        message: format!("Skipped non-registry dependency `{name}` (`{raw_ver}`)."),
+                        hint: "Replace with a published npm version via `potto add <pkg>@<ver>`, or vendor/shim locally.".into(),
+                    });
+                }
+            }
         }
     }
 
     dropped.sort();
     dropped.dedup();
     (deps_map, dropped, todos)
+}
+
+/// Rescues `devDependencies` (e.g. `@faker-js/faker` or Electron-Vite UI deps) and transitive
+/// lockfile packages (e.g. `@douyinfe/semi-icons`, `@lexical/*`) that are ACTUALLY imported
+/// at runtime by app source files.
+pub(super) fn rescue_used_deps(
+    pkg: &Value,
+    lock_versions: &BTreeMap<String, String>,
+    scan: &AppImportScan,
+    deps_map: &mut BTreeMap<String, String>,
+    dropped: &mut Vec<String>,
+) -> usize {
+    let dev_obj = pkg.get("devDependencies").and_then(Value::as_object);
+    let mut needed_pkgs: BTreeSet<String> = BTreeSet::new();
+    for spec in scan.imports.keys() {
+        if !is_bare_specifier(spec)
+            || spec.starts_with("virtual:")
+            || spec.starts_with("~icons/")
+            || spec.starts_with("node:")
+            || spec.contains('?')
+        {
+            continue;
+        }
+        let pkg_name = root_package_name(spec);
+        if deps_map.contains_key(pkg_name)
+            || is_build_or_dev_only_pkg(pkg_name)
+            || is_incompatible_node_pkg(pkg_name)
+        {
+            continue;
+        }
+        needed_pkgs.insert(pkg_name.to_string());
+    }
+
+    let mut rescued = 0usize;
+    for name in needed_pkgs {
+        let ver_opt = if let Some(locked) = lock_versions.get(&name) {
+            Some(locked.clone())
+        } else if let Some(raw_dev) = dev_obj.and_then(|d| d.get(&name)).and_then(Value::as_str) {
+            normalize_semver(raw_dev)
+        } else {
+            None
+        };
+        if let Some(ver) = ver_opt {
+            deps_map.insert(name.clone(), ver);
+            dropped.retain(|d| d != &name);
+            rescued += 1;
+        }
+    }
+    rescued
+}
+
+/// Reads exact installed package versions from `package-lock.json` (v2/v3) if present,
+/// preventing peer-version drift (e.g. `lexical 0.12.5` vs `@lexical/react 0.12.6`).
+pub(super) fn read_package_lock_versions(src_dir: &Path) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Ok(raw) = fs::read_to_string(src_dir.join("package-lock.json")) else {
+        return map;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return map;
+    };
+    if let Some(pkgs) = val.get("packages").and_then(Value::as_object) {
+        for (k, v) in pkgs {
+            if let Some(name) = k.strip_prefix("node_modules/") {
+                if !name.contains("node_modules/") {
+                    if let Some(ver) = v.get("version").and_then(Value::as_str) {
+                        map.insert(name.to_string(), ver.to_string());
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn root_package_name(spec: &str) -> &str {
+    if let Some(rest) = spec.strip_prefix('@') {
+        if let Some(s1) = rest.find('/') {
+            let after = &rest[s1 + 1..];
+            if let Some(s2) = after.find('/') {
+                return &spec[..1 + s1 + 1 + s2];
+            }
+        }
+        spec
+    } else if let Some(s) = spec.find('/') {
+        &spec[..s]
+    } else {
+        spec
+    }
 }
 
 fn is_build_or_dev_only_pkg(name: &str) -> bool {
@@ -68,6 +178,16 @@ fn is_build_or_dev_only_pkg(name: &str) -> bool {
             | "globals"
             | "typescript-eslint"
             | "tw-animate-css"
+            | "vue-tsc"
+            | "unocss"
+            | "knip"
+            | "husky"
+            | "lint-staged"
+            | "storybook"
+            | "cypress"
+            | "playwright"
+            | "@vercel/analytics"
+            | "@vercel/speed-insights"
     ) || name.starts_with("@vitejs/")
         || name.starts_with("@types/")
         || name.starts_with("@eslint/")
@@ -75,7 +195,14 @@ fn is_build_or_dev_only_pkg(name: &str) -> bool {
         || name.starts_with("@tailwindcss/")
         || name.starts_with("@testing-library/")
         || name.starts_with("@babel/")
+        || name.starts_with("@playwright/")
+        || name.starts_with("@storybook/")
+        || name.starts_with("@unocss/")
+        || name.starts_with("unocss-")
+        || name.starts_with("unplugin-")
         || name.starts_with("vite-plugin-")
+        || name.ends_with("-devtools")
+        || name == "@tanstack/router-plugin"
 }
 
 fn is_incompatible_node_pkg(name: &str) -> bool {
@@ -97,18 +224,51 @@ fn is_incompatible_node_pkg(name: &str) -> bool {
             | "koa"
             | "next"
             | "nuxt"
+            | "execa"
+            | "winston"
+            | "morgan"
+            | "i18next-fs-backend"
+            | "string-to-stream"
+            | "node-fetch"
     ) || name.starts_with("@tauri-apps/")
+        || name.starts_with("tauri-plugin-")
+        || name.starts_with("@electron/")
+        || name.starts_with("electron-")
 }
 
 fn check_special_package(name: &str, todos: &mut Vec<MigrateTodo>) {
     match name {
-        "tailwindcss" | "@tailwindcss/vite" => todos.push(MigrateTodo {
+        "tailwindcss" | "@tailwindcss/vite" | "@tailwindcss/postcss" => todos.push(MigrateTodo {
             severity: "warn",
             kind: "TAILWIND_BUILD_PLUGIN",
             file: "package.json".into(),
             line: 1,
             message: format!("'{name}' requires a Node.js build pipeline and was not added to [deps]."),
             hint: "ASK THE USER FIRST: (1, Recommended) Refactor Tailwind classes into clean native CSS + CSS custom properties; (2) If the user declines CSS refactoring, keep Tailwind by setting `[build] tailwind = true` in `app.toml` and running the zero-Node companion compiler `potto-tailwind <dir> --rewrite-entry`.".into(),
+        }),
+        "unocss" => todos.push(MigrateTodo {
+            severity: "error",
+            kind: "UNOCSS_PLUGIN",
+            file: "package.json".into(),
+            line: 1,
+            message: "UnoCSS (`virtual:uno.css`) requires a Vite build plugin.".into(),
+            hint: "Replace UnoCSS utility classes with native CSS or `potto-tailwind` and remove `import 'virtual:uno.css'`.".into(),
+        }),
+        "tw-animate-css" => todos.push(MigrateTodo {
+            severity: "warn",
+            kind: "TW_ANIMATE_CSS",
+            file: "package.json".into(),
+            line: 1,
+            message: "`tw-animate-css` was dropped (`@import 'tw-animate-css'` in CSS will 404 unless removed or compiled via `potto-tailwind`).".into(),
+            hint: "Run `potto-tailwind --rewrite-entry` (which handles `tw-animate-css` essentials) or remove `@import 'tw-animate-css'`.".into(),
+        }),
+        n if n.starts_with("unplugin-") => todos.push(MigrateTodo {
+            severity: "warn",
+            kind: "VITE_UNPLUGIN",
+            file: "package.json".into(),
+            line: 1,
+            message: format!("Vite compile-time plugin '{n}' was dropped; auto-imported symbols/components must be explicitly imported."),
+            hint: "Add explicit ES `import` statements for auto-imported APIs, components, or icons.".into(),
         }),
         "sass" | "sass-embedded" | "less" | "stylus" => todos.push(MigrateTodo {
             severity: "warn",
@@ -162,17 +322,46 @@ fn check_special_package(name: &str, todos: &mut Vec<MigrateTodo>) {
     }
 }
 
-fn normalize_semver(raw: &str) -> String {
+fn normalize_semver(raw: &str) -> Option<String> {
     let s = raw.trim();
+    // Reject non-registry protocols (github:, git+https:, file:, link:, http:) cleanly
+    if s.starts_with("github:")
+        || s.starts_with("git+")
+        || s.starts_with("git://")
+        || s.starts_with("http://")
+        || s.starts_with("https://")
+        || s.starts_with("file:")
+        || s.starts_with("link:")
+        || s.starts_with("portal:")
+    {
+        return None;
+    }
+    // Extract real semver from Yarn Berry `patch:mitt@npm%3A3.0.1#~/.yarn/patches/...`
+    if let Some(rest) = s.strip_prefix("patch:") {
+        let before_hash = rest.split('#').next().unwrap_or(rest);
+        if let Some((_, after_npm)) = before_hash.rsplit_once("%3A") {
+            let ver = after_npm.trim();
+            if !ver.is_empty() {
+                return Some(ver.to_string());
+            }
+        }
+        if let Some((_, after_at)) = before_hash.rsplit_once('@') {
+            let ver = after_at.trim_start_matches("npm:").trim();
+            if !ver.is_empty() {
+                return Some(ver.to_string());
+            }
+        }
+        return None;
+    }
     if s.is_empty() || s == "*" || s.eq_ignore_ascii_case("latest") || s.starts_with("workspace:") {
-        return "latest".into();
+        return Some("latest".into());
     }
     let cleaned = s.trim_start_matches(['^', '~', '>', '<', '=', ' ']);
     let first = cleaned.split_whitespace().next().unwrap_or(cleaned);
     if first.is_empty() {
-        "latest".into()
+        Some("latest".into())
     } else {
-        first.to_string()
+        Some(first.to_string())
     }
 }
 

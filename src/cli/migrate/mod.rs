@@ -2,12 +2,14 @@ mod config;
 mod transform;
 
 use crate::core::deps;
+use crate::core::import_scan;
 use crate::core::manifest::AppManifest;
 use crate::core::transpiler::{self, TranspileConfig};
 use anyhow::{bail, Context, Result};
 use config::{
     classify_package_deps, discover_aliases, extract_html_title, humanize_name,
-    read_vite_env_files, sanitize_id_segment, write_potto_env_module,
+    read_package_lock_versions, read_vite_env_files, rescue_used_deps, sanitize_id_segment,
+    write_potto_env_module,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -33,6 +35,24 @@ const COPY_SKIP_DIRS: &[&str] = &[
     "target",
     "__tests__",
     "tests",
+    "crates",
+    "scripts",
+    "script",
+    "scripts-workflow",
+    ".github",
+    ".vscode",
+    ".githooks",
+    ".devcontainer",
+    "docs",
+    "website",
+    "makefiles",
+    "test-manual",
+    "versions",
+    "store-release-notes",
+    "test-utils",
+    "playwright",
+    "cypress",
+    "e2e",
 ];
 
 const COPY_SKIP_FILES: &[&str] = &[
@@ -55,9 +75,11 @@ const COPY_SKIP_FILES: &[&str] = &[
     "postcss.config.js",
     "postcss.config.cjs",
     "postcss.config.mjs",
+    "postcss.config.ts",
     "tailwind.config.js",
     "tailwind.config.ts",
     "tailwind.config.cjs",
+    "tailwind.config.mjs",
     "eslint.config.js",
     "eslint.config.mjs",
     ".eslintrc",
@@ -67,6 +89,20 @@ const COPY_SKIP_FILES: &[&str] = &[
     ".prettierrc",
     ".prettierrc.json",
     "vite-env.d.ts",
+    "playwright.config.ts",
+    "playwright.config.js",
+    "knip.config.ts",
+    "knip.config.js",
+    "electron.vite.config.ts",
+    "electron.vite.config.js",
+    "uno.config.ts",
+    "uno.config.js",
+    "uno.config.mjs",
+    "babel.config.js",
+    "babel.config.cjs",
+    "jest.config.js",
+    "jest.config.ts",
+    "commitlint.config.js",
 ];
 
 #[derive(Debug, Clone)]
@@ -165,16 +201,9 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
         });
     }
 
-    let (deps_map, dropped_dev, pkg_todos) = classify_package_deps(&pkg);
+    let lock_versions = read_package_lock_versions(&src_dir);
+    let (mut deps_map, mut dropped_dev, pkg_todos) = classify_package_deps(&pkg, &lock_versions);
     todos.extend(pkg_todos);
-
-    let jsx_source = if deps_map.contains_key("preact") {
-        Some("preact".to_string())
-    } else if deps_map.contains_key("react") {
-        Some("react".to_string())
-    } else {
-        None
-    };
 
     // 2. Discover path aliases from tsconfig*.json + vite.config.*
     let aliases = discover_aliases(&src_dir, &mut todos);
@@ -206,6 +235,22 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
             let _ = fs::copy(&pkg_path, backup.join("package.json"));
             if dst_dir.join("index.html").is_file() {
                 let _ = fs::copy(dst_dir.join("index.html"), backup.join("index.html"));
+            }
+        }
+        // Preserve `tailwind.config.*` under `.potto/` (ignored by JS transpiler/import scan)
+        // so `potto-tailwind` can still read project-specific custom `screens` breakpoints.
+        for tw_cfg in [
+            "tailwind.config.js",
+            "tailwind.config.ts",
+            "tailwind.config.cjs",
+            "tailwind.config.mjs",
+        ] {
+            let src_tw = src_dir.join(tw_cfg);
+            if src_tw.is_file() {
+                let potto_dir = dst_dir.join(".potto");
+                let _ = fs::create_dir_all(&potto_dir);
+                let _ = fs::copy(&src_tw, potto_dir.join(tw_cfg));
+                break;
             }
         }
     }
@@ -249,11 +294,28 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
     let scan_root = if opts.dry_run { &src_dir } else { &dst_dir };
     let mut script_files = Vec::new();
     let mut css_files = Vec::new();
-    collect_source_files(scan_root, scan_root, &mut script_files, &mut css_files)?;
+    let mut vue_files = Vec::new();
+    collect_source_files(scan_root, scan_root, &mut script_files, &mut css_files, &mut vue_files)?;
     script_files.sort();
     css_files.sort();
+    vue_files.sort();
+
+    if !vue_files.is_empty() {
+        todos.push(MigrateTodo {
+            severity: "error",
+            kind: "VUE_SFC_FILES",
+            file: vue_files[0].clone(),
+            line: 1,
+            message: format!(
+                "Found {} Vue Single File Component (`.vue`) file(s); potto does not include a `.vue` SFC compiler.",
+                vue_files.len()
+            ),
+            hint: "Compile `.vue` SFCs ahead of time, or rewrite components using Vue 3 `h()` render functions / runtime templates or React/Preact TSX.".into(),
+        });
+    }
 
     let mut generated_json_mods = BTreeSet::new();
+    let mut converted_json_originals = BTreeSet::new();
     let mut uses_env_shim = !vite_envs.is_empty();
 
     for rel in &script_files {
@@ -264,8 +326,10 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
             Path::new(rel),
             &raw,
             &aliases,
+            &pkg,
             opts.dry_run,
             &mut generated_json_mods,
+            &mut converted_json_originals,
             &mut stats,
             &mut todos,
         )?;
@@ -277,6 +341,31 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
         }
     }
 
+    // Remove converted raw `.json` files AFTER all scripts have been transformed so multiple
+    // importers of the same `.json` file all rewrite cleanly to `.json.ts`.
+    if !opts.dry_run {
+        for json_rel in &converted_json_originals {
+            let _ = fs::remove_file(dst_dir.join(json_rel));
+        }
+    }
+
+    // Rescue runtime-imported `devDependencies` (e.g. `@faker-js/faker`, Electron-Vite UI deps)
+    // and transitive lockfile packages (e.g. `@douyinfe/semi-icons`, `@lexical/*`).
+    let rescued_deps = if let Ok(scan) = import_scan::scan_app_imports_excluding(scan_root, &raw_dirs) {
+        rescue_used_deps(&pkg, &lock_versions, &scan, &mut deps_map, &mut dropped_dev)
+    } else {
+        0
+    };
+
+    // Determine JSX import source AFTER rescuing runtime-imported devDependencies (Electron-Vite!).
+    let jsx_source = if deps_map.contains_key("preact") {
+        Some("preact".to_string())
+    } else if deps_map.contains_key("react") {
+        Some("react".to_string())
+    } else {
+        None
+    };
+
     for rel in &css_files {
         let full = scan_root.join(rel);
         if let Ok(raw) = fs::read_to_string(&full) {
@@ -284,7 +373,7 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
         }
     }
 
-    // 7. Determine HTML/JS entry, inject __potto_env__.ts if needed, normalize index.html
+    // 7. Determine HTML/JS entry, inject __potto_env__.ts if needed, normalize entry HTML
     let entry_file = detect_entry_file(scan_root);
     let entry_script_rel = detect_entry_script_rel(scan_root, &entry_file);
 
@@ -308,8 +397,8 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
         }
     }
 
-    if entry_file == "index.html" && !opts.dry_run {
-        let idx_path = dst_dir.join("index.html");
+    if (entry_file.ends_with(".html") || entry_file.ends_with(".htm")) && !opts.dry_run {
+        let idx_path = dst_dir.join(&entry_file);
         if idx_path.is_file() {
             let raw = fs::read_to_string(&idx_path)?;
             let normalized = normalize_index_html(&raw);
@@ -421,6 +510,7 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
             "jsx_import_source": jsx_source,
         },
         "migrated_deps": deps_map,
+        "rescued_deps_count": rescued_deps,
         "dropped_dev_deps": dropped_dev,
         "aliases_detected": aliases,
         "env_shim_generated": uses_env_shim,
@@ -522,6 +612,7 @@ fn collect_source_files(
     dir: &Path,
     scripts: &mut Vec<String>,
     css: &mut Vec<String>,
+    vue: &mut Vec<String>,
 ) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -532,7 +623,7 @@ fn collect_source_files(
             if COPY_SKIP_DIRS.contains(&name_str.as_ref()) || name_str == "resources" {
                 continue;
             }
-            collect_source_files(root, &path, scripts, css)?;
+            collect_source_files(root, &path, scripts, css, vue)?;
         } else if path.is_file() {
             let rel = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
             if rel.ends_with(".d.ts")
@@ -551,6 +642,13 @@ fn collect_source_files(
                 .unwrap_or(false)
             {
                 css.push(rel);
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("vue"))
+                .unwrap_or(false)
+            {
+                vue.push(rel);
             }
         }
     }
@@ -558,8 +656,15 @@ fn collect_source_files(
 }
 
 fn detect_entry_file(root: &Path) -> String {
-    if root.join("index.html").is_file() {
-        return "index.html".into();
+    for html_cand in [
+        "index.html",
+        "src/renderer/index.html",
+        "src/index.html",
+        "renderer/index.html",
+    ] {
+        if root.join(html_cand).is_file() {
+            return html_cand.into();
+        }
     }
     for cand in [
         "src/main.tsx",
@@ -568,6 +673,8 @@ fn detect_entry_file(root: &Path) -> String {
         "src/index.ts",
         "src/main.jsx",
         "src/main.js",
+        "src/renderer/src/main.tsx",
+        "src/renderer/src/index.tsx",
     ] {
         if root.join(cand).is_file() {
             return cand.into();
@@ -577,25 +684,56 @@ fn detect_entry_file(root: &Path) -> String {
 }
 
 fn detect_entry_script_rel(root: &Path, entry_file: &str) -> Option<String> {
-    if entry_file != "index.html" {
+    if !entry_file.ends_with(".html") && !entry_file.ends_with(".htm") {
         return Some(entry_file.to_string());
     }
-    let html = fs::read_to_string(root.join("index.html")).ok()?;
-    for pat in ["src=\"", "src='"] {
-        let mut rest = html.as_str();
-        while let Some(idx) = rest.find(pat) {
-            let after = &rest[idx + pat.len()..];
-            let quote = pat.chars().last().unwrap();
-            if let Some(end) = after.find(quote) {
-                let candidate = after[..end].trim_start_matches("./").trim_start_matches('/');
-                if transpiler::is_script_path(Path::new(candidate)) && root.join(candidate).is_file() {
-                    return Some(candidate.to_string());
+    let html_path = root.join(entry_file);
+    let html = fs::read_to_string(&html_path).ok()?;
+    let html_dir = Path::new(entry_file).parent().unwrap_or_else(|| Path::new(""));
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel_idx) = lower[pos..].find("<script") {
+        let start = pos + rel_idx;
+        let Some(end_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let open_end = start + end_rel + 1;
+        let open_lower = &lower[start..open_end];
+        let open_raw = &html[start..open_end];
+        pos = open_end;
+
+        // ONLY inject ES `import` statements into `<script type="module">` tags — never into
+        // classic non-module scripts like `<script src="/config.js">`!
+        if !open_lower.contains("type=\"module\"") && !open_lower.contains("type='module'") {
+            continue;
+        }
+        for pat in ["src=\"", "src='"] {
+            if let Some(s_idx) = open_raw.find(pat) {
+                let after = &open_raw[s_idx + pat.len()..];
+                let quote = pat.chars().last().unwrap();
+                if let Some(q_end) = after.find(quote) {
+                    let raw_src = after[..q_end].trim();
+                    let resolved = if let Some(stripped) = raw_src.strip_prefix('/') {
+                        PathBuf::from(stripped)
+                    } else {
+                        html_dir.join(raw_src.trim_start_matches("./"))
+                    };
+                    let norm = resolved.to_string_lossy().replace('\\', "/");
+                    if transpiler::is_script_path(Path::new(&norm)) && root.join(&norm).is_file() {
+                        return Some(norm);
+                    }
                 }
             }
-            rest = after;
         }
     }
-    for cand in ["src/main.tsx", "src/main.ts", "src/index.tsx", "src/main.jsx"] {
+    for cand in [
+        "src/main.tsx",
+        "src/main.ts",
+        "src/index.tsx",
+        "src/main.jsx",
+        "src/renderer/src/main.tsx",
+        "src/renderer/src/index.tsx",
+    ] {
         if root.join(cand).is_file() {
             return Some(cand.into());
         }
@@ -604,10 +742,28 @@ fn detect_entry_script_rel(root: &Path, entry_file: &str) -> Option<String> {
 }
 
 fn normalize_index_html(html: &str) -> String {
-    html.replace("src=\"/src/", "src=\"./src/")
-        .replace("src='/src/", "src='./src/")
-        .replace("href=\"/", "href=\"./")
-        .replace("href='/", "href='./")
+    let mut out = html.to_string();
+    // Rewrite root-relative `src="/..."` and `href="/..."` (preserving protocol-relative `//`)
+    for attr in ["src=\"/", "src='/", "href=\"/", "href='/"] {
+        let prefix = &attr[..attr.len() - 1];
+        let mut rebuilt = String::with_capacity(out.len() + 16);
+        let mut rest = out.as_str();
+        while let Some(idx) = rest.find(attr) {
+            rebuilt.push_str(&rest[..idx]);
+            let after = &rest[idx + attr.len()..];
+            if after.starts_with('/') {
+                // Keep protocol-relative `//...` untouched
+                rebuilt.push_str(attr);
+            } else {
+                rebuilt.push_str(prefix);
+                rebuilt.push_str("./");
+            }
+            rest = after;
+        }
+        rebuilt.push_str(rest);
+        out = rebuilt;
+    }
+    out
 }
 
 fn detect_icon_file(root: &Path, todos: &mut Vec<MigrateTodo>) -> Option<String> {
@@ -865,6 +1021,94 @@ export function Card() {
         assert!(todo_kinds.contains(&"CSS_MODULE"));
         assert!(todo_kinds.contains(&"NODE_NATIVE_DB"));
         assert!(todo_kinds.contains(&"TAILWIND_BUILD_PLUGIN"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rescues_dev_deps_handles_multi_json_classic_script_yarn_patch_and_vue() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("potto-mig-v05-{nanos}"));
+        let src = root.join("src-repo");
+        let out = root.join("potto-out");
+        fs::create_dir_all(src.join("src")).unwrap();
+        fs::create_dir_all(src.join("scripts")).unwrap();
+
+        fs::write(
+            src.join("package.json"),
+            r#"{
+              "name": "v05-stress",
+              "version": "2.3.4",
+              "dependencies": {
+                "mitt": "patch:mitt@npm%3A3.0.1#~/.yarn/patches/mitt.patch",
+                "custom-git": "github:acme/custom#main"
+              },
+              "devDependencies": {
+                "react": "^19.1.0",
+                "@faker-js/faker": "^9.0.0",
+                "vite": "^6.0.0"
+              }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("index.html"),
+            r#"<!doctype html><html><head><script src="/config.js"></script></head><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>"#,
+        )
+        .unwrap();
+        fs::write(src.join("config.js"), "window.__CFG__ = { ok: true };\n").unwrap();
+        fs::write(src.join("src/shared.json"), "{\"items\":[1,2],\"title\":\"Hi\"}\n").unwrap();
+        fs::write(src.join("scripts/build-only.ts"), "import fs from 'node:fs';\nconsole.log(fs);\n").unwrap();
+        fs::write(
+            src.join("src/a.ts"),
+            "import { items } from './shared.json';\nimport { version } from '../package.json';\nimport type { ParsedPath } from 'node:path';\nexport const x: ParsedPath | null = null;\nexport { items, version };\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("src/main.tsx"),
+            "import React from 'react';\nimport { faker } from '@faker-js/faker';\nimport shared from './shared.json';\nimport { items, version } from './a';\nconsole.log(React, faker, shared, items, version, import.meta.env.MODE);\n",
+        )
+        .unwrap();
+
+        let report = run_migrate(MigrateOptions {
+            src_dir: src.clone(),
+            out_dir: Some(out.clone()),
+            dry_run: false,
+            no_sync: true,
+        })
+        .unwrap();
+
+        assert_eq!(report["migrated_deps"]["mitt"], "3.0.1");
+        assert!(report["migrated_deps"].get("custom-git").is_none());
+        assert_eq!(report["migrated_deps"]["react"], "19.1.0");
+        assert_eq!(report["migrated_deps"]["@faker-js/faker"], "9.0.0");
+        assert_eq!(report["app"]["jsx_import_source"], "react");
+        assert_eq!(report["transforms"]["json_imports_converted"], 3);
+        assert!(!out.join("scripts").exists(), "scripts/ must be skipped");
+
+        // Classic `<script src="/config.js">` must NOT be polluted with ESM `import`
+        let cfg = fs::read_to_string(out.join("config.js")).unwrap();
+        assert!(!cfg.contains("__potto_env__"), "config.js must stay classic script: {cfg}");
+        let main = fs::read_to_string(out.join("src/main.tsx")).unwrap();
+        assert!(main.starts_with("import \"./__potto_env__.ts\";"), "main.tsx must get env shim: {main}");
+        assert!(main.contains("./shared.json.ts"), "second importer must rewrite .json: {main}");
+
+        // Named JSON export + root package.json wrapper
+        let shared_ts = fs::read_to_string(out.join("src/shared.json.ts")).unwrap();
+        assert!(shared_ts.contains("export const items = __data[\"items\"];"), "got: {shared_ts}");
+        let pkg_ts = fs::read_to_string(out.join("package.json.ts")).unwrap();
+        assert!(pkg_ts.contains("\"version\": \"2.3.4\""), "got: {pkg_ts}");
+        assert!(pkg_ts.contains("export const version = __data[\"version\"];"), "got: {pkg_ts}");
+
+        // `import type` from `node:path` must NOT emit NODE_BUILTIN error
+        let todo_kinds: Vec<&str> = report["todos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["kind"].as_str())
+            .collect();
+        assert!(todo_kinds.contains(&"NON_NPM_DEP"));
+        assert!(!todo_kinds.contains(&"NODE_BUILTIN"), "import type node:path must not flag NODE_BUILTIN");
 
         let _ = fs::remove_dir_all(&root);
     }

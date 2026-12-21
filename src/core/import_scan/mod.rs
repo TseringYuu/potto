@@ -113,6 +113,16 @@ fn walk_dir(root: &Path, dir: &Path, raw_dirs: &[String], scan: &mut AppImportSc
                         }
                     }
                 }
+                "css" => {
+                    if let Ok(css) = fs::read_to_string(&path) {
+                        for (_, _, raw_ref) in extract_css_asset_spans(&css) {
+                            if is_bare_specifier(&raw_ref) && raw_ref.to_ascii_lowercase().ends_with(".css") {
+                                let entry = scan.imports.entry(raw_ref).or_default();
+                                entry.is_css = true;
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }

@@ -4,7 +4,7 @@
 
 .EXAMPLE
   .\install.ps1
-  .\install.ps1 -Version v0.4.0
+  .\install.ps1 -Version v0.5.0
   .\install.ps1 -FromSource
   .\install.ps1 -SkillsOnly
 #>

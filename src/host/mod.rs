@@ -141,4 +141,6 @@ pub struct SharedAppState {
     pub headless: bool,
     #[cfg(feature = "dev-cli")]
     pub mock_dialogs: Arc<Mutex<VecDeque<Option<PathBuf>>>>,
+    #[cfg(feature = "dev-cli")]
+    pub failed_requests: Arc<Mutex<Vec<(u16, String)>>>,
 }

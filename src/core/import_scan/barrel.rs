@@ -275,7 +275,8 @@ pub fn extract_css_asset_spans(css: &str) -> Vec<(usize, usize, String)> {
     let mut i = 0usize;
 
     while i < len {
-        if css[i..].starts_with("@import") {
+        // Pure ASCII byte matching guarantees we never slice inside a multi-byte UTF-8 sequence.
+        if bytes[i] == b'@' && bytes[i..].starts_with(b"@import") {
             let mut j = i + 7;
             while j < len && bytes[j].is_ascii_whitespace() {
                 j += 1;
@@ -283,11 +284,13 @@ pub fn extract_css_asset_spans(css: &str) -> Vec<(usize, usize, String)> {
             if j < len && (bytes[j] == b'"' || bytes[j] == b'\'') {
                 let q = bytes[j];
                 let start = j + 1;
-                if let Some(rel_end) = css[start..].find(q as char) {
+                if let Some(rel_end) = bytes[start..].iter().position(|&b| b == q) {
                     let end = start + rel_end;
-                    let raw = css[start..end].trim();
-                    if is_mirrorable_css_url(raw) {
-                        out.push((start, end, raw.to_string()));
+                    if let Some(slice) = css.get(start..end) {
+                        let raw = slice.trim();
+                        if is_mirrorable_css_url(raw) {
+                            out.push((start, end, raw.to_string()));
+                        }
                     }
                     i = end + 1;
                     continue;
@@ -295,7 +298,7 @@ pub fn extract_css_asset_spans(css: &str) -> Vec<(usize, usize, String)> {
             }
         }
 
-        if bytes[i] == b'u' && css[i..].starts_with("url(") {
+        if bytes[i] == b'u' && bytes[i..].starts_with(b"url(") {
             let mut j = i + 4;
             while j < len && bytes[j].is_ascii_whitespace() {
                 j += 1;
@@ -303,15 +306,15 @@ pub fn extract_css_asset_spans(css: &str) -> Vec<(usize, usize, String)> {
             let (start, end, next_i) = if j < len && (bytes[j] == b'"' || bytes[j] == b'\'') {
                 let q = bytes[j];
                 let s = j + 1;
-                if let Some(rel_end) = css[s..].find(q as char) {
+                if let Some(rel_end) = bytes[s..].iter().position(|&b| b == q) {
                     let e = s + rel_end;
                     (s, e, e + 1)
                 } else {
                     i += 4;
                     continue;
                 }
-            } else if let Some(rel_end) = css[j..].find(')') {
-                let raw_slice = &css[j..j + rel_end];
+            } else if let Some(rel_end) = bytes[j..].iter().position(|&b| b == b')') {
+                let raw_slice = css.get(j..j + rel_end).unwrap_or("");
                 let trimmed_len = raw_slice.trim_end().len();
                 (j, j + trimmed_len, j + rel_end + 1)
             } else {
@@ -319,9 +322,11 @@ pub fn extract_css_asset_spans(css: &str) -> Vec<(usize, usize, String)> {
                 continue;
             };
 
-            let raw = css[start..end].trim();
-            if is_mirrorable_css_url(raw) && !is_redundant_legacy_font(css, i, raw) {
-                out.push((start, end, raw.to_string()));
+            if let Some(slice) = css.get(start..end) {
+                let raw = slice.trim();
+                if is_mirrorable_css_url(raw) && !is_redundant_legacy_font(css, i, raw) {
+                    out.push((start, end, raw.to_string()));
+                }
             }
             i = next_i;
             continue;
@@ -413,5 +418,14 @@ export { o as BarChart, t as LineChart, e as PieChart, m as MapChart };
             }
             other => panic!("unexpected action: {other:?}"),
         }
+    }
+
+    #[test]
+    fn extracts_css_spans_safely_around_multibyte_utf8_and_zwj() {
+        let css = "/* Header、Footer-Common */\n.rt-DataListValue::before { content: '\u{200d}'; }\n@import \"./base.css\";\n.icon { background: url(\"fonts/中文.woff2\"); }\n";
+        let spans = extract_css_asset_spans(css);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].2, "./base.css");
+        assert_eq!(spans[1].2, "fonts/中文.woff2");
     }
 }

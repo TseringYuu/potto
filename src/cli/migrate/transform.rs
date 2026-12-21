@@ -47,8 +47,10 @@ pub(super) fn analyze_and_transform_script(
     rel_path: &Path,
     raw: &str,
     aliases: &[(String, String)],
+    pkg: &serde_json::Value,
     dry_run: bool,
     generated_json_mods: &mut BTreeSet<String>,
+    converted_json_originals: &mut BTreeSet<String>,
     stats: &mut AutoTransformStats,
     todos: &mut Vec<MigrateTodo>,
 ) -> Result<ScriptTransformOutcome> {
@@ -66,6 +68,30 @@ pub(super) fn analyze_and_transform_script(
                 let raw_spec = decl.source.value.as_str();
                 let line = byte_offset_to_line(raw, decl.span.start as usize);
 
+                if raw_spec.starts_with("virtual:") || raw_spec.starts_with("~icons/") {
+                    todos.push(MigrateTodo {
+                        severity: "error",
+                        kind: "VITE_VIRTUAL_MODULE",
+                        file: file_label.clone(),
+                        line,
+                        message: format!("Vite virtual module `{raw_spec}` cannot resolve without its Vite plugin."),
+                        hint: "Remove or replace with native CSS, inline SVG, or an explicit static ESM module.".into(),
+                    });
+                    continue;
+                }
+
+                if raw_spec.to_ascii_lowercase().ends_with(".vue") {
+                    todos.push(MigrateTodo {
+                        severity: "error",
+                        kind: "VUE_SFC_IMPORT",
+                        file: file_label.clone(),
+                        line,
+                        message: format!("Vue Single File Component import `{raw_spec}` requires a `.vue` compiler."),
+                        hint: "potto currently supports Vue 3 via JS/TS render functions (`h()`) or runtime templates, not uncompiled `.vue` SFCs.".into(),
+                    });
+                    continue;
+                }
+
                 if raw_spec.contains('?') {
                     todos.push(MigrateTodo {
                         severity: "error",
@@ -78,15 +104,18 @@ pub(super) fn analyze_and_transform_script(
                     continue;
                 }
 
+                // Pure TypeScript `import type` declarations are completely erased by OXC.
                 if is_node_builtin(raw_spec) {
-                    todos.push(MigrateTodo {
-                        severity: "error",
-                        kind: "NODE_BUILTIN",
-                        file: file_label.clone(),
-                        line,
-                        message: format!("Node.js built-in module `{raw_spec}` cannot be imported in WebViews."),
-                        hint: "Replace with `potto:sys` (`fs`, `db`, `exec`, `net`, `dialog`, `clipboard`) or standard Web APIs.".into(),
-                    });
+                    if !decl.import_kind.is_type() {
+                        todos.push(MigrateTodo {
+                            severity: "error",
+                            kind: "NODE_BUILTIN",
+                            file: file_label.clone(),
+                            line,
+                            message: format!("Node.js built-in module `{raw_spec}` cannot be imported in WebViews."),
+                            hint: "Replace with `potto:sys` (`fs`, `db`, `exec`, `net`, `dialog`, `clipboard`) or standard Web APIs.".into(),
+                        });
+                    }
                     continue;
                 }
 
@@ -147,16 +176,34 @@ pub(super) fn analyze_and_transform_script(
                 if eff_lower.ends_with(".json") && (eff_spec.starts_with("./") || eff_spec.starts_with("../")) {
                     if let Some(json_rel) = resolve_rel_from(rel_path, eff_spec) {
                         let json_full = root.join(&json_rel);
-                        if json_full.is_file() {
-                            let wrapper_rel = format!("{json_rel}.ts");
+                        let wrapper_rel = format!("{json_rel}.ts");
+                        let wrapper_full = root.join(&wrapper_rel);
+                        let is_root_pkg_json = json_rel == "package.json";
+                        // Check the original `.json`, an already-generated `.json.ts`, OR root `package.json`
+                        // (which is intentionally skipped during copy, so we synthesize a safe metadata module).
+                        if json_full.is_file()
+                            || wrapper_full.is_file()
+                            || generated_json_mods.contains(&wrapper_rel)
+                            || is_root_pkg_json
+                        {
+                            if json_full.is_file() {
+                                converted_json_originals.insert(json_rel.clone());
+                            }
                             if !dry_run && generated_json_mods.insert(wrapper_rel.clone()) {
-                                let json_content = fs::read_to_string(&json_full)?;
-                                let trimmed = json_content.trim();
-                                let ts_wrapper = format!(
-                                    "// Auto-generated by `potto migrate` from {json_rel}\nexport default {trimmed} as const;\n"
-                                );
-                                fs::write(root.join(&wrapper_rel), ts_wrapper)?;
-                                let _ = fs::remove_file(&json_full);
+                                let json_content = if json_full.is_file() {
+                                    fs::read_to_string(&json_full)?
+                                } else {
+                                    // Minimal safe subset of package.json (name/version/description/license/homepage)
+                                    let mut safe = serde_json::Map::new();
+                                    for k in ["name", "version", "description", "license", "homepage"] {
+                                        if let Some(v) = pkg.get(k) {
+                                            safe.insert(k.to_string(), v.clone());
+                                        }
+                                    }
+                                    serde_json::to_string_pretty(&serde_json::Value::Object(safe))?
+                                };
+                                let ts_wrapper = build_json_ts_wrapper(&json_rel, &json_content);
+                                fs::write(&wrapper_full, ts_wrapper)?;
                             }
                             let new_spec = format!("{eff_spec}.ts");
                             let s = decl.source.span.start as usize;
@@ -230,6 +277,7 @@ pub(super) fn analyze_and_transform_script(
         glob_offsets: Vec::new(),
         process_env_offsets: Vec::new(),
         dyn_alias_edits: Vec::new(),
+        dyn_query_imports: Vec::new(),
     };
     visitor.visit_program(&parsed.program);
 
@@ -241,6 +289,16 @@ pub(super) fn analyze_and_transform_script(
     for (s, e, rep) in visitor.dyn_alias_edits {
         edits.push((s, e, rep));
         stats.aliases_rewritten += 1;
+    }
+    for (off, spec) in visitor.dyn_query_imports {
+        todos.push(MigrateTodo {
+            severity: "error",
+            kind: "VITE_QUERY_IMPORT",
+            file: file_label.clone(),
+            line: byte_offset_to_line(raw, off),
+            message: format!("Dynamic Vite query import `import(\"{spec}\")` is not natively supported by browsers."),
+            hint: "Replace `?worker` / `?raw` / `?url` with standard `new Worker(new URL(..., import.meta.url), { type: \"module\" })` or static TS modules.".into(),
+        });
     }
     for off in visitor.glob_offsets {
         todos.push(MigrateTodo {
@@ -295,6 +353,7 @@ struct MigrateExprVisitor<'a> {
     glob_offsets: Vec<usize>,
     process_env_offsets: Vec<usize>,
     dyn_alias_edits: Vec<(usize, usize, String)>,
+    dyn_query_imports: Vec<(usize, String)>,
 }
 
 impl<'a, 'b> Visit<'b> for MigrateExprVisitor<'a> {
@@ -320,7 +379,11 @@ impl<'a, 'b> Visit<'b> for MigrateExprVisitor<'a> {
 
     fn visit_import_expression(&mut self, expr: &oxc_ast::ast::ImportExpression<'b>) {
         if let Expression::StringLiteral(lit) = &expr.source {
-            if let Some(rewritten) = apply_alias(self.rel_path, lit.value.as_str(), self.aliases) {
+            let val = lit.value.as_str();
+            if val.contains('?') {
+                self.dyn_query_imports
+                    .push((lit.span.start as usize, val.to_string()));
+            } else if let Some(rewritten) = apply_alias(self.rel_path, val, self.aliases) {
                 self.dyn_alias_edits.push((
                     lit.span.start as usize + 1,
                     lit.span.end as usize - 1,
@@ -333,12 +396,15 @@ impl<'a, 'b> Visit<'b> for MigrateExprVisitor<'a> {
 }
 
 pub(super) fn audit_css_file(rel: &str, raw: &str, todos: &mut Vec<MigrateTodo>) {
+    let mut reported_tw = false;
     for (idx, line) in raw.lines().enumerate() {
         let t = line.trim();
-        if t.starts_with("@tailwind ")
-            || t.contains("@import \"tailwindcss\"")
-            || t.contains("@import 'tailwindcss'")
+        if !reported_tw
+            && (t.starts_with("@tailwind ")
+                || t.contains("@import \"tailwindcss\"")
+                || t.contains("@import 'tailwindcss'"))
         {
+            reported_tw = true;
             todos.push(MigrateTodo {
                 severity: "error",
                 kind: "TAILWIND_DIRECTIVE",
@@ -347,9 +413,61 @@ pub(super) fn audit_css_file(rel: &str, raw: &str, todos: &mut Vec<MigrateTodo>)
                 message: format!("Tailwind build directive `{t}` will not be processed without Node/PostCSS."),
                 hint: "ASK THE USER FIRST: (1, Recommended) Refactor CSS away from Tailwind into native CSS + custom properties; (2) If the user declines refactoring, enable `[build] tailwind = true` in `app.toml` and run `potto-tailwind <dir> --rewrite-entry` to compile Tailwind with zero Node.js.".into(),
             });
-            break;
+        } else if t.contains("@import \"tw-animate-css\"") || t.contains("@import 'tw-animate-css'") {
+            todos.push(MigrateTodo {
+                severity: "warn",
+                kind: "TW_ANIMATE_CSS",
+                file: rel.to_string(),
+                line: idx + 1,
+                message: format!("Directive `{t}` will 404 unless removed or rewritten by `potto-tailwind --rewrite-entry`."),
+                hint: "Run `potto-tailwind <dir> --rewrite-entry` or remove the `@import 'tw-animate-css'` line.".into(),
+            });
+        } else if t.starts_with("@config ") {
+            todos.push(MigrateTodo {
+                severity: "warn",
+                kind: "TAILWIND_CONFIG_DIRECTIVE",
+                file: rel.to_string(),
+                line: idx + 1,
+                message: format!("Tailwind CSS directive `{t}` is ignored by native browsers."),
+                hint: "Remove `@config` or run `potto-tailwind --rewrite-entry`.".into(),
+            });
         }
     }
+}
+
+/// Generates a TypeScript ESM wrapper with BOTH `export default` and named exports for valid
+/// top-level JSON object keys so `import { conversations } from "./convo.json.ts"` works cleanly.
+pub(super) fn build_json_ts_wrapper(json_rel: &str, json_content: &str) -> String {
+    let trimmed = json_content.trim();
+    let mut out = format!(
+        "// Auto-generated by `potto migrate` from {json_rel}\nconst __data = {trimmed} as const;\nexport default __data;\n"
+    );
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        for key in map.keys() {
+            if is_valid_ts_export_ident(key) {
+                let kq = serde_json::to_string(key).unwrap_or_else(|_| format!("\"{key}\""));
+                out.push_str(&format!("export const {key} = __data[{kq}];\n"));
+            }
+        }
+    }
+    out
+}
+
+fn is_valid_ts_export_ident(s: &str) -> bool {
+    if matches!(
+        s,
+        "default" | "class" | "function" | "var" | "let" | "const" | "return" | "import" | "export"
+            | "new" | "delete" | "in" | "instanceof" | "typeof" | "void" | "with" | "yield"
+            | "await" | "break" | "case" | "catch" | "continue" | "debugger" | "do" | "else"
+            | "finally" | "for" | "if" | "switch" | "this" | "throw" | "try" | "while" | "enum"
+            | "null" | "true" | "false"
+    ) {
+        return false;
+    }
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else { return false };
+    (first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
 fn apply_alias(importer_rel: &Path, spec: &str, aliases: &[(String, String)]) -> Option<String> {

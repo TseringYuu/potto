@@ -1,6 +1,6 @@
 [package]
 name = "potto"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 authors = ["Tsering Yuu"]
 description = "A minimal app builder and runtime (macOS, Windows & Web)"
@@ -65,7 +65,7 @@ oxc_semantic = { version = "0.126", optional = true }
 oxc_span = { version = "0.126", optional = true }
 oxc_transformer = { version = "0.126", optional = true }
 percent-encoding = "2"
-reqwest = { version = "0.12", optional = true, default-features = false, features = ["json", "http2", "system-proxy", "socks", "rustls-tls", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["json", "gzip", "http2", "system-proxy", "socks", "rustls-tls", "rustls-tls-native-roots"] }
 rfd = { version = "0.18", default-features = false }
 rusqlite = "0.44"
 serde = { version = "1", features = ["derive"] }

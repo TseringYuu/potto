@@ -1,7 +1,8 @@
 use super::export_name_str;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    BindingPattern, Declaration, Expression, ImportDeclarationSpecifier, LogicalOperator, Statement,
+    BindingPattern, Declaration, ExportDefaultDeclarationKind, Expression,
+    ImportDeclarationSpecifier, LogicalOperator, Statement,
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
@@ -12,7 +13,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// `export *` chain) omits static export `X` due to dynamic CJS `Object.keys().forEach(...)`
 /// re-exports while still exporting `default`, and synthesizes non-colliding named exports
 /// from the full CJS namespace `G` (before `G.default ?? G` unwraps function defaults).
-pub fn patch_missing_cjs_named_exports(js_modules: &mut HashMap<String, String>) -> usize {
+pub fn patch_missing_cjs_named_exports(
+    js_modules: &mut HashMap<String, String>,
+    extra_demanded: &HashMap<String, BTreeSet<String>>,
+) -> usize {
     #[derive(Default)]
     struct ModExports {
         named: HashSet<String>,
@@ -24,7 +28,7 @@ pub fn patch_missing_cjs_named_exports(js_modules: &mut HashMap<String, String>)
     }
 
     let mut info: HashMap<String, ModExports> = HashMap::new();
-    let mut demanded: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut demanded: HashMap<String, BTreeSet<String>> = extra_demanded.clone();
 
     for (fname, src) in js_modules.iter() {
         let allocator = Allocator::default();
@@ -67,8 +71,11 @@ pub fn patch_missing_cjs_named_exports(js_modules: &mut HashMap<String, String>)
                         me.star_targets.push(target.to_string());
                     }
                 }
-                Statement::ExportDefaultDeclaration(_) => {
+                Statement::ExportDefaultDeclaration(decl) => {
                     me.has_default = true;
+                    if let ExportDefaultDeclarationKind::Identifier(id) = &decl.declaration {
+                        me.default_local_ident = Some(id.name.to_string());
+                    }
                 }
                 Statement::ExportNamedDeclaration(decl) => {
                     if let Some(ref d) = decl.declaration {
@@ -299,7 +306,7 @@ mod tests {
             "colors-inner.mjs".into(),
             "const def = { generate: () => {}, presetPalettes: { blue: [] } };\nexport const generate = def.generate;\nexport { def as default };\n".into(),
         );
-        let patched = patch_missing_cjs_named_exports(&mut mods);
+        let patched = patch_missing_cjs_named_exports(&mut mods, &HashMap::new());
         assert_eq!(patched, 1);
         assert!(mods["colors-wrap.mjs"].contains("__potto_cjs_def?.presetPalettes"));
         assert!(mods["colors-wrap.mjs"].contains("as presetPalettes"));
@@ -321,7 +328,7 @@ mod tests {
             "mini-inner.mjs".into(),
             "var G = { default: () => 1, toFixed: () => '1.0' }, Kt = G.default ?? G;\nexport { Kt as default };\n".into(),
         );
-        let patched = patch_missing_cjs_named_exports(&mut mods);
+        let patched = patch_missing_cjs_named_exports(&mut mods, &HashMap::new());
         assert_eq!(patched, 1);
         assert!(
             mods["mini-inner.mjs"].contains("G?.toFixed ?? Kt?.toFixed"),
@@ -329,5 +336,23 @@ mod tests {
             mods["mini-inner.mjs"]
         );
         assert!(mods["mini-inner.mjs"].contains("export { __potto_cjs_exp_toFixed as toFixed };"));
+    }
+
+    #[test]
+    fn bridges_user_app_demanded_named_exports_on_default_only_cjs_pkg() {
+        let mut mods = HashMap::new();
+        mods.insert(
+            "crypto-js.mjs".into(),
+            "const C = { MD5: () => 'ok', SHA256: () => 'ok' };\nexport default C;\n".into(),
+        );
+        let mut user_demanded = HashMap::new();
+        user_demanded.insert(
+            "crypto-js.mjs".into(),
+            BTreeSet::from(["MD5".into(), "SHA256".into()]),
+        );
+        let patched = patch_missing_cjs_named_exports(&mut mods, &user_demanded);
+        assert_eq!(patched, 2);
+        assert!(mods["crypto-js.mjs"].contains("export { __potto_cjs_exp_MD5 as MD5 };"));
+        assert!(mods["crypto-js.mjs"].contains("export { __potto_cjs_exp_SHA256 as SHA256 };"));
     }
 }

@@ -92,6 +92,45 @@
     return cls ? `${tag}.${cls}` : tag;
   }
 
+  function isVisuallyHidden(el, style, rect) {
+    if (el.classList?.contains("sr-only")) return true;
+    const clipped =
+      style.clip === "rect(0px, 0px, 0px, 0px)" ||
+      (typeof style.clipPath === "string" && style.clipPath.includes("inset(50%)"));
+    if (clipped) return true;
+    return (
+      rect.width <= 1 &&
+      rect.height <= 1 &&
+      (style.overflow === "hidden" || style.overflowX === "hidden" || style.overflowY === "hidden")
+    );
+  }
+
+  function clippedRect(el, rect) {
+    let left = rect.left;
+    let top = rect.top;
+    let right = rect.right;
+    let bottom = rect.bottom;
+    let p = el.parentElement;
+    while (p && p !== document.body && p !== document.documentElement) {
+      const ps = window.getComputedStyle(p);
+      const clipsX = ps.overflowX === "hidden" || ps.overflowX === "clip" || ps.overflowX === "auto" || ps.overflowX === "scroll";
+      const clipsY = ps.overflowY === "hidden" || ps.overflowY === "clip" || ps.overflowY === "auto" || ps.overflowY === "scroll";
+      if (clipsX || clipsY) {
+        const pr = p.getBoundingClientRect();
+        if (clipsX) {
+          left = Math.max(left, pr.left);
+          right = Math.min(right, pr.right);
+        }
+        if (clipsY) {
+          top = Math.max(top, pr.top);
+          bottom = Math.min(bottom, pr.bottom);
+        }
+      }
+      p = p.parentElement;
+    }
+    return { left, top, right, bottom };
+  }
+
   function overlayRoot(el) {
     let cur = el;
     while (cur && cur !== document.body && cur !== document.documentElement) {
@@ -181,9 +220,16 @@
       const h = rect.height;
       if (w > 0 && h > 0) visibleBoxCount++;
 
-      // 1. Collapsed visible element
+      // 1. Collapsed visible element (ignore sr-only, empty focus sentinels, and Monaco decorative canvases)
       if ((w === 0 || h === 0) && (interactive || MEDIA_OR_DATA_TAGS.has(tag) || tag.includes("-"))) {
-        if (layoutIssues.length < 30) {
+        const isFocusSentinel =
+          (tag === "div" || tag === "span") &&
+          el.hasAttribute("tabindex") &&
+          ownText(el).length === 0 &&
+          el.children.length === 0;
+        const isMonacoAuxCanvas =
+          tag === "canvas" && Boolean(el.closest?.(".monaco-editor"));
+        if (!isVisuallyHidden(el, style, rect) && !isFocusSentinel && !isMonacoAuxCanvas && layoutIssues.length < 30) {
           layoutIssues.push({
             severity: "error",
             code: "ZERO_SIZE_VISIBLE",
@@ -213,13 +259,13 @@
         }
       }
 
-      // 3. Clipped/truncated text (only when overflow is hidden/clip, not scroll/auto or intentional ellipsis)
+      // 3. Clipped/truncated text (only when overflow is hidden/clip, not sr-only, scroll/auto, or intentional ellipsis)
       const ox = style.overflowX;
       const oy = style.overflowY;
       const intentionalEllipsis = style.textOverflow === "ellipsis" && style.whiteSpace === "nowrap";
       const clipX = (ox === "hidden" || ox === "clip") && el.scrollWidth > el.clientWidth + 2 && !intentionalEllipsis;
       const clipY = (oy === "hidden" || oy === "clip") && el.scrollHeight > el.clientHeight + 2;
-      if ((clipX || clipY) && ownText(el).length > 0 && !el.hasAttribute("data-potto-ellipsis-ok")) {
+      if ((clipX || clipY) && ownText(el).length > 0 && !isVisuallyHidden(el, style, rect) && !el.hasAttribute("data-potto-ellipsis-ok")) {
         if (layoutIssues.length < 30) {
           layoutIssues.push({
             severity: "warn",
@@ -259,7 +305,10 @@
           label,
           rect: roundRect(rect),
         });
-        interactiveBoxes.push({ ref, el, rect, selector: selectorHint(el) });
+        const vis = clippedRect(el, rect);
+        if (vis.right - vis.left > 1 && vis.bottom - vis.top > 1) {
+          interactiveBoxes.push({ ref, el, rect: vis, selector: selectorHint(el) });
+        }
       }
       if (tag === "canvas" && rect.width > 0 && rect.height > 0 && canvases.length < 16) {
         canvases.push({

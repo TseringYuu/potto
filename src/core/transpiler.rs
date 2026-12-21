@@ -151,6 +151,32 @@ fn resolve_relative_spec_on_disk(app_dir: &Path, importer_rel: &Path, spec: &str
     if app_dir.join(&norm).is_file() {
         return None;
     }
+    let lower = clean_spec.to_ascii_lowercase();
+    // Never double-append `.ts` onto an already-explicit TS module path (e.g. `foo.json.ts`).
+    if lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".cts")
+    {
+        return None;
+    }
+    // Support TypeScript NodeNext `.js`/`.mjs`/`.jsx` specifiers resolving to `.ts`/`.tsx`/`.mts` on disk.
+    for (js_ext, ts_cands) in [
+        (".js", &[".ts", ".tsx"][..]),
+        (".jsx", &[".tsx", ".ts"][..]),
+        (".mjs", &[".mts", ".ts"][..]),
+    ] {
+        if let Some(stem) = clean_spec.strip_suffix(js_ext) {
+            let norm_stem = norm.strip_suffix(js_ext).unwrap_or(&norm);
+            for ts_ext in ts_cands {
+                let cand = format!("{norm_stem}{ts_ext}");
+                if app_dir.join(&cand).is_file() {
+                    return Some(format!("{stem}{ts_ext}{suffix_qs}"));
+                }
+            }
+            return None;
+        }
+    }
     const EXTS: &[&str] = &[".tsx", ".ts", ".jsx", ".js", ".mts", ".mjs"];
     for ext in EXTS {
         let cand = format!("{norm}{ext}");
@@ -440,6 +466,31 @@ console.log(App, v, Btn, lazy);
         assert!(js.contains("\"./App.tsx\""), "got: {js}");
         assert!(js.contains("\"./utils.ts\""), "got: {js}");
         assert!(js.contains("\"./components/index.tsx\""), "got: {js}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maps_nodenext_js_to_ts_and_never_doubles_explicit_ts_suffix() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("potto-ts-ext-{nanos}"));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/util.ts"), "export const u = 1;\n").unwrap();
+        let main_src = r#"
+import { u } from "./util.js";
+import missing from "./missing.json.ts";
+console.log(u, missing);
+"#;
+        let cfg = TranspileConfig {
+            app_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let js = transpile_source(Path::new("src/main.ts"), main_src, &cfg).unwrap();
+        assert!(js.contains("\"./util.ts\""), "expected .js -> .ts rewrite, got: {js}");
+        assert!(js.contains("\"./missing.json.ts\""), "must not become .json.ts.ts, got: {js}");
+        assert!(!js.contains(".ts.ts"), "got: {js}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

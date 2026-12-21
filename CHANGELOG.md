@@ -6,6 +6,43 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.5.0] - 2026-12-21
+
+Battle-hardening release driven by real-world zero-Node migration stress testing across 5 flagship GitHub repositories (~313k+ combined stars: `clash-verge-rev`, `lossless-cut`, `it-tools`, `drawdb`, `shadcn-admin`).
+
+### Fixed & Hardened — Mirror, Transpiler & Runtime (`potto-runtime` stays `1.3 MB`)
+- **Fixed P0 UTF-8 non-char-boundary panic in `barrel.rs`** (`extract_css_asset_spans`): switched CSS `url(...)`/`@import` scanner to pure ASCII byte-slice matching so multi-byte UTF-8 / ZWJ characters (e.g. `@radix-ui/themes`, `@douyinfe/semi-foundation`) never abort `potto sync`.
+- **Automatic CSS & JSON ESM wrapping inside mirrored `.potto/pkg/`**:
+  - `.mjs` modules inside `.potto/pkg/` that import `.css` (e.g. Semi UI) are rewritten to `/__potto__/css?href=%2F__pkg__%2F...` on desktop AND materialized into standalone `.css.mjs` modules during `potto pack --target web`.
+  - JS-imported `.json` modules inside `.potto/pkg/` (e.g. Monaco / `meta-json-schema.json`) are wrapped into valid ESM `.json.mjs` with both `export default` and named top-level exports.
+- **User-code CJS named-export bridging (`cjs_bridge.rs`)**: extends automatic CJS named-export synthesis from package-to-package imports to user-app named imports (`crypto-js`, `file-saver`, `@drawdb/node-sql-parser`, `@lexical/*`) and captures `export default <Ident>` wrappers.
+- **Large bundle resilience & peer-version pinning (`mirror.rs`)**:
+  - Enables `gzip` + `90s` request timeout (`dev-cli` only; `0 B` in `potto-runtime`) so giant bundles like 15 MB `@dbml/core` sync reliably.
+  - Passes `&deps=<pkg>@<ver>` peer pinning for peer-sensitive families (`vue`, `@vueuse/*`, `lexical`, `@emotion/*`, `@mui/*`) to prevent dual-version conflicts.
+  - Gracefully skips HTTP 404 on unused fallback package roots (e.g. `@tiptap/pm`, `meta-json-schema`) when subpath imports already succeeded.
+- **Bare package `@import` scanning in user `.css` files** (`import_scan/mod.rs`, `protocol.rs`, `pack/web.rs`): automatically discovers, mirrors, and rewrites `@import "@radix-ui/colors/gray.css"` in both desktop and static Web targets.
+- **TypeScript NodeNext & `.json.ts` transpiler fixes (`transpiler.rs`)**: fixes `.json.ts` -> `.json.ts.ts` double-extension bug and maps relative `.js`/`.mjs`/`.jsx` imports to `.ts`/`.tsx`/`.mts` when the compiled JS doesn't exist on disk.
+- **Synthesized JS-entry HTML shell (`html_inject.rs`)**: includes `<div id="root"></div>` so React/Preact JS-entry apps mount cleanly without manual HTML scaffolding.
+
+### Improved — `potto migrate`
+- **Rescues runtime-imported `devDependencies` & transitive lockfile packages** (`config.rs`, `migrate/mod.rs`): keeps `@faker-js/faker`, Electron-Vite UI deps (`react`, `@radix-ui/*`), and exact `package-lock.json` versions (`@douyinfe/semi-icons`, `@lexical/*`), and infers `jsx_import_source` AFTER rescue.
+- **Multi-importer `.json` + `package.json` conversion (`transform.rs`, `migrate/mod.rs`)**: stops deleting `.json` files mid-loop, emits named `export const <key>` exports alongside `export default`, and synthesizes a safe metadata `package.json.ts` when source code imports `package.json`.
+- **Yarn Berry `patch:` & non-registry protocol handling**: extracts clean semver from `patch:mitt@npm%3A3.0.1#...` and drops `github:`/`file:`/`git+` specs cleanly with a `NON_NPM_DEP` warning instead of breaking `potto sync`.
+- **Entry HTML & classic `<script>` protection**: detects `src/renderer/index.html` and `src/index.html`, only injects `__potto_env__.ts` into `<script type="module">` (never classic `<script src="/config.js">`), normalizes root-relative `src="/..."`/`href="/..."` (preserving `//`), and preserves `tailwind.config.*` in `.potto/` for `potto-tailwind`.
+- **Cleaner project copy & explicit bundler-only diagnostics**: skips non-app directories (`crates/`, `scripts/`, `script/`, `docs/`, `website/`, `.github/`, `e2e/`), ignores erased `import type` from `node:*`, and reports `.vue` SFCs, `virtual:*`, `~icons/*`, dynamic `?worker`/`?raw` imports, `unocss`, `unplugin-*`, and `tw-animate-css`.
+
+### Improved — `potto verify` & `runtime-js/inspect.js`
+- **Protocol-level 4xx/5xx request capture (`protocol.rs`, `window.rs`, `verify/mod.rs`)**: surfaces exact failing local/package URLs in `inspect` and `potto verify` (`runtime.missing_local_resource`) even when WKWebView only logs generic `Load failed`.
+- **Zero false `ok: true` on `.vue` / `virtual:*` in `--static-only`** (`static_audit.rs`): emits `deps.unsupported_bundler_module` (`Blocker` in all profiles).
+- **Accurate `regression` tracking & cleaner geometry checks**: prevents `--static-only` from triggering false `regression: true` on subsequent full runs; ignores `.sr-only` in `TEXT_TRUNCATION`, clips interactive bounds against scroll containers before `ELEMENT_OVERLAP`, and ignores empty focus sentinels and Monaco auxiliary canvases in `ZERO_SIZE_VISIBLE`.
+
+### Upgraded — `potto-tailwind` (Tailwind v4 & Shadcn Engine)
+- **Full `@theme` / `@theme inline` & `@utility` support**: reads `--color-*`, `--font-*`, and `--radius-*` tokens across project CSS files (with `/opacity` `color-mix` support), emits `:root, .dark` variables and `@utility` rules, and expands `@apply` + strips `@import 'tw-animate-css'`, `@config`, and `@custom-variant` in `--rewrite-entry`.
+- **Custom `tailwind.config.*` `screens` support**: parses desktop-first `{ max: '820px' }` and custom `{ min, max }` breakpoints from root or `.potto/tailwind.config.*`.
+- **Tailwind v4 / Shadcn utilities & variants**: fixes `ring-[3px]` length-vs-color collision, adds `w-(--var)` paren syntax, `--spacing(n)` expansion, logical properties (`ps-/pe-/ms-/me-/inset-s-/inset-e-/border-s/border-e/rounded-s/rounded-e`), gradients (`bg-linear-to-*`/`bg-gradient-to-*`/`from-`/`via-`/`to-`/`bg-clip-text`), `tw-animate-css` essentials (`animate-in`/`fade-in-*`/`zoom-in-*`/`slide-in-from-*`), `@container` / `@xl/main:*` container queries, `has-[...]:*` / `has-data-[...]:*`, `text-sm/6`, `outline-hidden`, `field-sizing-content`, `drop-shadow-*`, `flex-1/3`, and balanced quotes inside `[&_svg:not([class*='size-'])]:*`.
+
+---
+
 ## [0.4.0] - 2026-12-21
 
 ### Added

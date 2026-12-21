@@ -78,7 +78,7 @@ pub fn synthesize_js_entry_html(
     let escaped_title = escape_html(title);
     let clean_entry = entry_rel_path.trim_start_matches("./").trim_start_matches('/');
     let raw = format!(
-        "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>{escaped_title}</title>\n</head>\n<body>\n<script type=\"module\" src=\"/{clean_entry}\"></script>\n</body>\n</html>"
+        "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>{escaped_title}</title>\n</head>\n<body>\n<div id=\"root\"></div>\n<script type=\"module\" src=\"/{clean_entry}\"></script>\n</body>\n</html>"
     );
     inject_runtime_head(&raw, app_origin, extra_imports)
 }

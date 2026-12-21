@@ -33,6 +33,23 @@ pub fn handle_protocol_request(
         .decode_utf8_lossy()
         .into_owned();
     let resp = build_response(&state, &decoded, &query_raw);
+    #[cfg(feature = "dev-cli")]
+    if resp.status().as_u16() >= 400
+        && !decoded.starts_with("/__fs__/")
+        && decoded != "/favicon.ico"
+        && !decoded.ends_with(".map")
+    {
+        if let Ok(guard) = state.read() {
+            if let Ok(mut reqs) = guard.failed_requests.lock() {
+                if reqs.len() < 40 {
+                    let entry = (resp.status().as_u16(), decoded.clone());
+                    if !reqs.contains(&entry) {
+                        reqs.push(entry);
+                    }
+                }
+            }
+        }
+    }
     responder.respond(resp);
 }
 
@@ -229,7 +246,21 @@ fn serve_app_asset(state: &Arc<RwLock<SharedAppState>>, req_path: &str) -> Respo
             };
         }
         match fs::read(&canon) {
-            Ok(bytes) => ok_bytes(bytes, mime_for_path(&canon), false),
+            Ok(bytes) => {
+                if canon
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("css"))
+                    .unwrap_or(false)
+                    && !guard.import_map.is_empty()
+                {
+                    if let Ok(css_str) = std::str::from_utf8(&bytes) {
+                        let rewritten = rewrite_bare_css_imports(css_str, &guard.import_map);
+                        return ok_bytes(rewritten.into_bytes(), "text/css; charset=utf-8", false);
+                    }
+                }
+                ok_bytes(bytes, mime_for_path(&canon), false)
+            }
             Err(e) => err_resp(StatusCode::NOT_FOUND, &format!("read error: {e}")),
         }
     }
@@ -259,6 +290,12 @@ fn serve_from_pak(
         return ok_bytes(raw.into_bytes(), "application/javascript; charset=utf-8", false);
     }
     if let Some(bytes) = pak.get(req_norm) {
+        if req_norm.to_ascii_lowercase().ends_with(".css") && !import_map.is_empty() {
+            if let Ok(css_str) = std::str::from_utf8(bytes) {
+                let rewritten = rewrite_bare_css_imports(css_str, import_map);
+                return ok_bytes(rewritten.into_bytes(), "text/css; charset=utf-8", false);
+            }
+        }
         return ok_bytes(bytes.to_vec(), mime_for_path(Path::new(req_norm)), false);
     }
     const EXTS: &[&str] = &[".tsx", ".ts", ".jsx", ".js", ".mts", ".mjs"];
@@ -301,6 +338,50 @@ fn resolve_disk_asset(app_dir: &Path, req_norm: &str) -> Option<(PathBuf, PathBu
         }
     }
     None
+}
+
+/// Rewrites bare package `@import "pkg/file.css"` in user CSS stylesheets to `/__pkg__/<local>`.
+fn rewrite_bare_css_imports(css: &str, import_map: &BTreeMap<String, String>) -> String {
+    if !css.contains("@import") {
+        return css.to_string();
+    }
+    let bytes = css.as_bytes();
+    let len = bytes.len();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'@' && bytes[i..].starts_with(b"@import") {
+            let mut j = i + 7;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < len && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                let q = bytes[j];
+                let start = j + 1;
+                if let Some(rel_end) = bytes[start..].iter().position(|&b| b == q) {
+                    let end = start + rel_end;
+                    if let Some(raw) = css.get(start..end) {
+                        let spec = raw.trim();
+                        if let Some(mapped) = import_map.get(spec) {
+                            edits.push((start, end, mapped.clone()));
+                        }
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if edits.is_empty() {
+        return css.to_string();
+    }
+    edits.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut out = css.to_string();
+    for (s, e, rep) in edits {
+        out.replace_range(s..e, &rep);
+    }
+    out
 }
 
 #[cfg(feature = "dev-cli")]

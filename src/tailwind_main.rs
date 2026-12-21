@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
-use tailwind::rules::{compile_class, CompiledRule, PREFLIGHT_CSS};
+use tailwind::rules::{
+    compile_class_with_theme, resolve_utility_decls, CompiledRule, ThemeContext, PREFLIGHT_CSS,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -214,6 +216,9 @@ fn compile_once(args: &CliArgs) -> Result<CompileSummary, String> {
     collect_scan_files(&app_dir, &mut source_files);
     source_files.sort();
 
+    // Parse `@theme` / `@theme inline`, `@utility`, and `tailwind.config.*` custom `screens`
+    let (theme, custom_utility_css) = load_project_theme(&app_dir, &out_path);
+
     let mut candidate_tokens: BTreeSet<String> = BTreeSet::new();
     for file in &source_files {
         if let Ok(content) = fs::read_to_string(file) {
@@ -223,16 +228,27 @@ fn compile_once(args: &CliArgs) -> Result<CompileSummary, String> {
 
     let mut rules: Vec<CompiledRule> = Vec::new();
     for tok in &candidate_tokens {
-        if let Some(rule) = compile_class(tok) {
+        if let Some(rule) = compile_class_with_theme(tok, &theme) {
             rules.push(rule);
         }
     }
     rules.sort();
     rules.dedup_by(|a, b| a.raw_class == b.raw_class);
 
-    let mut css = String::with_capacity(PREFLIGHT_CSS.len() + rules.len() * 64);
+    let mut css = String::with_capacity(PREFLIGHT_CSS.len() + rules.len() * 64 + 1024);
     css.push_str(PREFLIGHT_CSS);
     css.push('\n');
+    if !theme.root_vars.is_empty() {
+        css.push_str(":root, .dark, [data-theme=\"dark\"] {\n");
+        for (k, v) in &theme.root_vars {
+            css.push_str(&format!("  {k}: {v};\n"));
+        }
+        css.push_str("}\n");
+    }
+    if !custom_utility_css.is_empty() {
+        css.push_str(&custom_utility_css);
+        css.push('\n');
+    }
     for r in &rules {
         css.push_str(&r.css);
         css.push('\n');
@@ -251,7 +267,7 @@ fn compile_once(args: &CliArgs) -> Result<CompileSummary, String> {
     let mut entry_rewritten = None;
     if args.rewrite_entry {
         if let Some(ref ep) = entry_path {
-            if rewrite_css_entry_directives(ep, &out_path)? {
+            if rewrite_css_entry_directives(ep, &out_path, &theme)? {
                 entry_rewritten = Some(ep.clone());
             }
         }
@@ -338,6 +354,7 @@ fn parse_toml_string_rhs(rest: &str) -> Option<String> {
 
 fn discover_tailwind_entry(app_dir: &Path) -> Option<PathBuf> {
     let candidates = [
+        "src/styles/index.css",
         "src/styles/globals.css",
         "src/index.css",
         "src/globals.css",
@@ -355,6 +372,17 @@ fn discover_tailwind_entry(app_dir: &Path) -> Option<PathBuf> {
             }
         }
     }
+    // Fallback: scan project CSS files for any Tailwind directive
+    let mut css_files = Vec::new();
+    collect_css_files(app_dir, &mut css_files);
+    css_files.sort();
+    for p in css_files {
+        if let Ok(raw) = fs::read_to_string(&p) {
+            if has_tailwind_directive(&raw) {
+                return Some(p);
+            }
+        }
+    }
     None
 }
 
@@ -364,10 +392,18 @@ fn has_tailwind_directive(css: &str) -> bool {
         t.starts_with("@import \"tailwindcss\"")
             || t.starts_with("@import 'tailwindcss'")
             || t.starts_with("@tailwind ")
+            || t.starts_with("@import \"tw-animate-css\"")
+            || t.starts_with("@import 'tw-animate-css'")
+            || t.starts_with("@config ")
+            || t.starts_with("@apply ")
     })
 }
 
-fn rewrite_css_entry_directives(entry_path: &Path, out_path: &Path) -> Result<bool, String> {
+fn rewrite_css_entry_directives(
+    entry_path: &Path,
+    out_path: &Path,
+    theme: &ThemeContext,
+) -> Result<bool, String> {
     let raw = fs::read_to_string(entry_path)
         .map_err(|e| format!("failed reading {}: {e}", entry_path.display()))?;
     if !has_tailwind_directive(&raw) {
@@ -381,19 +417,41 @@ fn rewrite_css_entry_directives(entry_path: &Path, out_path: &Path) -> Result<bo
 
     let mut out_lines = Vec::new();
     let mut inserted = false;
+    let mut changed = false;
     for line in raw.lines() {
         let t = line.trim();
         if t.starts_with("@import \"tailwindcss\"")
             || t.starts_with("@import 'tailwindcss'")
             || t.starts_with("@tailwind ")
         {
+            changed = true;
             if !inserted {
                 out_lines.push(import_line.clone());
                 inserted = true;
             }
+        } else if t.starts_with("@import \"tw-animate-css\"")
+            || t.starts_with("@import 'tw-animate-css'")
+            || t.starts_with("@config ")
+            || t.starts_with("@custom-variant ")
+        {
+            changed = true;
+            out_lines.push(format!("/* potto-tailwind: handled `{t}` */"));
+        } else if let Some(apply_rest) = t.strip_prefix("@apply ") {
+            let body = apply_rest.trim_end_matches(';').trim();
+            let expanded = expand_apply_tokens(body, theme);
+            let indent = &line[..line.len() - line.trim_start().len()];
+            if !expanded.is_empty() {
+                changed = true;
+                out_lines.push(format!("{indent}{expanded}"));
+            } else {
+                out_lines.push(line.to_string());
+            }
         } else {
             out_lines.push(line.to_string());
         }
+    }
+    if !changed {
+        return Ok(false);
     }
     let mut next = out_lines.join("\n");
     if raw.ends_with('\n') {
@@ -402,6 +460,304 @@ fn rewrite_css_entry_directives(entry_path: &Path, out_path: &Path) -> Result<bo
     fs::write(entry_path, next)
         .map_err(|e| format!("failed rewriting {}: {e}", entry_path.display()))?;
     Ok(true)
+}
+
+fn expand_apply_tokens(body: &str, theme: &ThemeContext) -> String {
+    let mut decls = Vec::new();
+    for tok in body.split_whitespace() {
+        if let Some(d) = resolve_utility_decls(tok, theme) {
+            decls.push(d);
+        }
+    }
+    decls.join(" ")
+}
+
+fn collect_css_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if path.is_dir() {
+            if SKIP_DIRS.contains(&name_str.as_ref()) {
+                continue;
+            }
+            collect_css_files(&path, out);
+        } else if path.is_file() {
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                if ext.eq_ignore_ascii_case("css") {
+                    out.push(path);
+                }
+            }
+        }
+    }
+}
+
+fn load_project_theme(app_dir: &Path, out_path: &Path) -> (ThemeContext, String) {
+    let mut theme = ThemeContext::default();
+    let mut custom_utilities = String::new();
+
+    // 1. Parse custom `screens` breakpoints from `tailwind.config.{js,ts,cjs,mjs}` (root or `.potto/`)
+    for dir in [app_dir.to_path_buf(), app_dir.join(".potto")] {
+        let mut found = false;
+        for name in [
+            "tailwind.config.js",
+            "tailwind.config.ts",
+            "tailwind.config.cjs",
+            "tailwind.config.mjs",
+        ] {
+            let p = dir.join(name);
+            if p.is_file() {
+                if let Ok(raw) = fs::read_to_string(&p) {
+                    parse_tailwind_config_screens(&raw, &mut theme.screens);
+                }
+                found = true;
+                break;
+            }
+        }
+        if found {
+            break;
+        }
+    }
+
+    // 2. Parse `@theme` / `@theme inline` blocks across project CSS files
+    let mut css_files = Vec::new();
+    collect_css_files(app_dir, &mut css_files);
+    css_files.sort();
+    let mut css_contents: Vec<String> = Vec::new();
+    for p in &css_files {
+        if p == out_path {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(p) {
+            parse_at_theme_blocks(&raw, &mut theme);
+            css_contents.push(raw);
+        }
+    }
+
+    // 3. Emit `@utility <name> { ... }` blocks (after theme is loaded so `@apply` can resolve theme colors)
+    for raw in &css_contents {
+        parse_at_utility_blocks(raw, &theme, &mut custom_utilities);
+    }
+
+    (theme, custom_utilities)
+}
+
+fn parse_at_theme_blocks(css: &str, theme: &mut ThemeContext) {
+    let bytes = css.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = css[pos..].find("@theme") {
+        let start = pos + rel;
+        let after_kw = start + "@theme".len();
+        let Some(open_rel) = css[after_kw..].find('{') else {
+            break;
+        };
+        let header = css[after_kw..after_kw + open_rel].trim();
+        if !header.is_empty() && header != "inline" && header != "reference" {
+            pos = after_kw;
+            continue;
+        }
+        let body_start = after_kw + open_rel + 1;
+        let Some(close) = find_matching_brace(bytes, body_start) else {
+            break;
+        };
+        let body = &css[body_start..close];
+        for stmt in body.split(';') {
+            let t = stmt.trim();
+            if let Some((k, v)) = t.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                if key.starts_with("--") && !val.is_empty() {
+                    theme.root_vars.push((key.to_string(), val.to_string()));
+                    if let Some(color_name) = key.strip_prefix("--color-") {
+                        theme.colors.insert(color_name.to_string(), val.to_string());
+                    } else if let Some(font_name) = key.strip_prefix("--font-") {
+                        theme.fonts.insert(font_name.to_string(), val.to_string());
+                    } else if let Some(rad_name) = key.strip_prefix("--radius-") {
+                        theme.radii.insert(rad_name.to_string(), val.to_string());
+                    }
+                }
+            }
+        }
+        pos = close + 1;
+    }
+}
+
+fn parse_at_utility_blocks(css: &str, theme: &ThemeContext, out: &mut String) {
+    let bytes = css.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = css[pos..].find("@utility ") {
+        let start = pos + rel;
+        let after_kw = start + "@utility ".len();
+        let Some(open_rel) = css[after_kw..].find('{') else {
+            break;
+        };
+        let name = css[after_kw..after_kw + open_rel].trim();
+        let body_start = after_kw + open_rel + 1;
+        let Some(close) = find_matching_brace(bytes, body_start) else {
+            break;
+        };
+        if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            let body = &css[body_start..close];
+            let mut rendered = String::new();
+            for line in body.lines() {
+                let t = line.trim();
+                if let Some(apply_rest) = t.strip_prefix("@apply ") {
+                    let expanded = expand_apply_tokens(apply_rest.trim_end_matches(';').trim(), theme);
+                    if !expanded.is_empty() {
+                        rendered.push_str("  ");
+                        rendered.push_str(&expanded);
+                        rendered.push('\n');
+                    }
+                } else {
+                    rendered.push_str(line);
+                    rendered.push('\n');
+                }
+            }
+            out.push_str(&format!(".{name} {{\n{rendered}}}\n"));
+        }
+        pos = close + 1;
+    }
+}
+
+fn parse_tailwind_config_screens(js: &str, screens: &mut BTreeMap<String, String>) {
+    let bytes = js.as_bytes();
+    let Some(idx) = js.find("screens") else {
+        return;
+    };
+    let rest = &js[idx + "screens".len()..];
+    let Some(open_rel) = rest.find('{') else {
+        return;
+    };
+    let body_start = idx + "screens".len() + open_rel + 1;
+    let Some(close) = find_matching_brace(bytes, body_start) else {
+        return;
+    };
+    let block = &js[body_start..close];
+    let mut pos = 0usize;
+    let b = block.as_bytes();
+    while pos < b.len() {
+        // Find key (quoted or bare identifier) followed by `:`
+        while pos < b.len() && (b[pos].is_ascii_whitespace() || b[pos] == b',') {
+            pos += 1;
+        }
+        if pos >= b.len() {
+            break;
+        }
+        let key = if b[pos] == b'\'' || b[pos] == b'"' {
+            let q = b[pos];
+            pos += 1;
+            let s = pos;
+            while pos < b.len() && b[pos] != q {
+                pos += 1;
+            }
+            let k = block[s..pos].trim().to_string();
+            pos = (pos + 1).min(b.len());
+            k
+        } else {
+            let s = pos;
+            while pos < b.len() && (b[pos].is_ascii_alphanumeric() || b[pos] == b'-' || b[pos] == b'_') {
+                pos += 1;
+            }
+            block[s..pos].trim().to_string()
+        };
+        while pos < b.len() && b[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= b.len() || b[pos] != b':' {
+            pos += 1;
+            continue;
+        }
+        pos += 1;
+        while pos < b.len() && b[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= b.len() {
+            break;
+        }
+        if b[pos] == b'{' {
+            let obj_start = pos + 1;
+            let Some(obj_end) = find_matching_brace(b, obj_start) else {
+                break;
+            };
+            let obj = &block[obj_start..obj_end];
+            let min_v = extract_js_prop_str(obj, "min");
+            let max_v = extract_js_prop_str(obj, "max");
+            let raw_v = extract_js_prop_str(obj, "raw");
+            if !key.is_empty() {
+                if let Some(r) = raw_v {
+                    screens.insert(key, r);
+                } else {
+                    match (min_v, max_v) {
+                        (Some(mn), Some(mx)) => {
+                            screens.insert(key, format!("(min-width: {mn}) and (max-width: {mx})"));
+                        }
+                        (Some(mn), None) => {
+                            screens.insert(key, format!("(min-width: {mn})"));
+                        }
+                        (None, Some(mx)) => {
+                            screens.insert(key, format!("(max-width: {mx})"));
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
+            pos = obj_end + 1;
+        } else if b[pos] == b'\'' || b[pos] == b'"' {
+            let q = b[pos];
+            pos += 1;
+            let s = pos;
+            while pos < b.len() && b[pos] != q {
+                pos += 1;
+            }
+            let val = block[s..pos].trim();
+            if !key.is_empty() && !val.is_empty() {
+                screens.insert(key, format!("(min-width: {val})"));
+            }
+            pos = (pos + 1).min(b.len());
+        } else {
+            pos += 1;
+        }
+    }
+}
+
+fn extract_js_prop_str(obj: &str, prop: &str) -> Option<String> {
+    for pat in [format!("'{prop}'"), format!("\"{prop}\""), prop.to_string()] {
+        if let Some(idx) = obj.find(&pat) {
+            let after = obj[idx + pat.len()..].trim_start();
+            if let Some(rhs) = after.strip_prefix(':') {
+                let rhs = rhs.trim_start();
+                if let Some(q) = rhs.bytes().next().filter(|&b| b == b'\'' || b == b'"') {
+                    let rest = &rhs[1..];
+                    if let Some(end) = rest.find(q as char) {
+                        return Some(rest[..end].trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_matching_brace(bytes: &[u8], start_after_open: usize) -> Option<usize> {
+    let mut depth = 1i32;
+    let mut i = start_after_open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn collect_scan_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -431,7 +787,8 @@ fn collect_scan_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Tokenizes arbitrary HTML/JSX/TSX/JS source into candidate Tailwind class tokens,
-/// preserving bracket expressions like `max-h-[calc(100vh-88px)]` and `transition-[width,opacity]`.
+/// preserving bracket expressions (`max-h-[calc(100vh-88px)]`, `[&_svg:not([class*='size-'])]:size-4`)
+/// and Tailwind v4 CSS var parentheses (`w-(--sidebar-width)`).
 fn extract_candidate_tokens(source: &str, out: &mut BTreeSet<String>) {
     let bytes = source.as_bytes();
     let mut i = 0usize;
@@ -445,8 +802,20 @@ fn extract_candidate_tokens(source: &str, out: &mut BTreeSet<String>) {
         }
         let start = i;
         let mut bracket_depth = 0i32;
+        let mut paren_depth = 0i32;
+        let mut inner_quote: Option<u8> = None;
         while i < len {
             let b = bytes[i];
+            if let Some(q) = inner_quote {
+                if b == b'\n' || b == b'\r' || b == b' ' || b == b'\t' {
+                    break;
+                }
+                i += 1;
+                if b == q {
+                    inner_quote = None;
+                }
+                continue;
+            }
             if b == b'[' {
                 bracket_depth += 1;
                 i += 1;
@@ -454,9 +823,44 @@ fn extract_candidate_tokens(source: &str, out: &mut BTreeSet<String>) {
                 bracket_depth -= 1;
                 i += 1;
             } else if bracket_depth > 0 {
-                if b == b'"' || b == b'\'' || b == b'`' || b == b'\n' || b == b'\r' {
+                if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'`' {
                     break;
                 }
+                if b == b'\'' || b == b'"' {
+                    // Allow balanced quotes inside arbitrary variants like `[&_svg:not([class*='size-'])]:size-4`
+                    let mut look = i + 1;
+                    let mut paired = false;
+                    while look < len {
+                        let lb = bytes[look];
+                        if lb == b' ' || lb == b'\t' || lb == b'\n' || lb == b'\r' {
+                            break;
+                        }
+                        if lb == b {
+                            paired = true;
+                            break;
+                        }
+                        look += 1;
+                    }
+                    if paired {
+                        inner_quote = Some(b);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            } else if paren_depth > 0 {
+                if b == b')' {
+                    paren_depth -= 1;
+                    i += 1;
+                } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            } else if b == b'(' && i > start && bytes[i - 1] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+                paren_depth += 1;
                 i += 1;
             } else if is_token_char(b) {
                 i += 1;
@@ -468,11 +872,15 @@ fn extract_candidate_tokens(source: &str, out: &mut BTreeSet<String>) {
             i += 1;
             continue;
         }
-        if bracket_depth == 0 {
+        if bracket_depth == 0 && paren_depth == 0 && inner_quote.is_none() {
             let tok = &source[start..i];
-            // Strip leading/trailing punctuation not part of Tailwind tokens
-            let cleaned = tok.trim_matches(|c| matches!(c, '.' | ',' | ';' | ':' | '(' | ')'));
-            if !cleaned.is_empty() && cleaned.len() <= 160 && !cleaned.contains("://") {
+            // Strip leading/trailing punctuation not part of Tailwind tokens (keep trailing `)` for `-(--var)`)
+            let cleaned = if tok.contains("-(--") && tok.ends_with(')') {
+                tok.trim_matches(|c| matches!(c, '.' | ',' | ';' | ':'))
+            } else {
+                tok.trim_matches(|c| matches!(c, '.' | ',' | ';' | ':' | '(' | ')'))
+            };
+            if !cleaned.is_empty() && cleaned.len() <= 200 && !cleaned.contains("://") {
                 out.insert(cleaned.to_string());
             }
         }
@@ -508,6 +916,7 @@ fn json_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tailwind::rules::compile_class;
 
     #[test]
     fn compiles_real_world_tailwind_v4_utilities_and_variants() {
@@ -543,12 +952,77 @@ mod tests {
     }
 
     #[test]
-    fn extracts_bracketed_tokens_from_jsx() {
-        let jsx = r#"<div className={`fixed inset-0 max-h-[calc(100vh-88px)] group-hover/ws:opacity-100 ${ok ? "bg-[var(--bg-elevated)]" : "-mt-1"}`} />"#;
+    fn compiles_shadcn_v4_theme_tokens_logical_props_rings_gradients_and_custom_screens() {
+        let mut theme = ThemeContext::default();
+        parse_at_theme_blocks(
+            r#"
+            @theme inline {
+              --font-inter: 'Inter', 'sans-serif';
+              --radius-lg: var(--radius);
+              --color-background: var(--background);
+              --color-primary: var(--primary);
+              --color-ring: var(--ring);
+              --color-sidebar: var(--sidebar);
+            }
+            "#,
+            &mut theme,
+        );
+        parse_tailwind_config_screens(
+            r#"export default { theme: { screens: { 'md': {'max': '820px'}, 'xl': {'min': '1024px'} } } }"#,
+            &mut theme.screens,
+        );
+
+        let cases = [
+            ("bg-background", "background-color: var(--background);"),
+            ("bg-primary/90", "background-color: color-mix(in srgb, var(--primary) 90%, transparent);"),
+            ("focus-visible:ring-[3px]", "0 0 0 3px var(--tw-ring-color, currentColor)"),
+            ("focus-visible:ring-ring/50", "--tw-ring-color: color-mix(in srgb, var(--ring) 50%, transparent);"),
+            ("w-(--sidebar-width)", "width: var(--sidebar-width);"),
+            ("h-[calc(100svh---spacing(16))]", "height: calc(100svh - 4rem);"),
+            ("ps-4", "padding-inline-start: 1rem;"),
+            ("pe-2", "padding-inline-end: 0.5rem;"),
+            ("ms-auto", "margin-inline-start: auto;"),
+            ("inset-e-0", "inset-inline-end: 0px;"),
+            ("border-s", "border-inline-start-width: 1px;"),
+            ("rounded-lg", "border-radius: var(--radius);"),
+            ("font-inter", "font-family: 'Inter', 'sans-serif';"),
+            ("bg-linear-to-r", "background-image: linear-gradient(to right, var(--tw-gradient-stops));"),
+            ("from-primary", "--tw-gradient-from: var(--primary);"),
+            ("bg-clip-text", "background-clip: text;"),
+            ("outline-hidden", "outline: 2px solid transparent;"),
+            ("field-sizing-content", "field-sizing: content;"),
+            ("flex-shrink-0", "flex-shrink: 0;"),
+            ("flex-1/3", "flex: 0 0 33.3333%;"),
+            ("animate-in", "animation-name: tw-enter;"),
+            ("fade-in-0", "--tw-enter-opacity: 0;"),
+            ("zoom-in-95", "--tw-enter-scale: 0.95;"),
+            ("has-data-[slot=card-action]:grid-cols-2", ":has([data-slot=card-action])"),
+            ("aria-invalid:border-primary", "[aria-invalid=\"true\"]"),
+            ("@container/main", "container-type: inline-size; container-name: main;"),
+            ("@xl/main:grid-cols-2", "@container main (min-width: 36rem)"),
+            ("md:hidden", "@media (max-width: 820px)"),
+            ("xl:flex", "@media (min-width: 1024px)"),
+            ("[&_svg:not([class*='size-'])]:size-4", "svg:not([class*='size-'])"),
+        ];
+        for (cls, expected_substr) in cases {
+            let compiled = compile_class_with_theme(cls, &theme)
+                .unwrap_or_else(|| panic!("failed to compile `{cls}`"));
+            assert!(
+                compiled.css.contains(expected_substr),
+                "for `{cls}` expected `{expected_substr}`, got: {}",
+                compiled.css
+            );
+        }
+    }
+
+    #[test]
+    fn extracts_bracketed_tokens_var_parens_and_nested_quotes_from_jsx() {
+        let jsx = r#"<div className={`fixed w-(--sidebar-width) [&_svg:not([class*='size-'])]:size-4 max-h-[calc(100vh-88px)] group-hover/ws:opacity-100 ${ok ? "bg-[var(--bg-elevated)]" : "-mt-1"}`} />"#;
         let mut toks = BTreeSet::new();
         extract_candidate_tokens(jsx, &mut toks);
         assert!(toks.contains("fixed"));
-        assert!(toks.contains("inset-0"));
+        assert!(toks.contains("w-(--sidebar-width)"));
+        assert!(toks.contains("[&_svg:not([class*='size-'])]:size-4"));
         assert!(toks.contains("max-h-[calc(100vh-88px)]"));
         assert!(toks.contains("group-hover/ws:opacity-100"));
         assert!(toks.contains("bg-[var(--bg-elevated)]"));

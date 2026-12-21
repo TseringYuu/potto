@@ -4,7 +4,7 @@
 #
 # Usage:
 #   sh install.sh                          # Install latest release binaries + Agent Skills
-#   sh install.sh --version v0.4.0         # Install a specific release tag
+#   sh install.sh --version v0.5.0         # Install a specific release tag
 #   sh install.sh --from-source            # Build potto + potto-runtime from local Cargo repo
 #   sh install.sh --skills-only            # Install Agent Skills only (no binary download)
 #   sh install.sh --no-skills              # Install binaries only
@@ -23,7 +23,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --version)
       shift
-      VERSION="${1:?--version requires a tag such as v0.4.0}"
+      VERSION="${1:?--version requires a tag such as v0.5.0}"
       ;;
     --dir)
       shift

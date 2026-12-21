@@ -4,7 +4,7 @@ Official site: https://potto.aiware.store/
 Canonical llms.txt: https://potto.aiware.store/llms.txt
 Repository: https://github.com/TseringYuu/potto
 License: MIT
-Current version: 0.4.0
+Current version: 0.5.0
 Targets: macOS (`.app`), Windows (`.exe`), Static Web (CSR/SPA)
 
 ## What potto is
@@ -19,7 +19,7 @@ It ships two core native binaries (plus one optional zero-Node migration compani
 ### Scope & intentional non-goals
 
 - Supported targets: macOS (`.app`, arm64 & x64), Windows (`.exe`, x64), Static Web (CSR/SPA).
-- Intentional non-goals: Mobile (iOS/Android), SSR / Node backend frameworks (Next.js/Nuxt server routes), and Node.js C++ native addons (`sharp`, `better-sqlite3`, `node-pty`).
+- Intentional non-goals: Mobile (iOS/Android), SSR / Node backend frameworks (Next.js/Nuxt server routes), Node.js C++ native addons (`sharp`, `better-sqlite3`, `node-pty`), and uncompiled `.vue` / `.svelte` SFC compilers (Vue 3 works cleanly via JS/TS `h()` render functions or runtime templates).
 
 ---
 
