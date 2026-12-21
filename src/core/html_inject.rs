@@ -4,12 +4,22 @@ use std::collections::BTreeMap;
 const POTTO_SYS_SPECIFIER: &str = "potto:sys";
 const POTTO_SYS_URL: &str = "/__potto__/sys.js";
 
-/// Injects only minimal head hooks (`CSP`, `"potto:sys"` + locked `[deps]` importmap,
-/// `/__potto__/bridge.js`) without adding any CSS rules or DOM nodes to the user's page body.
+/// Injects only minimal head hooks (`CSP`, optional `<base>` for nested HTML entries,
+/// `"potto:sys"` + locked `[deps]` importmap, `/__potto__/bridge.js`) without adding any
+/// CSS rules or DOM nodes to the user's page body.
 pub fn inject_runtime_head(
     raw_html: &str,
     app_origin: &str,
     extra_imports: &BTreeMap<String, String>,
+) -> String {
+    inject_runtime_head_with_entry(raw_html, app_origin, extra_imports, None)
+}
+
+pub fn inject_runtime_head_with_entry(
+    raw_html: &str,
+    app_origin: &str,
+    extra_imports: &BTreeMap<String, String>,
+    entry_rel: Option<&str>,
 ) -> String {
     let origin = app_origin.trim_end_matches('/');
     let mut resolved_imports = BTreeMap::new();
@@ -26,11 +36,23 @@ pub fn inject_runtime_head(
         resolved_imports.insert(spec.clone(), full);
     }
 
-    let csp = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' data: blob:;\">";
+    let csp = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' data: blob:;\">";
     let bridge = "<script src=\"/__potto__/bridge.js\"></script>";
 
     let (html_after_map, had_importmap) = merge_existing_importmap(raw_html, &resolved_imports);
     let mut head_snippet = String::new();
+    // For nested desktop HTML entries (e.g. `src/renderer/index.html`) served at `/`,
+    // inject `<base href="/src/renderer/">` so relative `./index.tsx` and `./favicon.ico` resolve cleanly.
+    if origin != "." {
+        if let Some(entry) = entry_rel {
+            let clean = entry.trim_start_matches("./").trim_start_matches('/');
+            if let Some((dir, _)) = clean.rsplit_once('/') {
+                if !dir.is_empty() && !html_after_map.to_ascii_lowercase().contains("<base ") {
+                    head_snippet.push_str(&format!("<base href=\"/{dir}/\">\n"));
+                }
+            }
+        }
+    }
     head_snippet.push_str(csp);
     head_snippet.push('\n');
     if !had_importmap {
@@ -181,5 +203,26 @@ mod tests {
         assert!(out.contains("<title>My &lt;App&gt;</title>"));
         assert!(out.contains("<script type=\"module\" src=\"/app.tsx\"></script>"));
         assert!(out.contains("potto:sys"));
+        assert!(out.contains("'wasm-unsafe-eval'"));
+        assert!(out.contains("worker-src 'self' blob: data:"));
+    }
+
+    #[test]
+    fn injects_base_href_for_nested_html_entries() {
+        let raw = "<!doctype html><html><head><title>App</title></head><body><script type=\"module\" src=\"./index.tsx\"></script></body></html>";
+        let out = inject_runtime_head_with_entry(
+            raw,
+            "potto://localhost",
+            &BTreeMap::new(),
+            Some("src/renderer/index.html"),
+        );
+        assert!(out.contains("<base href=\"/src/renderer/\">"), "got: {out}");
+        let root_out = inject_runtime_head_with_entry(
+            raw,
+            "potto://localhost",
+            &BTreeMap::new(),
+            Some("index.html"),
+        );
+        assert!(!root_out.contains("<base "));
     }
 }

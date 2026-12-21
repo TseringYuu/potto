@@ -1,6 +1,6 @@
 #[cfg(feature = "dev-cli")]
 use crate::core::deps::PKG_SUBDIR;
-use crate::core::html_inject::{inject_runtime_head, synthesize_js_entry_html};
+use crate::core::html_inject::{inject_runtime_head_with_entry, synthesize_js_entry_html};
 use crate::core::pak::PakArchive;
 #[cfg(feature = "dev-cli")]
 use crate::core::transpiler::{self, TranspileConfig};
@@ -218,7 +218,12 @@ fn serve_app_asset(state: &Arc<RwLock<SharedAppState>>, req_path: &str) -> Respo
             let target = guard.app_dir.join(entry_norm);
             return match fs::read_to_string(&target) {
                 Ok(raw) if !guard.manifest.is_js_entry() => {
-                    let html = inject_runtime_head(&raw, origin, &guard.import_map);
+                    let html = inject_runtime_head_with_entry(
+                        &raw,
+                        origin,
+                        &guard.import_map,
+                        Some(entry_norm),
+                    );
                     ok_bytes(html.into_bytes(), "text/html; charset=utf-8", false)
                 }
                 Ok(raw) => serve_script_text(Path::new(entry_norm), &raw, &cfg),
@@ -284,7 +289,7 @@ fn serve_from_pak(
             return err_resp(StatusCode::NOT_FOUND, "packaged entry missing");
         };
         if !is_js_entry {
-            let html = inject_runtime_head(&raw, origin, import_map);
+            let html = inject_runtime_head_with_entry(&raw, origin, import_map, Some(entry_norm));
             return ok_bytes(html.into_bytes(), "text/html; charset=utf-8", false);
         }
         return ok_bytes(raw.into_bytes(), "application/javascript; charset=utf-8", false);
@@ -350,6 +355,15 @@ fn rewrite_bare_css_imports(css: &str, import_map: &BTreeMap<String, String>) ->
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut i = 0usize;
     while i < len {
+        // Skip CSS /* ... */ block comments so commented @import examples are never rewritten.
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
         if bytes[i] == b'@' && bytes[i..].starts_with(b"@import") {
             let mut j = i + 7;
             while j < len && bytes[j].is_ascii_whitespace() {

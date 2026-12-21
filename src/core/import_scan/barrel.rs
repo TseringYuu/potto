@@ -275,6 +275,15 @@ pub fn extract_css_asset_spans(css: &str) -> Vec<(usize, usize, String)> {
     let mut i = 0usize;
 
     while i < len {
+        // Skip CSS /* ... */ block comments so commented @import or url(...) examples are ignored.
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
         // Pure ASCII byte matching guarantees we never slice inside a multi-byte UTF-8 sequence.
         if bytes[i] == b'@' && bytes[i..].starts_with(b"@import") {
             let mut j = i + 7;
@@ -422,7 +431,7 @@ export { o as BarChart, t as LineChart, e as PieChart, m as MapChart };
 
     #[test]
     fn extracts_css_spans_safely_around_multibyte_utf8_and_zwj() {
-        let css = "/* Header、Footer-Common */\n.rt-DataListValue::before { content: '\u{200d}'; }\n@import \"./base.css\";\n.icon { background: url(\"fonts/中文.woff2\"); }\n";
+        let css = "/* Header、Footer-Common @import \"@fake/commented.css\"; url(ignored.png) */\n.rt-DataListValue::before { content: '\u{200d}'; }\n@import \"./base.css\";\n.icon { background: url(\"fonts/中文.woff2\"); }\n";
         let spans = extract_css_asset_spans(css);
         assert_eq!(spans.len(), 2);
         assert_eq!(spans[0].2, "./base.css");

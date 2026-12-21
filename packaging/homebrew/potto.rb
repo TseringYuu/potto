@@ -1,10 +1,10 @@
 # Homebrew Formula template for TseringYuu/homebrew-tap
-# After publishing GitHub Release v0.5.0, replace the two sha256 placeholders
+# After publishing GitHub Release v0.6.0, replace the two sha256 placeholders
 # with the exact hashes from SHA256SUMS.txt and push to TseringYuu/homebrew-tap.
 class Potto < Formula
   desc "Minimal zero-Node app builder and runtime (macOS, Windows & Web)"
   homepage "https://potto.aiware.store"
-  version "0.5.0"
+  version "0.6.0"
   license "MIT"
 
   on_macos do
@@ -21,6 +21,8 @@ class Potto < Formula
     bin.install "potto"
     bin.install "potto-runtime"
     bin.install "potto-tailwind" if File.exist?("potto-tailwind")
+    bin.install "potto-plugin-sass" if File.exist?("potto-plugin-sass")
+    bin.install "potto-plugin-vue" if File.exist?("potto-plugin-vue")
   end
 
   test do

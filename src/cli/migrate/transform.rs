@@ -11,6 +11,7 @@ use std::path::{Component, Path};
 
 const ASSET_URL_EXTS: &[&str] = &[
     ".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".avif", ".mp3", ".wav", ".ogg",
+    ".woff2", ".woff", ".ttf", ".otf", ".eot",
 ];
 
 const NODE_BUILTINS: &[&str] = &[
@@ -119,6 +120,39 @@ pub(super) fn analyze_and_transform_script(
                     continue;
                 }
 
+                if raw_spec.starts_with("next/") {
+                    if !decl.import_kind.is_type() {
+                        todos.push(MigrateTodo {
+                            severity: "error",
+                            kind: "NEXTJS_API",
+                            file: file_label.clone(),
+                            line,
+                            message: format!("Next.js runtime module `{raw_spec}` is not available in potto's zero-Node SPA runtime."),
+                            hint: "Replace `next/router`, `next/link`, `next/head`, `next/dynamic`, or `next/font/*` with standard browser APIs, `HashRouter`/state routing, or a tiny local client shim.".into(),
+                        });
+                    }
+                    continue;
+                }
+
+                if raw_spec == "@tanstack/react-router" {
+                    if let Some(specs) = &decl.specifiers {
+                        for s in specs {
+                            if let ImportDeclarationSpecifier::ImportSpecifier(named) = s {
+                                if named.imported.name() == "createRouter" {
+                                    todos.push(MigrateTodo {
+                                        severity: "info",
+                                        kind: "TANSTACK_ROUTER_HISTORY",
+                                        file: file_label.clone(),
+                                        line,
+                                        message: "Detected `@tanstack/react-router` `createRouter`.".into(),
+                                        hint: "Pass `history: createHashHistory()` so routes work cleanly inside `potto://localhost` and static Web subpaths.".into(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if matches!(raw_spec, "react-router-dom" | "react-router") {
                     if let Some(specs) = &decl.specifiers {
                         for s in specs {
@@ -147,6 +181,12 @@ pub(super) fn analyze_and_transform_script(
                     || eff_lower.ends_with(".module.scss")
                     || eff_lower.ends_with(".module.less")
                 {
+                    if let Some(rewritten) = resolved_spec {
+                        let s = decl.source.span.start as usize;
+                        let e = decl.source.span.end as usize;
+                        edits.push((s + 1, e - 1, rewritten));
+                        stats.aliases_rewritten += 1;
+                    }
                     todos.push(MigrateTodo {
                         severity: "error",
                         kind: "CSS_MODULE",

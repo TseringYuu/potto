@@ -7,6 +7,8 @@ pub mod manifest;
 #[cfg(feature = "dev-cli")]
 pub mod pack_graph;
 pub mod pak;
+#[cfg(feature = "dev-cli")]
+pub mod plugin_host;
 pub mod policy;
 #[cfg(feature = "dev-cli")]
 pub mod snapshot;

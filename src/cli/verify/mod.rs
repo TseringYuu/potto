@@ -33,6 +33,7 @@ pub struct VerifyOptions {
     pub max_diff_pct: Option<f64>,
     pub diff_out: Option<PathBuf>,
     pub verdict_out: Option<PathBuf>,
+    pub wait_ms: Option<u64>,
 }
 
 pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
@@ -105,6 +106,24 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                 hint: Some("Check app.toml entry and console/runtime boot errors.".into()),
             });
         } else {
+            // Optional settle delay (`--wait-ms` or `[verify] wait_ms`) so async bootstrap /
+            // splash fades / debounced canvas layouts settle before the first inspect & screenshot.
+            let settle_ms = opts.wait_ms.or(spec_file.verify.wait_ms).unwrap_or(0).min(15_000);
+            if settle_ms > 0 {
+                let mut remaining = settle_ms;
+                while remaining > 0 {
+                    let chunk = remaining.min(5000);
+                    let _ = client::ensure_session_and_send(
+                        &app_dir,
+                        true,
+                        SessionCommand::Act {
+                            action: json!({ "op": "wait_ms", "ms": chunk }),
+                        },
+                    );
+                    remaining -= chunk;
+                }
+            }
+
             // Determine target viewports:
             // - Default is ONLY the app's own declared [window] dimensions (zero surprise mobile overflow on desktop apps!).
             let default_vp = (manifest.window.width, manifest.window.height);

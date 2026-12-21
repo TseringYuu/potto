@@ -4,7 +4,7 @@
 #
 # Usage:
 #   sh install.sh                          # Install latest release binaries + Agent Skills
-#   sh install.sh --version v0.5.0         # Install a specific release tag
+#   sh install.sh --version v0.6.0         # Install a specific release tag
 #   sh install.sh --from-source            # Build potto + potto-runtime from local Cargo repo
 #   sh install.sh --skills-only            # Install Agent Skills only (no binary download)
 #   sh install.sh --no-skills              # Install binaries only
@@ -23,7 +23,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --version)
       shift
-      VERSION="${1:?--version requires a tag such as v0.5.0}"
+      VERSION="${1:?--version requires a tag such as v0.6.0}"
       ;;
     --dir)
       shift
@@ -113,8 +113,9 @@ install_skills() {
 install_from_source() {
   command -v cargo >/dev/null 2>&1 || die "Rust toolchain (cargo) not found. Install from https://rustup.rs"
   [ -f "$SCRIPT_DIR/Cargo.toml" ] || die "--from-source must be run from a cloned potto repository."
-  info "Building potto (CLI) + potto-runtime (ultra-lean stub) + potto-tailwind (optional zero-Node companion) from source..."
-  (cd "$SCRIPT_DIR" && cargo build --release --bin potto --bin potto-tailwind)
+  info "Building potto + potto-runtime (ultra-lean stub) + official zero-Node plugins (tailwind, sass, vue) from source..."
+  (cd "$SCRIPT_DIR" && cargo build --release --bin potto --bin potto-tailwind --bin potto-plugin-vue)
+  (cd "$SCRIPT_DIR" && cargo build --release --features plugin-sass --bin potto-plugin-sass)
   os="$(uname -s)"
   if [ "$os" = "Darwin" ]; then
     (cd "$SCRIPT_DIR" && cargo build --release --no-default-features --bin potto-runtime)
@@ -125,8 +126,10 @@ install_from_source() {
   cp "$SCRIPT_DIR/target/release/potto" "$INSTALL_DIR/potto"
   cp "$SCRIPT_DIR/target/release/potto-runtime" "$INSTALL_DIR/potto-runtime"
   cp "$SCRIPT_DIR/target/release/potto-tailwind" "$INSTALL_DIR/potto-tailwind"
-  chmod 755 "$INSTALL_DIR/potto" "$INSTALL_DIR/potto-runtime" "$INSTALL_DIR/potto-tailwind"
-  info "Installed potto + potto-runtime + potto-tailwind -> $INSTALL_DIR"
+  cp "$SCRIPT_DIR/target/release/potto-plugin-sass" "$INSTALL_DIR/potto-plugin-sass"
+  cp "$SCRIPT_DIR/target/release/potto-plugin-vue" "$INSTALL_DIR/potto-plugin-vue"
+  chmod 755 "$INSTALL_DIR/potto" "$INSTALL_DIR/potto-runtime" "$INSTALL_DIR/potto-tailwind" "$INSTALL_DIR/potto-plugin-sass" "$INSTALL_DIR/potto-plugin-vue"
+  info "Installed potto + potto-runtime + potto-tailwind + potto-plugin-sass + potto-plugin-vue -> $INSTALL_DIR"
 }
 
 install_from_release() {
@@ -181,13 +184,13 @@ install_from_release() {
   cp "$tmp_dir/potto" "$INSTALL_DIR/potto"
   cp "$tmp_dir/potto-runtime" "$INSTALL_DIR/potto-runtime"
   chmod 755 "$INSTALL_DIR/potto" "$INSTALL_DIR/potto-runtime"
-  if [ -f "$tmp_dir/potto-tailwind" ]; then
-    cp "$tmp_dir/potto-tailwind" "$INSTALL_DIR/potto-tailwind"
-    chmod 755 "$INSTALL_DIR/potto-tailwind"
-    info "Installed potto ${VERSION} + potto-runtime + potto-tailwind -> $INSTALL_DIR"
-  else
-    info "Installed potto ${VERSION} + potto-runtime -> $INSTALL_DIR"
-  fi
+  for plugin_bin in potto-tailwind potto-plugin-sass potto-plugin-vue; do
+    if [ -f "$tmp_dir/$plugin_bin" ]; then
+      cp "$tmp_dir/$plugin_bin" "$INSTALL_DIR/$plugin_bin"
+      chmod 755 "$INSTALL_DIR/$plugin_bin"
+    fi
+  done
+  info "Installed potto ${VERSION} + potto-runtime (+ bundled plugins) -> $INSTALL_DIR"
 
   # Optionally cache Windows runtime stub for macOS -> Windows cross-packing if published
   win_stub="potto-runtime-${VERSION}-x86_64-pc-windows-msvc.exe"

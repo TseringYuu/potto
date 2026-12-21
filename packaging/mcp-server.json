@@ -6,7 +6,7 @@
     "url": "https://github.com/TseringYuu/potto",
     "source": "github"
   },
-  "version": "0.5.0",
+  "version": "0.6.0",
   "homepage": "https://potto.aiware.store",
   "license": "MIT",
   "transport": {
@@ -31,6 +31,7 @@
     "potto_rollback",
     "potto_events",
     "potto_pack",
-    "potto_migrate"
+    "potto_migrate",
+    "potto_plugin"
   ]
 }

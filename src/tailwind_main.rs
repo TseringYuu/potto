@@ -11,12 +11,14 @@ mod tailwind {
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use tailwind::rules::{
-    compile_class_with_theme, resolve_utility_decls, CompiledRule, ThemeContext, PREFLIGHT_CSS,
+    compile_class_with_theme, resolve_utility_decls, CompiledRule, ThemeContext, KEYFRAMES_CSS,
+    PREFLIGHT_CSS,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -51,6 +53,17 @@ fn main() {
     }
     if args.iter().any(|a| a == "-V" || a == "--version") {
         println!("potto-tailwind {VERSION}");
+        return;
+    }
+    if args.iter().any(|a| a == "--plugin-manifest") {
+        println!(
+            "{{\"schema\":1,\"name\":\"tailwind\",\"version\":{},\"hooks\":[\"precompile\"],\"description\":\"Zero-Node Tailwind CSS v3/v4 companion compiler (@theme, @apply, @utility, custom screens & colors)\",\"skill_hint\":\"Automatically compiles Tailwind utilities when declared in app.toml [plugins] or [build] tailwind = true.\"}}",
+            json_escape(VERSION)
+        );
+        return;
+    }
+    if args.iter().any(|a| a == "--plugin-run") {
+        run_plugin_protocol();
         return;
     }
 
@@ -235,8 +248,9 @@ fn compile_once(args: &CliArgs) -> Result<CompileSummary, String> {
     rules.sort();
     rules.dedup_by(|a, b| a.raw_class == b.raw_class);
 
-    let mut css = String::with_capacity(PREFLIGHT_CSS.len() + rules.len() * 64 + 1024);
-    css.push_str(PREFLIGHT_CSS);
+    let base_css = if theme.preflight { PREFLIGHT_CSS } else { KEYFRAMES_CSS };
+    let mut css = String::with_capacity(base_css.len() + rules.len() * 64 + 1024);
+    css.push_str(base_css);
     css.push('\n');
     if !theme.root_vars.is_empty() {
         css.push_str(":root, .dark, [data-theme=\"dark\"] {\n");
@@ -358,6 +372,8 @@ fn discover_tailwind_entry(app_dir: &Path) -> Option<PathBuf> {
         "src/styles/globals.css",
         "src/index.css",
         "src/globals.css",
+        "src/main.css",
+        "main.css",
         "src/App.css",
         "src/styles/app.css",
         "styles.css",
@@ -366,19 +382,20 @@ fn discover_tailwind_entry(app_dir: &Path) -> Option<PathBuf> {
         let p = app_dir.join(rel);
         if p.is_file() {
             if let Ok(raw) = fs::read_to_string(&p) {
-                if has_tailwind_directive(&raw) || raw.contains("tailwind.generated.css") {
+                if has_tailwind_entry_directive(&raw) || raw.contains("tailwind.generated.css") {
                     return Some(p);
                 }
             }
         }
     }
-    // Fallback: scan project CSS files for any Tailwind directive
+    // Fallback: scan project CSS files ONLY for true Tailwind entry directives
+    // (`@import "tailwindcss"` / `@tailwind ...`), NEVER picking component CSS that only has `@apply`.
     let mut css_files = Vec::new();
     collect_css_files(app_dir, &mut css_files);
     css_files.sort();
     for p in css_files {
         if let Ok(raw) = fs::read_to_string(&p) {
-            if has_tailwind_directive(&raw) {
+            if has_tailwind_entry_directive(&raw) {
                 return Some(p);
             }
         }
@@ -386,17 +403,68 @@ fn discover_tailwind_entry(app_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn has_tailwind_directive(css: &str) -> bool {
-    css.lines().any(|l| {
-        let t = l.trim();
-        t.starts_with("@import \"tailwindcss\"")
+/// True only when CSS contains an UNCOMMENTED `@import "tailwindcss"` / `@tailwind ...` entry directive.
+fn has_tailwind_entry_directive(css: &str) -> bool {
+    let mut in_comment = false;
+    for line in css.lines() {
+        let clean = strip_css_comment_from_line(line, &mut in_comment);
+        let t = clean.trim();
+        if t.starts_with("@import \"tailwindcss\"")
+            || t.starts_with("@import 'tailwindcss'")
+            || t.starts_with("@tailwind ")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_rewriteable_directive(css: &str) -> bool {
+    let mut in_comment = false;
+    for line in css.lines() {
+        let clean = strip_css_comment_from_line(line, &mut in_comment);
+        let t = clean.trim();
+        if t.starts_with("@import \"tailwindcss\"")
             || t.starts_with("@import 'tailwindcss'")
             || t.starts_with("@tailwind ")
             || t.starts_with("@import \"tw-animate-css\"")
             || t.starts_with("@import 'tw-animate-css'")
             || t.starts_with("@config ")
+            || t.starts_with("@custom-variant ")
+            || t.starts_with("@reference ")
+            || t.starts_with("@source ")
             || t.starts_with("@apply ")
-    })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strips `/* ... */` block comment spans from a single CSS line while tracking multi-line comment state.
+fn strip_css_comment_from_line(line: &str, in_comment: &mut bool) -> String {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        if *in_comment {
+            if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                *in_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            *in_comment = true;
+            i += 2;
+        } else {
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 fn rewrite_css_entry_directives(
@@ -406,7 +474,7 @@ fn rewrite_css_entry_directives(
 ) -> Result<bool, String> {
     let raw = fs::read_to_string(entry_path)
         .map_err(|e| format!("failed reading {}: {e}", entry_path.display()))?;
-    if !has_tailwind_directive(&raw) {
+    if !has_rewriteable_directive(&raw) {
         return Ok(false);
     }
     let out_name = out_path
@@ -418,8 +486,34 @@ fn rewrite_css_entry_directives(
     let mut out_lines = Vec::new();
     let mut inserted = false;
     let mut changed = false;
+    let mut in_comment = false;
+    let mut skip_custom_variant_braces: i32 = 0;
+
     for line in raw.lines() {
-        let t = line.trim();
+        let was_in_comment = in_comment;
+        let uncommented = strip_css_comment_from_line(line, &mut in_comment);
+        let t = uncommented.trim();
+
+        // Preserve commented-out lines verbatim (NEVER swallow a closing `*/`!).
+        if was_in_comment || t.is_empty() {
+            out_lines.push(line.to_string());
+            continue;
+        }
+
+        // Handle multi-line `@custom-variant foo { ... }` blocks without breaking brace balance.
+        if skip_custom_variant_braces > 0 {
+            changed = true;
+            for ch in t.chars() {
+                if ch == '{' {
+                    skip_custom_variant_braces += 1;
+                } else if ch == '}' {
+                    skip_custom_variant_braces -= 1;
+                }
+            }
+            out_lines.push(format!("/* potto-tailwind: {} */", t.replace("*/", "* /")));
+            continue;
+        }
+
         if t.starts_with("@import \"tailwindcss\"")
             || t.starts_with("@import 'tailwindcss'")
             || t.starts_with("@tailwind ")
@@ -432,10 +526,25 @@ fn rewrite_css_entry_directives(
         } else if t.starts_with("@import \"tw-animate-css\"")
             || t.starts_with("@import 'tw-animate-css'")
             || t.starts_with("@config ")
-            || t.starts_with("@custom-variant ")
+            || t.starts_with("@reference ")
+            || t.starts_with("@source ")
         {
             changed = true;
-            out_lines.push(format!("/* potto-tailwind: handled `{t}` */"));
+            out_lines.push(format!("/* potto-tailwind: handled `{}` */", t.replace("*/", "* /")));
+        } else if t.starts_with("@custom-variant ") {
+            changed = true;
+            let mut delta = 0i32;
+            for ch in t.chars() {
+                if ch == '{' {
+                    delta += 1;
+                } else if ch == '}' {
+                    delta -= 1;
+                }
+            }
+            if delta > 0 {
+                skip_custom_variant_braces = delta;
+            }
+            out_lines.push(format!("/* potto-tailwind: handled `{}` */", t.replace("*/", "* /")));
         } else if let Some(apply_rest) = t.strip_prefix("@apply ") {
             let body = apply_rest.trim_end_matches(';').trim();
             let expanded = expand_apply_tokens(body, theme);
@@ -499,7 +608,7 @@ fn load_project_theme(app_dir: &Path, out_path: &Path) -> (ThemeContext, String)
     let mut theme = ThemeContext::default();
     let mut custom_utilities = String::new();
 
-    // 1. Parse custom `screens` breakpoints from `tailwind.config.{js,ts,cjs,mjs}` (root or `.potto/`)
+    // 1. Parse `screens`, `colors`, and `corePlugins.preflight` from `tailwind.config.{js,ts,cjs,mjs}`
     for dir in [app_dir.to_path_buf(), app_dir.join(".potto")] {
         let mut found = false;
         for name in [
@@ -512,6 +621,14 @@ fn load_project_theme(app_dir: &Path, out_path: &Path) -> (ThemeContext, String)
             if p.is_file() {
                 if let Ok(raw) = fs::read_to_string(&p) {
                     parse_tailwind_config_screens(&raw, &mut theme.screens);
+                    parse_tailwind_config_colors(&raw, &mut theme.colors);
+                    if raw.contains("preflight: false")
+                        || raw.contains("preflight:false")
+                        || raw.contains("'preflight': false")
+                        || raw.contains("\"preflight\": false")
+                    {
+                        theme.preflight = false;
+                    }
                 }
                 found = true;
                 break;
@@ -522,7 +639,7 @@ fn load_project_theme(app_dir: &Path, out_path: &Path) -> (ThemeContext, String)
         }
     }
 
-    // 2. Parse `@theme` / `@theme inline` blocks across project CSS files
+    // 2. Parse `@theme` / `@theme inline` blocks across project CSS files AND mirrored `.potto/pkg/*.css`
     let mut css_files = Vec::new();
     collect_css_files(app_dir, &mut css_files);
     css_files.sort();
@@ -534,6 +651,24 @@ fn load_project_theme(app_dir: &Path, out_path: &Path) -> (ThemeContext, String)
         if let Ok(raw) = fs::read_to_string(p) {
             parse_at_theme_blocks(&raw, &mut theme);
             css_contents.push(raw);
+        }
+    }
+    let pkg_dir = app_dir.join(".potto/pkg");
+    if let Ok(rd) = fs::read_dir(&pkg_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("css"))
+                    .unwrap_or(false)
+            {
+                if let Ok(raw) = fs::read_to_string(&p) {
+                    if raw.contains("@theme") {
+                        parse_at_theme_blocks(&raw, &mut theme);
+                    }
+                }
+            }
         }
     }
 
@@ -569,7 +704,8 @@ fn parse_at_theme_blocks(css: &str, theme: &mut ThemeContext) {
             if let Some((k, v)) = t.split_once(':') {
                 let key = k.trim();
                 let val = v.trim();
-                if key.starts_with("--") && !val.is_empty() {
+                // Skip Tailwind v4 wildcard reset syntax (`--color-*: initial;`, `--shadow-*: initial;`)
+                if key.starts_with("--") && !key.contains('*') && !val.is_empty() {
                     theme.root_vars.push((key.to_string(), val.to_string()));
                     if let Some(color_name) = key.strip_prefix("--color-") {
                         theme.colors.insert(color_name.to_string(), val.to_string());
@@ -620,6 +756,172 @@ fn parse_at_utility_blocks(css: &str, theme: &ThemeContext, out: &mut String) {
         }
         pos = close + 1;
     }
+}
+
+fn parse_tailwind_config_colors(js: &str, colors: &mut BTreeMap<String, String>) {
+    let bytes = js.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = js[search..].find("colors") {
+        let idx = search + rel;
+        let after = idx + "colors".len();
+        let rest = &js[after..];
+        let trimmed = rest.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let after_colon = after_colon.trim_start();
+            if after_colon.starts_with('{') {
+                let open_offset = js.len() - after_colon.len();
+                if let Some(close) = find_matching_brace(bytes, open_offset + 1) {
+                    parse_nested_js_color_object(&js[open_offset + 1..close], "", colors);
+                    search = close + 1;
+                    continue;
+                }
+            }
+        }
+        search = after;
+    }
+}
+
+fn parse_nested_js_color_object(block: &str, prefix: &str, out: &mut BTreeMap<String, String>) {
+    let b = block.as_bytes();
+    let mut pos = 0usize;
+    while pos < b.len() {
+        while pos < b.len() && (b[pos].is_ascii_whitespace() || b[pos] == b',') {
+            pos += 1;
+        }
+        if pos >= b.len() {
+            break;
+        }
+        // Skip JS line comments
+        if pos + 1 < b.len() && b[pos] == b'/' && b[pos + 1] == b'/' {
+            while pos < b.len() && b[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        let key = if b[pos] == b'\'' || b[pos] == b'"' {
+            let q = b[pos];
+            pos += 1;
+            let s = pos;
+            while pos < b.len() && b[pos] != q {
+                pos += 1;
+            }
+            let k = block[s..pos].trim().to_string();
+            pos = (pos + 1).min(b.len());
+            k
+        } else {
+            let s = pos;
+            while pos < b.len() && (b[pos].is_ascii_alphanumeric() || b[pos] == b'-' || b[pos] == b'_') {
+                pos += 1;
+            }
+            block[s..pos].trim().to_string()
+        };
+        while pos < b.len() && b[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= b.len() || b[pos] != b':' {
+            pos += 1;
+            continue;
+        }
+        pos += 1;
+        while pos < b.len() && b[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= b.len() || key.is_empty() {
+            break;
+        }
+        let full_key = if prefix.is_empty() {
+            key.clone()
+        } else if key == "DEFAULT" {
+            prefix.to_string()
+        } else {
+            format!("{prefix}-{key}")
+        };
+        if b[pos] == b'{' {
+            let Some(close) = find_matching_brace(b, pos + 1) else {
+                break;
+            };
+            parse_nested_js_color_object(&block[pos + 1..close], &full_key, out);
+            pos = close + 1;
+        } else if b[pos] == b'\'' || b[pos] == b'"' {
+            let q = b[pos];
+            pos += 1;
+            let s = pos;
+            while pos < b.len() && b[pos] != q {
+                pos += 1;
+            }
+            let val = block[s..pos].trim();
+            if !val.is_empty() && !val.contains("${") {
+                out.insert(full_key, val.to_string());
+            }
+            pos = (pos + 1).min(b.len());
+        } else {
+            while pos < b.len() && b[pos] != b',' && b[pos] != b'\n' {
+                pos += 1;
+            }
+        }
+    }
+}
+
+/// Standardized `potto plugin` JSON stdin/stdout protocol runner (`--plugin-run`).
+fn run_plugin_protocol() {
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    let app_dir = extract_json_str(&input, "app_dir").unwrap_or_else(|| ".".into());
+    let entry = extract_json_str(&input, "entry").map(PathBuf::from);
+    let out = extract_json_str(&input, "out").map(PathBuf::from);
+    let rewrite_entry = !input.contains("\"rewrite_entry\":false") && !input.contains("\"rewrite_entry\": false");
+
+    let args = CliArgs {
+        app_dir: PathBuf::from(app_dir),
+        entry,
+        out,
+        rewrite_entry,
+        watch: false,
+        json: true,
+    };
+    match compile_once(&args) {
+        Ok(s) => {
+            println!(
+                "{{\"ok\":true,\"plugin\":\"tailwind\",\"hook\":\"precompile\",\"duration_ms\":{},\"generated_files\":[{}],\"rules_generated\":{},\"diagnostics\":[]}}",
+                s.duration_ms,
+                json_escape(&s.output.to_string_lossy()),
+                s.rules_generated
+            );
+        }
+        Err(e) => {
+            println!(
+                "{{\"ok\":false,\"plugin\":\"tailwind\",\"hook\":\"precompile\",\"error\":{},\"generated_files\":[],\"diagnostics\":[]}}",
+                json_escape(&e)
+            );
+            process::exit(1);
+        }
+    }
+}
+
+fn extract_json_str(json: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let idx = json.find(&pat)?;
+    let rest = json[idx + pat.len()..].trim_start().strip_prefix(':')?.trim_start();
+    let after_q = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = after_q.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => {
+                if let Some(esc) = chars.next() {
+                    match esc {
+                        'n' => out.push('\n'),
+                        't' => out.push('\t'),
+                        'r' => out.push('\r'),
+                        other => out.push(other),
+                    }
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    None
 }
 
 fn parse_tailwind_config_screens(js: &str, screens: &mut BTreeMap<String, String>) {
@@ -1027,5 +1329,51 @@ mod tests {
         assert!(toks.contains("group-hover/ws:opacity-100"));
         assert!(toks.contains("bg-[var(--bg-elevated)]"));
         assert!(toks.contains("-mt-1"));
+    }
+
+    #[test]
+    fn preserves_commented_tailwind_handles_multiline_custom_variant_skips_wildcards_and_reads_config_colors() {
+        let mut theme = ThemeContext::default();
+        parse_at_theme_blocks(
+            r#"@theme inline { --color-*: initial; --shadow-*: initial; --color-brand: #ff6600; }"#,
+            &mut theme,
+        );
+        assert!(theme.root_vars.iter().all(|(k, _)| !k.contains('*')));
+        assert_eq!(theme.colors.get("brand").map(String::as_str), Some("#ff6600"));
+
+        parse_tailwind_config_colors(
+            r#"export default { theme: { extend: { colors: { 'chatbox-background-primary': 'var(--cb-bg)', chatbox: { tint: { tertiary: '#888' } } } } } }"#,
+            &mut theme.colors,
+        );
+        assert_eq!(theme.colors.get("chatbox-background-primary").map(String::as_str), Some("var(--cb-bg)"));
+        assert_eq!(theme.colors.get("chatbox-tint-tertiary").map(String::as_str), Some("#888"));
+
+        // Ensure commented `@tailwind` block is NOT rewritten and `*/` is NEVER swallowed!
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("potto-tw-comment-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let css_path = dir.join("index.css");
+        let original = "/* @tailwind base;\n@tailwind components;\n@tailwind utilities; */\n@import \"tailwindcss\";\n@custom-variant opaque {\n  @media (forced-colors: active) {\n    @slot;\n  }\n}\nhtml { height: 100%; }\n";
+        fs::write(&css_path, original).unwrap();
+        let changed = rewrite_css_entry_directives(&css_path, &dir.join("tailwind.generated.css"), &theme).unwrap();
+        assert!(changed);
+        let rewritten = fs::read_to_string(&css_path).unwrap();
+        assert!(rewritten.contains("/* @tailwind base;\n@tailwind components;\n@tailwind utilities; */"), "comment was corrupted: {rewritten}");
+        assert!(rewritten.contains("@import \"./tailwind.generated.css\";"), "got: {rewritten}");
+        assert!(rewritten.contains("html { height: 100%; }"), "got: {rewritten}");
+        // Brace balance check after stripping comments
+        let mut in_c = false;
+        let mut opens = 0usize;
+        let mut closes = 0usize;
+        for l in rewritten.lines() {
+            let clean = strip_css_comment_from_line(l, &mut in_c);
+            opens += clean.matches('{').count();
+            closes += clean.matches('}').count();
+        }
+        assert_eq!(opens, closes, "unbalanced braces in rewritten CSS: {rewritten}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

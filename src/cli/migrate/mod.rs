@@ -8,8 +8,8 @@ use crate::core::transpiler::{self, TranspileConfig};
 use anyhow::{bail, Context, Result};
 use config::{
     classify_package_deps, discover_aliases, extract_html_title, humanize_name,
-    read_package_lock_versions, read_vite_env_files, rescue_used_deps, sanitize_id_segment,
-    write_potto_env_module,
+    read_package_lock_versions, read_pnpm_workspace_catalog, read_vite_env_files,
+    rescue_used_deps, sanitize_id_segment, write_potto_env_module,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -53,6 +53,12 @@ const COPY_SKIP_DIRS: &[&str] = &[
     "playwright",
     "cypress",
     "e2e",
+    "vite",
+    ".erb",
+    ".storybook",
+    "native",
+    "patches",
+    "release",
 ];
 
 const COPY_SKIP_FILES: &[&str] = &[
@@ -72,6 +78,15 @@ const COPY_SKIP_FILES: &[&str] = &[
     "vite.config.mts",
     "vitest.config.ts",
     "vitest.config.js",
+    "vitest.config.mjs",
+    "vitest.config.mts",
+    "next.config.js",
+    "next.config.mjs",
+    "next.config.ts",
+    "next-sitemap.config.js",
+    "Dockerfile",
+    "docker-compose.yml",
+    "nginx.conf",
     "postcss.config.js",
     "postcss.config.cjs",
     "postcss.config.mjs",
@@ -202,7 +217,9 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
     }
 
     let lock_versions = read_package_lock_versions(&src_dir);
-    let (mut deps_map, mut dropped_dev, pkg_todos) = classify_package_deps(&pkg, &lock_versions);
+    let catalog_versions = read_pnpm_workspace_catalog(&src_dir);
+    let (mut deps_map, mut dropped_dev, pkg_todos) =
+        classify_package_deps(&pkg, &lock_versions, &catalog_versions);
     todos.extend(pkg_todos);
 
     // 2. Discover path aliases from tsconfig*.json + vite.config.*
@@ -397,13 +414,25 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
         }
     }
 
-    if (entry_file.ends_with(".html") || entry_file.ends_with(".htm")) && !opts.dry_run {
-        let idx_path = dst_dir.join(&entry_file);
+    if entry_file.ends_with(".html") || entry_file.ends_with(".htm") {
+        let idx_path = scan_root.join(&entry_file);
         if idx_path.is_file() {
             let raw = fs::read_to_string(&idx_path)?;
-            let normalized = normalize_index_html(&raw);
-            if normalized != raw {
-                fs::write(&idx_path, normalized)?;
+            if raw.contains("<%") && raw.contains("%>") {
+                todos.push(MigrateTodo {
+                    severity: "warn",
+                    kind: "HTML_EJS_TEMPLATE",
+                    file: entry_file.clone(),
+                    line: 1,
+                    message: "Detected `<% ... %>` template tags (e.g. vite-plugin-ejs) in HTML entry.".into(),
+                    hint: "Replace EJS template tags with static HTML markup before running in potto.".into(),
+                });
+            }
+            if !opts.dry_run {
+                let normalized = normalize_index_html(&raw);
+                if normalized != raw {
+                    fs::write(dst_dir.join(&entry_file), normalized)?;
+                }
             }
         }
     }
@@ -461,6 +490,33 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
     let tailwind_detected = todos
         .iter()
         .any(|t| matches!(t.kind, "TAILWIND_BUILD_PLUGIN" | "TAILWIND_DIRECTIVE"));
+    let sass_detected = todos
+        .iter()
+        .any(|t| matches!(t.kind, "CSS_PREPROCESSOR" | "PREPROCESSOR_CSS"));
+    let vue_detected = !vue_files.is_empty()
+        || todos.iter().any(|t| t.kind == "VUE_SFC_IMPORT");
+    let mut recommended_plugins: Vec<Value> = Vec::new();
+    if sass_detected {
+        recommended_plugins.push(json!({
+            "name": "sass",
+            "install": "potto plugin install sass --save",
+            "reason": "Project uses .scss/.sass stylesheets; zero-Node Dart Sass companion precompiler compiles them automatically."
+        }));
+    }
+    if vue_detected {
+        recommended_plugins.push(json!({
+            "name": "vue",
+            "install": "potto plugin install vue --save",
+            "reason": "Project uses Vue 3 .vue Single File Components; zero-Node Vue SFC companion precompiler compiles them into .vue.ts + .vue.css."
+        }));
+    }
+    if tailwind_detected {
+        recommended_plugins.push(json!({
+            "name": "tailwind",
+            "install": "potto plugin install tailwind --save",
+            "reason": "Optional ONLY if user declines refactoring Tailwind CSS to native CSS."
+        }));
+    }
     let user_decision_required = if tailwind_detected {
         json!({
             "topic": "tailwind_css",
@@ -522,6 +578,7 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
             "total": todos.len(),
         },
         "tailwind_detected": tailwind_detected,
+        "recommended_plugins": recommended_plugins,
         "user_decision_required": user_decision_required,
         "sync": sync_report,
         "sync_error": sync_error,
@@ -565,6 +622,7 @@ fn copy_project_tree(root: &Path, dir: &Path, out_root: &Path) -> Result<()> {
                 || name_str.ends_with(".tsbuildinfo")
                 || name_str.contains(".test.")
                 || name_str.contains(".spec.")
+                || name_str.contains(".stories.")
             {
                 continue;
             }
@@ -629,6 +687,7 @@ fn collect_source_files(
             if rel.ends_with(".d.ts")
                 || name_str.contains(".test.")
                 || name_str.contains(".spec.")
+                || name_str.contains(".stories.")
                 || COPY_SKIP_FILES.contains(&name_str.as_ref())
             {
                 continue;
@@ -773,6 +832,9 @@ fn detect_icon_file(root: &Path, todos: &mut Vec<MigrateTodo>) -> Option<String>
         "logo.png",
         "apple-touch-icon.png",
         "src/assets/icon.png",
+        "src/renderer/static/icon.png",
+        "assets/512.png",
+        "assets/icon.png",
         "icon.icns",
     ] {
         if root.join(cand).is_file() {
@@ -804,7 +866,34 @@ struct TauriConfMeta {
 }
 
 fn read_tauri_conf(src_dir: &Path) -> Option<TauriConfMeta> {
-    let path = src_dir.join("src-tauri/tauri.conf.json");
+    let mut candidates = vec![src_dir.join("src-tauri/tauri.conf.json")];
+    // Also detect Cargo-workspace Tauri layouts like `crates-tauri/<app>/tauri.conf.json` (e.g. Yaak)
+    for root in [
+        Some(src_dir),
+        src_dir.parent(),
+        src_dir.parent().and_then(Path::parent),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for sub in ["src-tauri", "crates-tauri"] {
+            let d = root.join(sub);
+            if d.is_dir() {
+                if d.join("tauri.conf.json").is_file() {
+                    candidates.push(d.join("tauri.conf.json"));
+                }
+                if let Ok(rd) = fs::read_dir(&d) {
+                    for ent in rd.flatten() {
+                        let p = ent.path().join("tauri.conf.json");
+                        if p.is_file() {
+                            candidates.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let path = candidates.into_iter().find(|p| p.is_file())?;
     let raw = fs::read_to_string(&path).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
     let win0 = val

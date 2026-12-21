@@ -129,9 +129,11 @@ pub fn handle_clipboard(
                 .map_err(|e| ("PERMISSION_DENIED", e.to_string()))?;
             let mut cb = arboard::Clipboard::new()
                 .map_err(|e| ("CLIPBOARD_ERROR", e.to_string()))?;
-            let text = cb
-                .get_text()
-                .map_err(|e| ("CLIPBOARD_ERROR", e.to_string()))?;
+            let text = match cb.get_text() {
+                Ok(t) => t,
+                Err(arboard::Error::ContentNotAvailable) => String::new(),
+                Err(e) => return Err(("CLIPBOARD_ERROR", e.to_string())),
+            };
             Ok(Value::String(text))
         }
         "clipboard.writeText" => {

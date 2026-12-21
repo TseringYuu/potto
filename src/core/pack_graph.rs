@@ -361,6 +361,21 @@ fn extract_html_inline_scripts(html: &str) -> Vec<String> {
 
 fn extract_css_refs(css: &str) -> Vec<String> {
     let mut out = Vec::new();
+    // Strip CSS `/* ... */` block comments so commented `@import`/`url(...)` are ignored.
+    let mut stripped = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(start) = rest.find("/*") {
+        stripped.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("*/") {
+            rest = &after[end + 2..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    stripped.push_str(rest);
+    let css = stripped.as_str();
     // 1. `@import "..."` / `@import '...'`
     for line in css.lines() {
         let t = line.trim();
@@ -419,39 +434,71 @@ fn resolve_asset_candidate(
 
     let clean = strip_query_hash(trimmed);
     let candidate_rel = if let Some(from_root) = clean.strip_prefix('/') {
-        clean_components(Path::new(from_root))?
-    } else if clean.starts_with("./") || clean.starts_with("../") {
+        clean_components_allow_root(Path::new(from_root))?
+    } else if clean == "."
+        || clean == ".."
+        || clean.starts_with("./")
+        || clean.starts_with("../")
+    {
         let base = importer_rel.parent().unwrap_or_else(|| Path::new(""));
-        clean_components(&base.join(clean))?
+        clean_components_allow_root(&base.join(clean))?
     } else if !allow_script_ext_probe {
         // HTML/CSS bare relative path like `styles.css` or `assets/logo.png`
         let base = importer_rel.parent().unwrap_or_else(|| Path::new(""));
-        clean_components(&base.join(clean))?
+        clean_components_allow_root(&base.join(clean))?
     } else {
         // Bare JS specifier (`react`, `lucide-react`) handled by `[deps]` lockfile
         return None;
     };
 
-    // Guard against excluded dirs/configs
-    if is_excluded_rel(&candidate_rel) {
+    // Guard against excluded dirs/configs (allow empty root only for directory index probe)
+    if !candidate_rel.is_empty() && is_excluded_rel(&candidate_rel) {
         return None;
     }
 
+    // Plugin-precompiled siblings take precedence over raw `.vue` / `.scss` / `.sass` sources
+    // so `potto pack` traces & bundles the compiled `.vue.ts` / `.css` outputs instead of raw source.
+    if allow_script_ext_probe && !candidate_rel.is_empty() {
+        let lower = candidate_rel.to_ascii_lowercase();
+        if lower.ends_with(".vue") {
+            let compiled = format!("{candidate_rel}.ts");
+            if !is_excluded_rel(&compiled) && app_dir.join(&compiled).is_file() {
+                return Some(compiled);
+            }
+        } else if lower.ends_with(".scss") || lower.ends_with(".sass") {
+            let stem = &candidate_rel[..candidate_rel.len() - 5];
+            let compiled = format!("{stem}.css");
+            if !is_excluded_rel(&compiled) && app_dir.join(&compiled).is_file() {
+                return Some(compiled);
+            }
+        }
+    }
+
     // Exact file match
-    if app_dir.join(&candidate_rel).is_file() {
+    if !candidate_rel.is_empty() && app_dir.join(&candidate_rel).is_file() {
         return Some(candidate_rel);
     }
 
     // Extensionless & directory index script resolution (matching `transpiler.rs`)
     if allow_script_ext_probe {
-        for ext in ["ts", "tsx", "js", "jsx", "mjs", "mts"] {
-            let with_ext = format!("{candidate_rel}.{ext}");
-            if !is_excluded_rel(&with_ext) && app_dir.join(&with_ext).is_file() {
-                return Some(with_ext);
+        if !candidate_rel.is_empty() {
+            for ext in ["ts", "tsx", "js", "jsx", "mjs", "mts"] {
+                let with_ext = format!("{candidate_rel}.{ext}");
+                if !is_excluded_rel(&with_ext) && app_dir.join(&with_ext).is_file() {
+                    return Some(with_ext);
+                }
+            }
+            let vue_compiled = format!("{candidate_rel}.vue.ts");
+            if !is_excluded_rel(&vue_compiled) && app_dir.join(&vue_compiled).is_file() {
+                return Some(vue_compiled);
             }
         }
         for idx in ["index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs"] {
-            let with_idx = format!("{candidate_rel}/{idx}");
+            let with_idx = if candidate_rel.is_empty() {
+                idx.to_string()
+            } else {
+                format!("{candidate_rel}/{idx}")
+            };
             if !is_excluded_rel(&with_idx) && app_dir.join(&with_idx).is_file() {
                 return Some(with_idx);
             }
@@ -479,6 +526,15 @@ fn normalize_path_to_posix(p: &Path) -> String {
 }
 
 fn clean_components(p: &Path) -> Option<String> {
+    let s = clean_components_allow_root(p)?;
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn clean_components_allow_root(p: &Path) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     for c in p.components() {
         match c {
@@ -490,11 +546,7 @@ fn clean_components(p: &Path) -> Option<String> {
             _ => return None,
         }
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("/"))
-    }
+    Some(parts.join("/"))
 }
 
 fn is_excluded_rel(rel: &str) -> bool {

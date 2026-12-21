@@ -1,6 +1,6 @@
 [package]
 name = "potto"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 authors = ["Tsering Yuu"]
 description = "A minimal app builder and runtime (macOS, Windows & Web)"
@@ -26,8 +26,19 @@ path = "src/runtime_main.rs"
 name = "potto-tailwind"
 path = "src/tailwind_main.rs"
 
+[[bin]]
+name = "potto-plugin-sass"
+path = "src/plugin_sass_main.rs"
+required-features = ["plugin-sass"]
+
+[[bin]]
+name = "potto-plugin-vue"
+path = "src/plugin_vue_main.rs"
+required-features = ["dev-cli"]
+
 [features]
 default = ["dev-cli", "net-reqwest", "sqlite-bundled"]
+plugin-sass = ["dep:grass"]
 dev-cli = [
     "dep:crc32fast",
     "dep:flate2",
@@ -53,6 +64,7 @@ crc32fast = { version = "1", optional = true }
 dirs = "7"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
 glob = "0.3"
+grass = { version = "0.13", optional = true }
 hex = "0.4"
 http = "1"
 oxc_allocator = { version = "0.126", optional = true }

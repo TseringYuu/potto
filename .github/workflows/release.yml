@@ -46,11 +46,14 @@ jobs:
         run: |
           cargo test --bin potto
           cargo test --bin potto-tailwind
+          cargo test --bin potto-plugin-vue
+          cargo test --features plugin-sass --bin potto-plugin-sass
           cargo test --no-default-features --bin potto-runtime
 
-      - name: Build potto + potto-runtime + potto-tailwind (${{ matrix.target }})
+      - name: Build potto + potto-runtime + official plugins (${{ matrix.target }})
         run: |
-          cargo build --release --target ${{ matrix.target }} --bin potto --bin potto-tailwind
+          cargo build --release --target ${{ matrix.target }} --bin potto --bin potto-tailwind --bin potto-plugin-vue
+          cargo build --release --target ${{ matrix.target }} --features plugin-sass --bin potto-plugin-sass
           cargo build --release --target ${{ matrix.target }} --no-default-features --bin potto-runtime
 
       - name: Enforce macOS potto-runtime size budget (<= 1.6 MB)
@@ -67,9 +70,14 @@ jobs:
           cp "target/${{ matrix.target }}/release/potto" release-out/potto
           cp "target/${{ matrix.target }}/release/potto-runtime" release-out/potto-runtime
           cp "target/${{ matrix.target }}/release/potto-tailwind" release-out/potto-tailwind
+          cp "target/${{ matrix.target }}/release/potto-plugin-sass" release-out/potto-plugin-sass
+          cp "target/${{ matrix.target }}/release/potto-plugin-vue" release-out/potto-plugin-vue
           cp LICENSE README.md release-out/
           tar -czf "release-out/potto-${RELEASE_TAG}-${{ matrix.target }}.tar.gz" \
-            -C release-out potto potto-runtime potto-tailwind LICENSE README.md
+            -C release-out potto potto-runtime potto-tailwind potto-plugin-sass potto-plugin-vue LICENSE README.md
+          tar -czf "release-out/potto-plugin-tailwind-${RELEASE_TAG}-${{ matrix.target }}.tar.gz" -C release-out potto-tailwind
+          tar -czf "release-out/potto-plugin-sass-${RELEASE_TAG}-${{ matrix.target }}.tar.gz" -C release-out potto-plugin-sass
+          tar -czf "release-out/potto-plugin-vue-${RELEASE_TAG}-${{ matrix.target }}.tar.gz" -C release-out potto-plugin-vue
           cp "target/${{ matrix.target }}/release/potto-runtime" \
             "release-out/potto-runtime-${RELEASE_TAG}-${{ matrix.target }}"
           ls -lh release-out/
@@ -98,11 +106,14 @@ jobs:
         run: |
           cargo test --bin potto
           cargo test --bin potto-tailwind
+          cargo test --bin potto-plugin-vue
+          cargo test --features plugin-sass --bin potto-plugin-sass
           cargo test --no-default-features --features sqlite-bundled --bin potto-runtime
 
-      - name: Build potto.exe + potto-runtime.exe + potto-tailwind.exe
+      - name: Build potto.exe + potto-runtime.exe + official plugins
         run: |
-          cargo build --release --bin potto --bin potto-tailwind
+          cargo build --release --bin potto --bin potto-tailwind --bin potto-plugin-vue
+          cargo build --release --features plugin-sass --bin potto-plugin-sass
           cargo build --release --no-default-features --features sqlite-bundled --bin potto-runtime
 
       - name: Package Windows release archive & standalone stub
@@ -114,9 +125,14 @@ jobs:
           Copy-Item target\release\potto.exe release-out\potto.exe
           Copy-Item target\release\potto-runtime.exe release-out\potto-runtime.exe
           Copy-Item target\release\potto-tailwind.exe release-out\potto-tailwind.exe
+          Copy-Item target\release\potto-plugin-sass.exe release-out\potto-plugin-sass.exe
+          Copy-Item target\release\potto-plugin-vue.exe release-out\potto-plugin-vue.exe
           Copy-Item LICENSE, README.md release-out\
-          Compress-Archive -Path release-out\potto.exe, release-out\potto-runtime.exe, release-out\potto-tailwind.exe, release-out\LICENSE, release-out\README.md `
+          Compress-Archive -Path release-out\potto.exe, release-out\potto-runtime.exe, release-out\potto-tailwind.exe, release-out\potto-plugin-sass.exe, release-out\potto-plugin-vue.exe, release-out\LICENSE, release-out\README.md `
             -DestinationPath "release-out\potto-$($env:RELEASE_TAG)-x86_64-pc-windows-msvc.zip" -Force
+          Compress-Archive -Path release-out\potto-tailwind.exe -DestinationPath "release-out\potto-plugin-tailwind-$($env:RELEASE_TAG)-x86_64-pc-windows-msvc.zip" -Force
+          Compress-Archive -Path release-out\potto-plugin-sass.exe -DestinationPath "release-out\potto-plugin-sass-$($env:RELEASE_TAG)-x86_64-pc-windows-msvc.zip" -Force
+          Compress-Archive -Path release-out\potto-plugin-vue.exe -DestinationPath "release-out\potto-plugin-vue-$($env:RELEASE_TAG)-x86_64-pc-windows-msvc.zip" -Force
           Copy-Item target\release\potto-runtime.exe "release-out\potto-runtime-$($env:RELEASE_TAG)-x86_64-pc-windows-msvc.exe"
           Get-ChildItem release-out\
 

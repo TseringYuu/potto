@@ -3,6 +3,7 @@ pub mod init;
 pub mod mcp;
 pub mod migrate;
 pub mod patch;
+pub mod plugin;
 pub mod serve;
 pub mod verify;
 
@@ -49,6 +50,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
         "pack" => cmd_pack(rest),
         "serve" => cmd_serve(rest),
         "migrate" => cmd_migrate(rest),
+        "plugin" => cmd_plugin(rest),
         "mcp" => mcp::serve_stdio(),
         "dev" => cmd_dev(rest),
         "stop" => cmd_stop(rest),
@@ -163,7 +165,7 @@ fn cmd_verify(args: &[String]) -> Result<()> {
         (PathBuf::from("."), false, false, false);
     let (mut profile, mut fuzz_steps, mut fuzz_seed, mut screenshot, mut verdict_out) =
         (None, None, None, None, None);
-    let (mut baseline, mut max_diff_pct, mut diff_out) = (None, None, None);
+    let (mut baseline, mut max_diff_pct, mut diff_out, mut wait_ms) = (None, None, None, None);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -200,6 +202,10 @@ fn cmd_verify(args: &[String]) -> Result<()> {
                 i += 1;
                 verdict_out = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--verdict needs path"))?));
             }
+            "--wait-ms" => {
+                i += 1;
+                wait_ms = Some(args.get(i).ok_or_else(|| anyhow!("--wait-ms needs integer ms"))?.parse()?);
+            }
             "--json" => json_mode = true,
             s if s.starts_with('-') => bail!("unknown flag '{s}' for verify"),
             s if !dir_set => {
@@ -221,6 +227,7 @@ fn cmd_verify(args: &[String]) -> Result<()> {
         max_diff_pct,
         diff_out,
         verdict_out,
+        wait_ms,
     })?;
     emit(&serde_json::to_value(&verdict)?, json_mode);
     verify::bail_if_failed(&verdict)?;
@@ -240,6 +247,7 @@ fn cmd_eval(args: &[String]) -> Result<()> {
         }
     }
     let manifest = AppManifest::load_from_dir(&dir)?;
+    crate::core::tailwind_hook::ensure_compiled(&dir, &manifest)?;
     let _policy = PermissionPolicy::from_config(&dir, &manifest.permissions)?;
     let (_, sync_report) = deps::ensure_synced(&dir, &manifest, false)?;
     let cfg = TranspileConfig::from_manifest(&dir, &manifest);
@@ -468,6 +476,13 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn cmd_plugin(args: &[String]) -> Result<()> {
+    let json_mode = args.iter().any(|a| a == "--json");
+    let out = plugin::run_plugin_cmd(args)?;
+    emit(&out, json_mode);
+    Ok(())
+}
+
 fn cmd_stop(args: &[String]) -> Result<()> {
     let (dir, json_mode) = parse_dir_and_json(args)?;
     let stopped = client::send_if_running(&dir, SessionCommand::Stop)?.is_some();
@@ -477,6 +492,9 @@ fn cmd_stop(args: &[String]) -> Result<()> {
 
 fn cmd_dev(args: &[String]) -> Result<()> {
     let (dir, _) = parse_dir_and_json(args)?;
+    if let Ok(manifest) = AppManifest::load_from_dir(&dir) {
+        let _ = crate::core::tailwind_hook::ensure_compiled(&dir, &manifest);
+    }
     let sock = socket_path_for_dir(&dir);
     window::run_host(dir, Some(sock), false, true)
 }
@@ -526,6 +544,7 @@ fn print_subcommand_help(sub: &str) {
         "pack" => "USAGE: potto pack [dir] --target <macos|windows|web> [-o <dir>] [--runtime <bin>] [--sign <id>] [--verified] [--json]\nZero-compiler packaging into standalone macOS .app, Windows .exe, or static Web (use --verified to require a fresh passing potto verify verdict).",
         "serve" => "USAGE: potto serve [dir] [--port <4173>] [--host <127.0.0.1>] [--json]\nZero-Node local HTTP/1.1 static Web preview server with SPA fallback.",
         "migrate" => "USAGE: potto migrate [src-dir] [--out <dst-dir>] [--dry-run] [--no-sync] [--json]\nMigrate a Node.js + Vite + React/Preact/Vue app to zero-Node potto and emit structured todos.",
+        "plugin" => "USAGE: potto plugin <search [query] | list | install <name|path> [--save --dir <dir>] | remove <name> | run [dir]> [--json]\nDiscover, install, list, and run zero-Node companion precompiler plugins (tailwind, sass, vue, or custom).",
         "mcp" => "USAGE: potto mcp\nStart the JSON-RPC 2.0 MCP server over stdio.",
         "dev" => "USAGE: potto dev [dir]\nLaunch a visible native window with automatic file-change hot-reload.",
         "stop" => "USAGE: potto stop [dir] [--json]\nStop the background potto __host session daemon for this app directory.",
@@ -556,6 +575,7 @@ USAGE:
   potto pack     [dir] --target <macos|windows|web> [-o <dir>] [--sign <id>] [--verified] [--json]
   potto serve    [dir] [--port <4173>] [--host <127.0.0.1>] [--json]
   potto migrate  [src-dir] [--out <dst-dir>] [--dry-run] [--no-sync] [--json]
+  potto plugin   <search|list|install|remove|run> ... [--json]
   potto mcp
   potto dev      [dir]
   potto stop     [dir] [--json]",

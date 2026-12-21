@@ -121,6 +121,9 @@ pub fn ensure_synced(
             },
         ));
     }
+    // Run enabled precompile plugins (e.g. `vue`, `sass`) before AST import scanning so
+    // bare npm imports inside `.vue` `<script setup>` or `.scss` stylesheets are discovered.
+    crate::core::tailwind_hook::ensure_compiled(app_dir, manifest)?;
     let scan = scan_app_imports_excluding(app_dir, &manifest.build.raw_dirs).unwrap_or_default();
     if !force {
         if let Some(lock) = load_fresh_lock(app_dir, manifest, &scan) {
@@ -211,8 +214,18 @@ pub fn add_deps_to_manifest(app_dir: &Path, specs: &[String]) -> Result<(Vec<(St
     }
 
     fs::write(&manifest_path, toml::to_string_pretty(&doc)?)?;
-    let _ = crate::core::types_gen::ensure_sys_types(app_dir);
-    let manifest_after = AppManifest::load_for_deps(app_dir)?;
-    let (_, report) = ensure_synced(app_dir, &manifest_after, true)?;
-    Ok((added, report))
+    let sync_result = (|| -> Result<SyncReport> {
+        let _ = crate::core::types_gen::ensure_sys_types(app_dir);
+        let manifest_after = AppManifest::load_for_deps(app_dir)?;
+        let (_, report) = ensure_synced(app_dir, &manifest_after, true)?;
+        Ok(report)
+    })();
+    match sync_result {
+        Ok(report) => Ok((added, report)),
+        Err(err) => {
+            // Roll back `app.toml` cleanly so failed `potto add` never leaves broken entries behind.
+            let _ = fs::write(&manifest_path, &raw);
+            Err(err)
+        }
+    }
 }

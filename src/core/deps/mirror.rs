@@ -15,7 +15,7 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 use url::Url;
 
-const MAX_MIRROR_MODULES: usize = 2500;
+const MAX_MIRROR_MODULES: usize = 8000;
 const FETCH_CONCURRENCY: usize = 16;
 
 #[derive(Default)]
@@ -35,8 +35,25 @@ pub(super) struct RootEntry {
 }
 
 fn collect_externals(manifest: &AppManifest) -> Vec<String> {
+    // Keep global externals strictly to singleton framework/UI-context cores so esm.sh
+    // never generates mismatched `X-...` cache keys for unrelated sibling packages.
     let mut externals = Vec::new();
-    for core in ["react", "react-dom", "preact", "vue", "three", "zustand"] {
+    for core in [
+        "react",
+        "react-dom",
+        "preact",
+        "vue",
+        "@mantine/core",
+        "@mantine/hooks",
+        "@mui/material",
+        "@emotion/react",
+        "@emotion/styled",
+        "@tanstack/react-query",
+        "pinia",
+        "vue-router",
+        "jotai",
+        "three",
+    ] {
         if manifest.deps.contains_key(core) {
             externals.push(core.to_string());
         }
@@ -136,24 +153,76 @@ fn package_name_of_spec(spec: &str) -> &str {
 }
 
 fn externals_for_spec(spec: &str, all_externals: &[String]) -> Vec<String> {
-    if spec == "react" || spec.starts_with("react/") {
+    let spec_pkg = package_name_of_spec(spec);
+    if matches!(spec_pkg, "react" | "preact" | "vue") {
         return Vec::new();
     }
-    if spec == "react-dom" || spec.starts_with("react-dom/") {
+    if spec_pkg == "react-dom" {
         return all_externals
             .iter()
             .filter(|e| e.as_str() == "react")
             .cloned()
             .collect();
     }
-    if spec == "preact" || spec.starts_with("preact/") {
-        return Vec::new();
-    }
     all_externals
         .iter()
-        .filter(|e| e.as_str() != spec)
+        .filter(|e| {
+            let ek = e.as_str();
+            if ek == spec_pkg {
+                return false;
+            }
+            match ek {
+                "react" | "react-dom" | "preact" | "vue" => true,
+                "@mantine/core" | "@mantine/hooks" => spec_pkg.starts_with("@mantine/"),
+                "@mui/material" | "@emotion/react" | "@emotion/styled" => {
+                    spec_pkg.starts_with("@mui/") || spec_pkg.starts_with("@emotion/")
+                }
+                "@tanstack/react-query" => spec_pkg.starts_with("@tanstack/"),
+                "pinia" | "vue-router" => spec_pkg.contains("vue") || spec_pkg.contains("pinia"),
+                "jotai" => spec_pkg.starts_with("jotai-") || spec_pkg.starts_with("@jotai/"),
+                "three" => spec_pkg.starts_with("@react-three/") || spec_pkg.starts_with("three-"),
+                _ => false,
+            }
+        })
         .cloned()
         .collect()
+}
+
+/// Returns true when a dependency is a shared React/Vue Context or multi-package UI family core
+/// whose exports may be imported transitively by sibling packages (so pruning it to only direct
+/// user-app imports would drop internal helpers like `@mantine/core`'s `createOptionalContext`).
+fn is_shared_family_core(dep_key: &str, deps: &BTreeMap<String, String>) -> bool {
+    if matches!(
+        dep_key,
+        "react"
+            | "react-dom"
+            | "preact"
+            | "vue"
+            | "@mantine/core"
+            | "@mantine/hooks"
+            | "@mui/material"
+            | "@emotion/react"
+            | "@emotion/styled"
+            | "@douyinfe/semi-ui"
+            | "antd"
+            | "naive-ui"
+            | "@radix-ui/themes"
+            | "@tanstack/react-query"
+            | "pinia"
+            | "vue-router"
+            | "jotai"
+            | "zustand"
+    ) {
+        return true;
+    }
+    if let Some(scope) = dep_key.split('/').next().filter(|s| s.starts_with('@')) {
+        let prefix = format!("{scope}/");
+        let same_scope_count = deps.keys().filter(|k| k.starts_with(&prefix)).count();
+        if same_scope_count > 1 && (dep_key.ends_with("/core") || dep_key.ends_with("/shared")) {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn build_on_demand_roots(manifest: &AppManifest, scan: &AppImportScan) -> Vec<RootEntry> {
@@ -199,10 +268,15 @@ pub(super) fn build_on_demand_roots(manifest: &AppManifest, scan: &AppImportScan
 
     for (dep_key, ver) in &manifest.deps {
         let matched = used_by_dep.get(dep_key.as_str());
+        let protect_barrel = is_shared_family_core(dep_key, &manifest.deps);
         if let Some(specs) = matched {
             for &spec in specs {
                 let usage = &scan.imports[spec];
-                let wanted = if !usage.needs_full && !usage.is_css && !usage.named.is_empty() {
+                let wanted = if !protect_barrel
+                    && !usage.needs_full
+                    && !usage.is_css
+                    && !usage.named.is_empty()
+                {
                     Some(usage.named.clone())
                 } else {
                     None
@@ -299,7 +373,31 @@ pub(super) async fn mirror_all(
             continue;
         }
         if raw_modules.len() + batch.len() > MAX_MIRROR_MODULES {
-            bail!("dependency graph exceeded {MAX_MIRROR_MODULES} mirrored modules");
+            let mut pkg_counts: HashMap<String, usize> = HashMap::new();
+            for (fu, _, _) in raw_modules.values() {
+                let seg = fu.path().trim_start_matches('/');
+                let pkg = if seg.starts_with('@') {
+                    let mut p = seg.splitn(3, '/');
+                    match (p.next(), p.next()) {
+                        (Some(s), Some(n)) => format!("{s}/{}", n.split('@').next().unwrap_or(n)),
+                        _ => seg.to_string(),
+                    }
+                } else {
+                    seg.split('/').next().unwrap_or(seg).split('@').next().unwrap_or(seg).to_string()
+                };
+                *pkg_counts.entry(pkg).or_default() += 1;
+            }
+            let mut top: Vec<(String, usize)> = pkg_counts.into_iter().collect();
+            top.sort_by_key(|a| std::cmp::Reverse(a.1));
+            let breakdown: Vec<String> = top
+                .into_iter()
+                .take(5)
+                .map(|(p, c)| format!("{p} ({c})"))
+                .collect();
+            bail!(
+                "dependency graph exceeded {MAX_MIRROR_MODULES} mirrored modules (heaviest packages: {}). Consider subpath imports or removing large barrel packages.",
+                breakdown.join(", ")
+            );
         }
 
         let mut join_set = JoinSet::new();
@@ -454,7 +552,9 @@ pub(super) async fn mirror_all(
             } else if is_css_content(&local_name, &content_type) {
                 if let Ok(css) = std::str::from_utf8(&bytes) {
                     for (_, _, raw_ref) in extract_css_asset_spans(css) {
-                        if let Some(child_url) = resolve_css_remote_url(&final_url, &raw_ref) {
+                        if let Some(child_url) =
+                            resolve_css_remote_url(&final_url, &raw_ref, &registry, &manifest.deps)
+                        {
                             if !url_to_local.contains_key(&child_url) && enqueued.insert(child_url.clone()) {
                                 queue.push_back(child_url);
                             }
@@ -482,7 +582,8 @@ pub(super) async fn mirror_all(
         }
         let final_bytes = if is_css_content(&local_name, &content_type) {
             if let Ok(css) = std::str::from_utf8(&bytes) {
-                rewrite_css_assets(css, &final_url, &url_to_local).into_bytes()
+                rewrite_css_assets(css, &final_url, &url_to_local, &registry, &manifest.deps)
+                    .into_bytes()
             } else {
                 bytes
             }
@@ -891,13 +992,28 @@ fn resolve_remote_spec(base: &Url, spec: &str) -> Option<String> {
     }
 }
 
-fn resolve_css_remote_url(base: &Url, raw_ref: &str) -> Option<String> {
+fn resolve_css_remote_url(
+    base: &Url,
+    raw_ref: &str,
+    registry: &str,
+    deps: &BTreeMap<String, String>,
+) -> Option<String> {
     if raw_ref.starts_with("http://") || raw_ref.starts_with("https://") {
         let parsed = Url::parse(raw_ref).ok()?;
         if parsed.host_str() == base.host_str() {
             return Some(parsed.to_string());
         }
         return None;
+    }
+    // Resolve bare npm CSS `@import "@usememos/ui/styles.css"` against the registry root,
+    // NEVER as a relative path under `dist/` (which produced `dist/@usememos/ui/styles.css` 404).
+    if is_bare_specifier(raw_ref) {
+        if let Some((_, ver)) = match_dep_for_specifier(raw_ref, deps) {
+            return Some(build_raw_asset_url(registry, raw_ref, ver));
+        }
+        if raw_ref.starts_with('@') && raw_ref.to_ascii_lowercase().ends_with(".css") {
+            return Some(format!("{registry}/{raw_ref}"));
+        }
     }
     base.join(raw_ref).ok().map(|u| u.to_string())
 }
@@ -928,10 +1044,16 @@ fn rewrite_js_specifiers(source: &str, base: &Url, map: &HashMap<String, String>
     out
 }
 
-fn rewrite_css_assets(css: &str, base: &Url, map: &HashMap<String, String>) -> String {
+fn rewrite_css_assets(
+    css: &str,
+    base: &Url,
+    map: &HashMap<String, String>,
+    registry: &str,
+    deps: &BTreeMap<String, String>,
+) -> String {
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     for (start, end, raw_ref) in extract_css_asset_spans(css) {
-        if let Some(abs_url) = resolve_css_remote_url(base, &raw_ref) {
+        if let Some(abs_url) = resolve_css_remote_url(base, &raw_ref, registry, deps) {
             if let Some(local) = map.get(&abs_url) {
                 if end > start && end <= css.len() {
                     edits.push((start, end, format!("/__pkg__/{local}")));
@@ -1107,8 +1229,25 @@ export * from "/react-dom@19.0.0/es2022/client.mjs";
             "https://esm.sh/katex@0.16.21/dist/fonts/KaTeX_Main.woff2".into(),
             "abc-KaTeX_Main.woff2".into(),
         );
-        let out = rewrite_css_assets(css, &base, &map);
+        let out = rewrite_css_assets(css, &base, &map, "https://esm.sh", &BTreeMap::new());
         assert!(out.contains("url(/__pkg__/abc-KaTeX_Main.woff2)"));
+
+        // Verify bare scoped CSS `@import "@usememos/ui/styles.css"` resolves to registry root, NOT `dist/@usememos/...`
+        let base_ui = Url::parse("https://esm.sh/@usememos/ui@26.12.2/dist/tailwind.css").unwrap();
+        let mut deps = BTreeMap::new();
+        deps.insert("@usememos/ui".into(), "26.12.2".into());
+        assert_eq!(
+            resolve_css_remote_url(&base_ui, "@usememos/ui/styles.css", "https://esm.sh", &deps),
+            Some("https://esm.sh/@usememos/ui@26.12.2/styles.css".into())
+        );
+
+        // Verify @mantine/code-highlight externalizes @mantine/core so MantineProvider stays singleton
+        let ext = externals_for_spec(
+            "@mantine/code-highlight",
+            &["react".into(), "react-dom".into(), "@mantine/core".into()],
+        );
+        assert!(ext.contains(&"@mantine/core".to_string()));
+        assert!(!externals_for_spec("lodash-es", &["react".into(), "@mantine/core".into()]).contains(&"@mantine/core".to_string()));
     }
 
     #[test]

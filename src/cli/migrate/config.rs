@@ -9,6 +9,7 @@ use std::path::Path;
 pub(super) fn classify_package_deps(
     pkg: &Value,
     lock_versions: &BTreeMap<String, String>,
+    catalog_versions: &BTreeMap<String, String>,
 ) -> (BTreeMap<String, String>, Vec<String>, Vec<MigrateTodo>) {
     let mut deps_map = BTreeMap::new();
     let mut dropped = Vec::new();
@@ -30,7 +31,38 @@ pub(super) fn classify_package_deps(
             }
             check_special_package(name, &mut todos);
             let raw_ver = ver_val.as_str().unwrap_or("latest");
-            match normalize_semver(raw_ver) {
+            let trimmed_raw = raw_ver.trim();
+            if trimmed_raw.starts_with("workspace:") {
+                dropped.push(name.clone());
+                todos.push(MigrateTodo {
+                    severity: "error",
+                    kind: "WORKSPACE_DEP",
+                    file: "package.json".into(),
+                    line: 1,
+                    message: format!("Skipped monorepo workspace dependency `{name}` (`{raw_ver}`); cannot be fetched from npm."),
+                    hint: "Copy the sibling workspace package source into your app directory and rewrite imports to relative paths according to its `package.json` `exports`.".into(),
+                });
+                continue;
+            }
+            let effective_raw = if trimmed_raw == "catalog:" || trimmed_raw.starts_with("catalog:") {
+                if let Some(cat_ver) = catalog_versions.get(name) {
+                    cat_ver.as_str()
+                } else {
+                    dropped.push(name.clone());
+                    todos.push(MigrateTodo {
+                        severity: "warn",
+                        kind: "PNPM_CATALOG_DEP",
+                        file: "package.json".into(),
+                        line: 1,
+                        message: format!("Could not resolve pnpm `catalog:` version for `{name}`."),
+                        hint: "Check `pnpm-workspace.yaml` and add the exact version via `potto add <pkg>@<ver>`.".into(),
+                    });
+                    continue;
+                }
+            } else {
+                raw_ver
+            };
+            match normalize_semver(effective_raw) {
                 Some(norm) => {
                     let chosen = lock_versions
                         .get(name)
@@ -56,6 +88,44 @@ pub(super) fn classify_package_deps(
     dropped.sort();
     dropped.dedup();
     (deps_map, dropped, todos)
+}
+
+/// Reads `catalog:` entries from `pnpm-workspace.yaml` (in `src_dir` or up to 2 parent directories).
+pub(super) fn read_pnpm_workspace_catalog(src_dir: &Path) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let mut cur = Some(src_dir);
+    for _ in 0..3 {
+        let Some(dir) = cur else { break };
+        let p = dir.join("pnpm-workspace.yaml");
+        if let Ok(raw) = fs::read_to_string(&p) {
+            let mut in_catalog = false;
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let indent = line.len() - line.trim_start().len();
+                if indent == 0 {
+                    in_catalog = trimmed == "catalog:" || trimmed.starts_with("catalog:");
+                    continue;
+                }
+                if in_catalog {
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        let key = k.trim().trim_matches(['"', '\'']);
+                        let val = v.trim().trim_matches(['"', '\'']);
+                        if !key.is_empty() && !val.is_empty() {
+                            map.insert(key.to_string(), val.to_string());
+                        }
+                    }
+                }
+            }
+            if !map.is_empty() {
+                break;
+            }
+        }
+        cur = dir.parent();
+    }
+    map
 }
 
 /// Rescues `devDependencies` (e.g. `@faker-js/faker` or Electron-Vite UI deps) and transitive
@@ -188,10 +258,20 @@ fn is_build_or_dev_only_pkg(name: &str) -> bool {
             | "playwright"
             | "@vercel/analytics"
             | "@vercel/speed-insights"
+            | "html-webpack-plugin"
+            | "terser-webpack-plugin"
+            | "@sentry/vite-plugin"
+            | "@sentry/webpack-plugin"
+            | "vite-plus"
+            | "next-seo"
+            | "next-sitemap"
     ) || name.starts_with("@vitejs/")
         || name.starts_with("@types/")
         || name.starts_with("@eslint/")
         || name.starts_with("eslint-")
+        || name.starts_with("@next/")
+        || name.starts_with("nextjs-")
+        || name.starts_with("webpack-")
         || name.starts_with("@tailwindcss/")
         || name.starts_with("@testing-library/")
         || name.starts_with("@babel/")
@@ -201,7 +281,6 @@ fn is_build_or_dev_only_pkg(name: &str) -> bool {
         || name.starts_with("unocss-")
         || name.starts_with("unplugin-")
         || name.starts_with("vite-plugin-")
-        || name.ends_with("-devtools")
         || name == "@tanstack/router-plugin"
 }
 
@@ -230,6 +309,9 @@ fn is_incompatible_node_pkg(name: &str) -> bool {
             | "i18next-fs-backend"
             | "string-to-stream"
             | "node-fetch"
+            | "@sentry/node"
+            | "@libsql/client"
+            | "auto-launch"
     ) || name.starts_with("@tauri-apps/")
         || name.starts_with("tauri-plugin-")
         || name.starts_with("@electron/")
@@ -324,8 +406,10 @@ fn check_special_package(name: &str, todos: &mut Vec<MigrateTodo>) {
 
 fn normalize_semver(raw: &str) -> Option<String> {
     let s = raw.trim();
-    // Reject non-registry protocols (github:, git+https:, file:, link:, http:) cleanly
-    if s.starts_with("github:")
+    // Reject non-registry protocols (workspace:, catalog:, github:, git+https:, file:, link:, http:) cleanly
+    if s.starts_with("workspace:")
+        || s.starts_with("catalog:")
+        || s.starts_with("github:")
         || s.starts_with("git+")
         || s.starts_with("git://")
         || s.starts_with("http://")
@@ -353,7 +437,7 @@ fn normalize_semver(raw: &str) -> Option<String> {
         }
         return None;
     }
-    if s.is_empty() || s == "*" || s.eq_ignore_ascii_case("latest") || s.starts_with("workspace:") {
+    if s.is_empty() || s == "*" || s.eq_ignore_ascii_case("latest") {
         return Some("latest".into());
     }
     let cleaned = s.trim_start_matches(['^', '~', '>', '<', '=', ' ']);
@@ -439,7 +523,7 @@ pub(super) fn read_vite_env_files(src_dir: &Path) -> BTreeMap<String, String> {
                 }
                 if let Some((k, v)) = trimmed.split_once('=') {
                     let key = k.trim();
-                    if key.starts_with("VITE_") {
+                    if key.starts_with("VITE_") || key.starts_with("NEXT_PUBLIC_") {
                         vars.insert(key.to_string(), unquote_env_value(v.trim()));
                     }
                 }

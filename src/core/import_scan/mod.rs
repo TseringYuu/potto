@@ -75,7 +75,12 @@ fn walk_dir(root: &Path, dir: &Path, raw_dirs: &[String], scan: &mut AppImportSc
             }
             walk_dir(root, &path, raw_dirs, scan)?;
         } else if path.is_file() {
-            if is_excluded_rel(root, &path, raw_dirs) {
+            if is_excluded_rel(root, &path, raw_dirs)
+                || name_str.contains(".test.")
+                || name_str.contains(".spec.")
+                || name_str.contains(".stories.")
+                || name_str.ends_with(".d.ts")
+            {
                 continue;
             }
             let ext = path
@@ -296,6 +301,8 @@ pub fn match_dep_for_specifier<'a>(
 
 pub fn is_bare_specifier(spec: &str) -> bool {
     !spec.is_empty()
+        && spec != "."
+        && spec != ".."
         && !spec.starts_with("./")
         && !spec.starts_with("../")
         && !spec.starts_with('/')

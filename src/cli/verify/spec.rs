@@ -69,6 +69,8 @@ pub struct VerifySection {
     #[serde(default)]
     pub max_diff_pct: Option<f64>,
     #[serde(default)]
+    pub wait_ms: Option<u64>,
+    #[serde(default)]
     pub allow: Vec<AllowRule>,
 }
 

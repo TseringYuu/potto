@@ -49,6 +49,49 @@ pub struct AppManifest {
     pub permissions: PermissionsConfig,
     #[serde(default)]
     pub verify: VerifyManifestConfig,
+    /// Optional companion plugins declared under `[plugins]` (dev-cli only; 0 bytes in potto-runtime).
+    /// Example: `tailwind = "^0.6"`, `sass = true`, or `vue = { version = "^0.6" }`.
+    #[cfg(feature = "dev-cli")]
+    #[serde(default)]
+    pub plugins: BTreeMap<String, PluginEntry>,
+}
+
+#[cfg(feature = "dev-cli")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum PluginEntry {
+    Version(String),
+    Enabled(bool),
+    Detailed(PluginDetailedConfig),
+}
+
+#[cfg(feature = "dev-cli")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PluginDetailedConfig {
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(flatten)]
+    pub config: BTreeMap<String, toml::Value>,
+}
+
+#[cfg(feature = "dev-cli")]
+impl PluginEntry {
+    pub fn is_enabled(&self) -> bool {
+        match self {
+            PluginEntry::Version(v) => !v.trim().is_empty(),
+            PluginEntry::Enabled(b) => *b,
+            PluginEntry::Detailed(d) => d.enabled,
+        }
+    }
+
+    pub fn config_json(&self) -> serde_json::Value {
+        match self {
+            PluginEntry::Detailed(d) => serde_json::to_value(&d.config).unwrap_or_else(|_| serde_json::json!({})),
+            _ => serde_json::json!({}),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

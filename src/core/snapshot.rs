@@ -6,7 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 const SNAPSHOT_DIR: &str = ".potto/snapshots";
-const MAX_SNAPSHOTS: usize = 10;
+const BLOB_DIR: &str = "_blobs";
+const MAX_SNAPSHOTS: usize = 5;
 use crate::core::IGNORED_DIRS;
 
 #[derive(Debug, Error)]
@@ -47,11 +48,15 @@ impl SnapshotStore {
         rel_files.sort();
 
         let mut hasher = Sha256::new();
+        let mut file_blobs: Vec<(String, String, Vec<u8>)> = Vec::with_capacity(rel_files.len());
         for rel in &rel_files {
+            let bytes = fs::read(self.app_dir.join(rel))?;
+            let blob_hash = hex::encode(Sha256::digest(&bytes));
             hasher.update(rel.as_bytes());
             hasher.update(b"\0");
-            hasher.update(fs::read(self.app_dir.join(rel))?);
+            hasher.update(blob_hash.as_bytes());
             hasher.update(b"\0");
+            file_blobs.push((rel.clone(), blob_hash, bytes));
         }
         let digest = hex::encode(hasher.finalize());
 
@@ -72,14 +77,24 @@ impl SnapshotStore {
         let id = format!("snap_{next_num:04}");
         let snap_dir = self.store_dir.join(&id);
         let files_dir = snap_dir.join("files");
+        let blobs_dir = self.store_dir.join(BLOB_DIR);
         fs::create_dir_all(&files_dir)?;
+        fs::create_dir_all(&blobs_dir)?;
 
-        for rel in &rel_files {
-            let dst = files_dir.join(rel);
+        // Content-addressed hard-link dedup: unchanged large assets (fonts, images) share one inode
+        // in `_blobs/` across snapshots instead of duplicating 50-250 MB on disk.
+        for (rel, blob_hash, bytes) in file_blobs {
+            let blob_path = blobs_dir.join(&blob_hash);
+            if !blob_path.is_file() {
+                fs::write(&blob_path, &bytes)?;
+            }
+            let dst = files_dir.join(&rel);
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(self.app_dir.join(rel), dst)?;
+            if fs::hard_link(&blob_path, &dst).is_err() {
+                fs::copy(&blob_path, &dst)?;
+            }
         }
 
         let created_ms = SystemTime::now()
@@ -160,6 +175,21 @@ impl SnapshotStore {
         let to_remove = all.len() - MAX_SNAPSHOTS;
         for meta in all.into_iter().take(to_remove) {
             let _ = fs::remove_dir_all(self.store_dir.join(meta.id));
+        }
+        // Garbage-collect unreferenced blobs (Unix nlink <= 1 means no remaining snapshot references it).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let blobs_dir = self.store_dir.join(BLOB_DIR);
+            if let Ok(rd) = fs::read_dir(&blobs_dir) {
+                for entry in rd.flatten() {
+                    if let Ok(md) = entry.metadata() {
+                        if md.is_file() && md.nlink() <= 1 {
+                            let _ = fs::remove_file(entry.path());
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }

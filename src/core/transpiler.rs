@@ -103,12 +103,14 @@ pub fn transpile_source(
         source.to_string()
     };
 
-    let with_css = rewrite_css_imports(rel_path, &js_code);
-    if let Some(ref app_dir) = cfg.app_dir {
-        Ok(rewrite_extensionless_relative_imports(app_dir, rel_path, &with_css))
+    // Rewrite side-effect `.scss`/`.sass` imports when a precompiled sibling `.css` exists,
+    // THEN rewrite extensionless / `.vue` relative imports, THEN rewrite `.css` side-effect imports.
+    let after_rel = if let Some(ref app_dir) = cfg.app_dir {
+        rewrite_extensionless_relative_imports(app_dir, rel_path, &js_code)
     } else {
-        Ok(with_css)
-    }
+        js_code
+    };
+    Ok(rewrite_css_imports(rel_path, &after_rel))
 }
 
 /// Resolves extensionless relative TS/TSX/JS/JSX imports (`import App from "./App"`,
@@ -121,7 +123,7 @@ fn rewrite_extensionless_relative_imports(app_dir: &Path, importer_rel: &Path, j
     }
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     for (start, end, spec) in spans {
-        if !(spec.starts_with("./") || spec.starts_with("../")) {
+        if !(spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../")) {
             continue;
         }
         if let Some(resolved_spec) = resolve_relative_spec_on_disk(app_dir, importer_rel, &spec) {
@@ -142,23 +144,55 @@ fn rewrite_extensionless_relative_imports(app_dir: &Path, importer_rel: &Path, j
 }
 
 fn resolve_relative_spec_on_disk(app_dir: &Path, importer_rel: &Path, spec: &str) -> Option<String> {
-    let (clean_spec, suffix_qs) = match spec.find(['?', '#']) {
+    let (raw_clean, suffix_qs) = match spec.find(['?', '#']) {
         Some(idx) => (&spec[..idx], &spec[idx..]),
         None => (spec, ""),
     };
+    // Collapse consecutive slashes (`../..//shortcut` -> `../../shortcut`) so browsers
+    // never mis-resolve empty path segments per RFC 3986.
+    let collapsed_owned = collapse_consecutive_slashes(raw_clean);
+    let clean_spec = collapsed_owned.as_str();
+    let slashes_changed = clean_spec != raw_clean;
+
     let base_dir = importer_rel.parent().unwrap_or_else(|| Path::new(""));
     let norm = normalize_rel_path(&base_dir.join(clean_spec))?;
-    if app_dir.join(&norm).is_file() {
-        return None;
-    }
+    // Support plugin-precompiled `.vue` -> `.vue.ts` (from `potto-plugin-vue`)
+    // and `.scss`/`.sass` -> `.css` (from `potto-plugin-sass`) seamlessly!
     let lower = clean_spec.to_ascii_lowercase();
+    if lower.ends_with(".vue") {
+        let compiled_cand = format!("{norm}.ts");
+        if app_dir.join(&compiled_cand).is_file() {
+            return Some(format!("{clean_spec}.ts{suffix_qs}"));
+        }
+    }
+    for sass_ext in [".scss", ".sass"] {
+        if lower.ends_with(sass_ext) {
+            let norm_stem = &norm[..norm.len().saturating_sub(sass_ext.len())];
+            let css_cand = format!("{norm_stem}.css");
+            if app_dir.join(&css_cand).is_file() {
+                let spec_stem = &clean_spec[..clean_spec.len() - sass_ext.len()];
+                return Some(format!("{spec_stem}.css{suffix_qs}"));
+            }
+        }
+    }
+    if !norm.is_empty() && app_dir.join(&norm).is_file() {
+        return if slashes_changed {
+            Some(format!("{clean_spec}{suffix_qs}"))
+        } else {
+            None
+        };
+    }
     // Never double-append `.ts` onto an already-explicit TS module path (e.g. `foo.json.ts`).
     if lower.ends_with(".ts")
         || lower.ends_with(".tsx")
         || lower.ends_with(".mts")
         || lower.ends_with(".cts")
     {
-        return None;
+        return if slashes_changed {
+            Some(format!("{clean_spec}{suffix_qs}"))
+        } else {
+            None
+        };
     }
     // Support TypeScript NodeNext `.js`/`.mjs`/`.jsx` specifiers resolving to `.ts`/`.tsx`/`.mts` on disk.
     for (js_ext, ts_cands) in [
@@ -174,25 +208,59 @@ fn resolve_relative_spec_on_disk(app_dir: &Path, importer_rel: &Path, spec: &str
                     return Some(format!("{stem}{ts_ext}{suffix_qs}"));
                 }
             }
-            return None;
+            return if slashes_changed {
+                Some(format!("{clean_spec}{suffix_qs}"))
+            } else {
+                None
+            };
         }
     }
     const EXTS: &[&str] = &[".tsx", ".ts", ".jsx", ".js", ".mts", ".mjs"];
-    for ext in EXTS {
-        let cand = format!("{norm}{ext}");
-        if app_dir.join(&cand).is_file() {
-            return Some(format!("{clean_spec}{ext}{suffix_qs}"));
+    if clean_spec != "." && clean_spec != ".." {
+        for ext in EXTS {
+            let cand = format!("{norm}{ext}");
+            if app_dir.join(&cand).is_file() {
+                return Some(format!("{clean_spec}{ext}{suffix_qs}"));
+            }
         }
     }
     let trimmed = clean_spec.trim_end_matches('/');
     let norm_trimmed = norm.trim_end_matches('/');
     for ext in EXTS {
-        let cand = format!("{norm_trimmed}/index{ext}");
+        let cand = if norm_trimmed.is_empty() {
+            format!("index{ext}")
+        } else {
+            format!("{norm_trimmed}/index{ext}")
+        };
         if app_dir.join(&cand).is_file() {
             return Some(format!("{trimmed}/index{ext}{suffix_qs}"));
         }
     }
-    None
+    if slashes_changed {
+        Some(format!("{clean_spec}{suffix_qs}"))
+    } else {
+        None
+    }
+}
+
+fn collapse_consecutive_slashes(s: &str) -> String {
+    if !s.contains("//") {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut prev_slash = false;
+    for ch in s.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push(ch);
+            }
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn normalize_rel_path(path: &Path) -> Option<String> {
@@ -491,6 +559,35 @@ console.log(u, missing);
         assert!(js.contains("\"./util.ts\""), "expected .js -> .ts rewrite, got: {js}");
         assert!(js.contains("\"./missing.json.ts\""), "must not become .json.ts.ts, got: {js}");
         assert!(!js.contains(".ts.ts"), "got: {js}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_bare_dot_directory_import_and_collapses_double_slashes() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("potto-dot-slash-{nanos}"));
+        fs::create_dir_all(dir.join("src/a/b")).unwrap();
+        fs::write(dir.join("src/shortcut.ts"), "export const key = 'K';\n").unwrap();
+        fs::write(dir.join("src/a/index.ts"), "export const parentVal = 2;\n").unwrap();
+        fs::write(dir.join("src/a/b/index.ts"), "export const selfVal = 1;\n").unwrap();
+        let main_src = r#"
+import { selfVal } from ".";
+import { parentVal } from "..";
+import { key } from "../..//shortcut";
+console.log(selfVal, parentVal, key);
+"#;
+        let cfg = TranspileConfig {
+            app_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let js = transpile_source(Path::new("src/a/b/widget.ts"), main_src, &cfg).unwrap();
+        assert!(js.contains("\"./index.ts\""), "bare '.' should resolve to ./index.ts: {js}");
+        assert!(js.contains("\"../index.ts\""), "bare '..' should resolve to ../index.ts: {js}");
+        assert!(js.contains("\"../../shortcut.ts\""), "double slash should collapse: {js}");
+        assert!(!js.contains("//shortcut"), "got: {js}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

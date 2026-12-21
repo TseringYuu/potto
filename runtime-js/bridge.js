@@ -211,6 +211,7 @@
       kind: "ConsoleError",
       message: args.map((a) => {
         if (typeof a === "string") return a;
+        if (a instanceof Error) return a.stack ? `${a.name}: ${a.message} (${a.stack.split("\n")[0]})` : `${a.name}: ${a.message}`;
         try { return JSON.stringify(a); } catch { return String(a); }
       }).join(" "),
       file: "",

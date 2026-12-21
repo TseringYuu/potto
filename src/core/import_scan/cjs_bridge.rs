@@ -2,8 +2,9 @@ use super::export_name_str;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingPattern, Declaration, ExportDefaultDeclarationKind, Expression,
-    ImportDeclarationSpecifier, LogicalOperator, Statement,
+    ImportDeclarationSpecifier, LogicalOperator, Statement, StaticMemberExpression,
 };
+use oxc_ast_visit::Visit;
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -35,6 +36,7 @@ pub fn patch_missing_cjs_named_exports(
         let parsed = Parser::new(&allocator, src, SourceType::mjs()).parse();
         let mut me = ModExports::default();
         let mut default_ns_map: HashMap<String, String> = HashMap::new();
+        let mut imported_ns_targets: HashMap<String, String> = HashMap::new();
 
         for stmt in &parsed.program.body {
             match stmt {
@@ -51,14 +53,21 @@ pub fn patch_missing_cjs_named_exports(
                     if let Some(target) = decl.source.value.as_str().strip_prefix("/__pkg__/") {
                         if let Some(specs) = &decl.specifiers {
                             for s in specs {
-                                if let ImportDeclarationSpecifier::ImportSpecifier(named) = s {
-                                    let imp = export_name_str(&named.imported);
-                                    if imp != "default" {
-                                        demanded
-                                            .entry(target.to_string())
-                                            .or_default()
-                                            .insert(imp);
+                                match s {
+                                    ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                                        let imp = export_name_str(&named.imported);
+                                        if imp != "default" {
+                                            demanded
+                                                .entry(target.to_string())
+                                                .or_default()
+                                                .insert(imp);
+                                        }
                                     }
+                                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
+                                        imported_ns_targets
+                                            .insert(ns.local.name.to_string(), target.to_string());
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -102,6 +111,13 @@ pub fn patch_missing_cjs_named_exports(
                 }
                 _ => {}
             }
+        }
+        if !imported_ns_targets.is_empty() {
+            let mut ns_visitor = NsMemberCollector {
+                ns_targets: &imported_ns_targets,
+                demanded: &mut demanded,
+            };
+            ns_visitor.visit_program(&parsed.program);
         }
         if let Some(ref local_def) = me.default_local_ident {
             if let Some(ns) = default_ns_map.get(local_def) {
@@ -237,6 +253,28 @@ pub fn patch_missing_cjs_named_exports(
     patched_count
 }
 
+struct NsMemberCollector<'a> {
+    ns_targets: &'a HashMap<String, String>,
+    demanded: &'a mut HashMap<String, BTreeSet<String>>,
+}
+
+impl<'a, 'b> Visit<'b> for NsMemberCollector<'a> {
+    fn visit_static_member_expression(&mut self, expr: &StaticMemberExpression<'b>) {
+        if let Expression::Identifier(id) = expr.object.without_parentheses() {
+            if let Some(target) = self.ns_targets.get(id.name.as_str()) {
+                let prop = expr.property.name.as_str();
+                if prop != "default" && prop != "__esModule" && prop != "then" {
+                    self.demanded
+                        .entry(target.clone())
+                        .or_default()
+                        .insert(prop.to_string());
+                }
+            }
+        }
+        oxc_ast_visit::walk::walk_static_member_expression(self, expr);
+    }
+}
+
 fn extract_cjs_default_ns(init: Option<&Expression<'_>>) -> Option<String> {
     let expr = init?.without_parentheses();
     if let Expression::LogicalExpression(log) = expr {
@@ -354,5 +392,23 @@ mod tests {
         assert_eq!(patched, 2);
         assert!(mods["crypto-js.mjs"].contains("export { __potto_cjs_exp_MD5 as MD5 };"));
         assert!(mods["crypto-js.mjs"].contains("export { __potto_cjs_exp_SHA256 as SHA256 };"));
+    }
+
+    #[test]
+    fn bridges_namespace_import_member_accesses_on_cjs_modules() {
+        let mut mods = HashMap::new();
+        mods.insert(
+            "mcp-auth.mjs".into(),
+            "import * as t from \"/__pkg__/zod-v4.mjs\";\nexport const s = t.lazy(() => t.union([t.string()]));\n".into(),
+        );
+        mods.insert(
+            "zod-v4.mjs".into(),
+            "const Z = { lazy: () => {}, union: () => {}, string: () => {} };\nexport default Z;\n".into(),
+        );
+        let patched = patch_missing_cjs_named_exports(&mut mods, &HashMap::new());
+        assert_eq!(patched, 3);
+        assert!(mods["zod-v4.mjs"].contains("export { __potto_cjs_exp_lazy as lazy };"));
+        assert!(mods["zod-v4.mjs"].contains("export { __potto_cjs_exp_union as union };"));
+        assert!(mods["zod-v4.mjs"].contains("export { __potto_cjs_exp_string as string };"));
     }
 }

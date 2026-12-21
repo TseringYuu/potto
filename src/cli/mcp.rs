@@ -87,6 +87,7 @@ fn call_tool(name: &str, args: &Value) -> Value {
         "potto_events" => tool_events(args),
         "potto_pack" => tool_pack(args),
         "potto_migrate" => tool_migrate(args),
+        "potto_plugin" => tool_plugin(args),
         _ => Err(anyhow::anyhow!("unknown tool '{name}'")),
     };
     match outcome {
@@ -136,6 +137,7 @@ fn tool_sync(args: &Value) -> Result<Value> {
 fn tool_check(args: &Value) -> Result<Value> {
     let dir = dir_arg(args);
     let m = AppManifest::load_from_dir(&dir)?;
+    crate::core::tailwind_hook::ensure_compiled(&dir, &m)?;
     let _p = PermissionPolicy::from_config(&dir, &m.permissions)?;
     let cfg = TranspileConfig::from_manifest(&dir, &m);
     let diagnostics = transpiler::check_app_scripts(&dir, &cfg)?;
@@ -154,6 +156,7 @@ fn tool_verify(args: &Value) -> Result<Value> {
         max_diff_pct: args.get("max_diff_pct").and_then(Value::as_f64),
         diff_out: args.get("diff_out").and_then(Value::as_str).map(PathBuf::from),
         verdict_out: args.get("verdict").and_then(Value::as_str).map(PathBuf::from),
+        wait_ms: args.get("wait_ms").and_then(Value::as_u64),
     })?;
     Ok(serde_json::to_value(verdict)?)
 }
@@ -162,6 +165,7 @@ fn tool_eval(args: &Value) -> Result<Value> {
     let dir = dir_arg(args);
     let headless = args.get("headless").and_then(Value::as_bool).unwrap_or(true);
     let m = AppManifest::load_from_dir(&dir)?;
+    crate::core::tailwind_hook::ensure_compiled(&dir, &m)?;
     let _p = PermissionPolicy::from_config(&dir, &m.permissions)?;
     let (_, sync_report) = deps::ensure_synced(&dir, &m, false)?;
     let cfg = TranspileConfig::from_manifest(&dir, &m);
@@ -293,6 +297,36 @@ fn tool_migrate(args: &Value) -> Result<Value> {
     })
 }
 
+fn tool_plugin(args: &Value) -> Result<Value> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("list");
+    let mut cli_args = vec![action.to_string()];
+    if let Some(q) = args.get("query").and_then(Value::as_str) {
+        if !q.is_empty() {
+            cli_args.push(q.to_string());
+        }
+    }
+    if let Some(name) = args.get("name").and_then(Value::as_str) {
+        if !name.is_empty() {
+            cli_args.push(name.to_string());
+        }
+    }
+    if let Some(dir) = args.get("dir").and_then(Value::as_str) {
+        if action == "install" {
+            cli_args.push("--dir".into());
+            cli_args.push(dir.to_string());
+        } else if action == "run" {
+            cli_args.push(dir.to_string());
+        }
+    }
+    if args.get("save").and_then(Value::as_bool).unwrap_or(false) && action == "install" {
+        cli_args.push("--save".into());
+    }
+    crate::cli::plugin::run_plugin_cmd(&cli_args)
+}
+
 fn text_result(val: &Value, is_error: bool) -> Value {
     json!({
         "content": [{ "type": "text", "text": serde_json::to_string_pretty(val).unwrap_or_default() }],
@@ -306,7 +340,7 @@ fn tool_definitions() -> Value {
         { "name": "potto_add", "description": "Add npm ESM packages to app.toml [deps] and mirror them offline to .potto/pkg + potto.lock (zero Node.js).", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "packages": { "type": "array", "items": { "type": "string" } } }, "required": ["packages"] } },
         { "name": "potto_sync", "description": "Sync app.toml [deps] into offline .potto/pkg + potto.lock.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "force": { "type": "boolean" } } } },
         { "name": "potto_check", "description": "Validate app.toml schema, permissions, and JS/JSX/TS/TSX syntax.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" } } } },
-        { "name": "potto_verify", "description": "Run contract-first static + headless runtime verification (profiles: migrated|standard|strict), perf probes, optional visual diff against a baseline PNG, behavioral [[contract]] assertions, and emit a source-bound .potto/verdict.json receipt.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "profile": { "type": "string", "enum": ["migrated", "standard", "strict"] }, "static_only": { "type": "boolean" }, "fuzz": { "type": "integer" }, "seed": { "type": "integer" }, "screenshot": { "type": "string" }, "baseline": { "type": "string" }, "max_diff_pct": { "type": "number" }, "diff_out": { "type": "string" }, "verdict": { "type": "string" } } } },
+        { "name": "potto_verify", "description": "Run contract-first static + headless runtime verification (profiles: migrated|standard|strict), perf probes, optional visual diff against a baseline PNG, behavioral [[contract]] assertions, and emit a source-bound .potto/verdict.json receipt.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "profile": { "type": "string", "enum": ["migrated", "standard", "strict"] }, "static_only": { "type": "boolean" }, "wait_ms": { "type": "integer" }, "fuzz": { "type": "integer" }, "seed": { "type": "integer" }, "screenshot": { "type": "string" }, "baseline": { "type": "string" }, "max_diff_pct": { "type": "number" }, "diff_out": { "type": "string" }, "verdict": { "type": "string" } } } },
         { "name": "potto_eval", "description": "Snapshot and hot-reload app in a persistent non-focus-stealing native WebView session.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "headless": { "type": "boolean" } } } },
         { "name": "potto_inspect", "description": "Run content-agnostic Shadow-piercing DOM/ARIA/geometry inspection and optional native GPU PNG screenshot.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "screenshot": { "type": "string" }, "include_image": { "type": "boolean" } } } },
         { "name": "potto_act", "description": "Drive UI interaction (click, type, key, scroll, resize, mock_dialog, eval_js) using @e refs or CSS selectors.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "action": { "type": "object" } }, "required": ["action"] } },
@@ -314,7 +348,8 @@ fn tool_definitions() -> Value {
         { "name": "potto_rollback", "description": "Restore a previous app snapshot and hot-reload.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "snapshot_id": { "type": "string" } } } },
         { "name": "potto_events", "description": "Drain GUI-to-Agent events or push an Agent-to-GUI event.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "wait_ms": { "type": "integer" }, "push": { "type": "object" } } } },
         { "name": "potto_pack", "description": "Package app with zero compiler into macOS .app, Windows .exe, or static Web (set verified=true to gate on a fresh passing potto_verify verdict).", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "target": { "type": "string", "enum": ["macos", "windows", "web"] }, "out": { "type": "string" }, "sign": { "type": "string" }, "verified": { "type": "boolean" } } } },
-        { "name": "potto_migrate", "description": "Migrate an existing Node.js + Vite + React/Preact/Vue app into a zero-Node potto project (scaffolds app.toml, rewrites aliases/env/JSON/asset imports, hoists public/, syncs deps, and reports remaining todos).", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "out": { "type": "string" }, "dry_run": { "type": "boolean" }, "no_sync": { "type": "boolean" } } } }
+        { "name": "potto_migrate", "description": "Migrate an existing Node.js + Vite + React/Preact/Vue app into a zero-Node potto project (scaffolds app.toml, rewrites aliases/env/JSON/asset imports, hoists public/, syncs deps, and reports remaining todos).", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "out": { "type": "string" }, "dry_run": { "type": "boolean" }, "no_sync": { "type": "boolean" } } } },
+        { "name": "potto_plugin", "description": "Search, list, install, remove, or run zero-Node companion precompiler plugins (tailwind, sass, vue, or custom) from the potto plugin registry.", "inputSchema": { "type": "object", "properties": { "action": { "type": "string", "enum": ["search", "list", "install", "remove", "run"] }, "query": { "type": "string" }, "name": { "type": "string" }, "dir": { "type": "string" }, "save": { "type": "boolean" } }, "required": ["action"] } }
     ])
 }
 
@@ -328,6 +363,6 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "potto");
 
         let list = handle_jsonrpc(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
     }
 }

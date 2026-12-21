@@ -6,6 +6,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.6.0] - 2026-12-21
+
+Decentralized zero-Node `potto plugin` ecosystem (`tailwind`, `sass`, `vue`) plus 10 converging runtime/mirror/migrator fixes driven by Wave-2 blind migration stress testing across 5 major repositories (~310k+ combined stars: `excalidraw`, `memos`, `jsoncrack`, `chatbox`, `yaak`). `potto-runtime` stays **1.3 MB** (`0 B` added by plugins).
+
+### Added — Decentralized `potto plugin` Store & Zero-Node Companion Precompilers
+- **Static verifiable plugin index & host (`registry/plugins.json`, `plugin_host.rs`)**:
+  - Declares opt-in companion precompilers cleanly in `app.toml [plugins]` (e.g. `sass = "^0.6"`, `vue = "^0.6"`, `tailwind = "^0.6"`).
+  - Adds `potto plugin <search|list|install|remove|run>` CLI commands and the 14th MCP tool `potto_plugin`.
+  - Standardizes a language-agnostic JSON stdin/stdout hook protocol (`--plugin-manifest` & `--plugin-run`) invoked automatically in deterministic order (`vue -> sass -> tailwind`) across `sync`, `dev`, `run`, `eval`, `verify`, `check`, and `pack`.
+  - `potto pack` reachability tracing (`pack_graph.rs`) and OXC transpiler (`transpiler.rs`) automatically resolve `.vue` -> `.vue.ts` and `.scss`/`.sass` -> `.css` compiled outputs without bundling raw precompiler sources.
+- **`potto-plugin-sass` (`src/plugin_sass_main.rs`, optional Cargo feature `plugin-sass`)**:
+  - Pure-Rust Dart Sass (`.scss` / `.sass` -> `.css`) powered by `grass` — full `@use "sass:color"`, `@forward`, `@mixin`, `@include`, `@at-root`, variables, nesting, and `_partial.scss` handling with zero Node.js and `0 B` overhead in `potto` / `potto-runtime`.
+- **`potto-plugin-vue` (`src/plugin_vue_main.rs`)**:
+  - Zero-Node, 100% CSP-strict Vue 3 SFC (`.vue` -> `.vue.ts` + `.vue.css`) precompiler powered by `oxc_parser`.
+  - Supports `<script setup lang="ts">`, `defineProps` (runtime & TS interfaces/types), `withDefaults`, `defineEmits`, `defineModel`, `defineExpose`, `defineOptions`, normal `<script>`, `<template>` (`v-if`/`v-else-if`/`v-else`, `v-for`, `v-model` with `.trim`/`.number`/`.lazy`, `v-show`, `@event` modifiers/keys, `:class`/`:style`, `<slot>` & named/scoped slots, custom components), and `<style scoped>` — compiling directly to pure Vue 3 `h(...)` render functions with zero `new Function` / `unsafe-eval`.
+- **`potto-tailwind` upgraded to speak `--plugin-manifest` / `--plugin-run`**:
+  - Fixes comment-corrupted `/* @tailwind ... */` rewriting, multi-line `@custom-variant { ... }` blocks, `@reference`/`@source` directives, strict entry discovery (never picks component CSS with `@apply`), `--color-*: initial` wildcard resets, `.potto/pkg/*.css` `@theme` scanning, `tailwind.config.*` `colors` + `corePlugins: { preflight: false }`, and `text-pretty` + default sans `font-family`.
+
+### Fixed & Hardened — Wave-2 Converging Runtime, Mirror & CLI Issues (`potto-runtime` stays `1.3 MB`)
+- **CSP WebAssembly & Web Worker support (`html_inject.rs`)**: adds `'wasm-unsafe-eval'` to `script-src` and `worker-src 'self' blob: data:` so WASM libraries (`shiki`, `onnx`, `sqlite-wasm`, `elkjs`) and inline `blob:`/`data:` Web Workers run cleanly in WKWebView & WebView2.
+- **Nested HTML entry `<base href>` & static Web asset rebasing (`html_inject.rs`, `protocol.rs`, `pack/web.rs`)**: apps with `entry = "src/renderer/index.html"` resolve relative `./index.tsx` and icons cleanly across desktop, `app.pak`, and static Web.
+- **Directory dot & double-slash relative imports (`transpiler.rs`, `import_scan/mod.rs`, `pack_graph.rs`)**: resolves `from "."` / `from ".."` -> `./index.ts` / `../index.ts` and collapses malformed `..//foo` double slashes cleanly.
+- **CSS `/* ... */` comment-safe scanning & scoped package `@import` resolution (`barrel.rs`, `protocol.rs`, `pack/web.rs`, `mirror.rs`)**: skips commented-out `@import`/`url(...)` rules and resolves bare scoped CSS imports (e.g. `@usememos/ui/styles.css`) against the registry root.
+- **Namespace-import CJS bridging (`cjs_bridge.rs`)**: bridges `<ns>.<prop>` member accesses on `import * as ns from "/__pkg__/..."` (fixes `zod/v4` `t.lazy is not a function`).
+- **Context-singleton & mirror scale fixes (`mirror.rs`)**: raises `MAX_MIRROR_MODULES` to `8000` with top-5 heaviest package diagnostics, adds family-scoped Context singletons (`@mantine/core`, `@mantine/hooks`, `@mui/material`, `@emotion/*`, `@tanstack/react-query`, `pinia`, `vue-router`, `jotai`, `three`), and protects shared Context cores from barrel over-pruning.
+- **Empty clipboard tolerance & atomic `potto add` rollback (`dialog_clip.rs`, `deps/mod.rs`)**: `clipboard.readText()` returns `""` on empty/non-text clipboards instead of rejecting; failed `potto add` restores `app.toml` cleanly.
+- **Content-addressed hardlink snapshot deduplication (`snapshot.rs`)**: stores snapshot file blobs under `.potto/snapshots/_blobs/<sha256>` via hardlinks with GC (`MAX_SNAPSHOTS = 5`), cutting `.potto/snapshots/` disk overhead by >90%.
+- **Configurable async settle wait (`potto verify --wait-ms <ms>` & `[verify] wait_ms`)**: waits cleanly for async data/WASM hydration before DOM inspection & screenshots.
+- **`potto migrate` Wave-2 upgrades (`config.rs`, `transform.rs`, `migrate/mod.rs`)**: supports `pnpm-workspace.yaml` `catalog:` versions, explicit `WORKSPACE_DEP` todos, `NEXT_PUBLIC_*` env vars, Next.js/webpack/sentry/libsql filtering, `@tanstack/react-router` history hint, font URL rewriting (`.woff2`/`.woff`/`.ttf`/`.otf`/`.eot`), `.module.css` alias rewriting, EJS `<% ... %>` detection, `crates-tauri/**/tauri.conf.json` discovery, skips `.test.`/`.spec.`/`.stories.`/`.d.ts`, and emits `recommended_plugins[]` (`sass`, `vue`, `tailwind`).
+
+---
+
 ## [0.5.0] - 2026-12-21
 
 Battle-hardening release driven by real-world zero-Node migration stress testing across 5 flagship GitHub repositories (~313k+ combined stars: `clash-verge-rev`, `lossless-cut`, `it-tools`, `drawdb`, `shadcn-admin`).

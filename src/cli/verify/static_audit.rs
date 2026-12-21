@@ -207,7 +207,8 @@ fn audit_script_ast(
             match stmt {
                 Statement::ImportDeclaration(decl) => {
                     let spec = decl.source.value.as_str();
-                    if !decl.import_kind.is_type() && is_unsupported_bundler_module(spec) {
+                    let vue_plugin_on = crate::core::plugin_host::is_plugin_enabled(manifest, "vue");
+                    if !decl.import_kind.is_type() && is_unsupported_bundler_module(spec, vue_plugin_on) {
                         let (line, col) = line_col(source, decl.span.start as usize);
                         findings.push(Finding {
                             rule: "deps.unsupported_bundler_module".into(),
@@ -222,7 +223,7 @@ fn audit_script_ast(
                                 "Unsupported bundler-only module import '{spec}' cannot execute in potto's zero-Node WebView"
                             ),
                             hint: Some(if spec.to_ascii_lowercase().ends_with(".vue") {
-                                "Compile `.vue` SFCs ahead of time or replace with Vue 3 `h()` render functions / React/Preact TSX.".into()
+                                "Install the official Vue SFC plugin (`potto plugin install vue --save`) and add `[plugins] vue = \"^0.6\"` in app.toml, or rewrite using Vue 3 `h()` render functions.".into()
                             } else {
                                 "Remove Vite virtual module imports (`virtual:*`, `~icons/*`) and replace with native CSS, inline SVG, or static ESM.".into()
                             }),
@@ -252,7 +253,8 @@ fn audit_script_ast(
                     if !decl.export_kind.is_type() {
                         if let Some(ref src) = decl.source {
                             let spec = src.value.as_str();
-                            if is_unsupported_bundler_module(spec) {
+                            let vue_plugin_on = crate::core::plugin_host::is_plugin_enabled(manifest, "vue");
+                            if is_unsupported_bundler_module(spec, vue_plugin_on) {
                                 let (line, col) = line_col(source, decl.span.start as usize);
                                 findings.push(Finding {
                                     rule: "deps.unsupported_bundler_module".into(),
@@ -264,7 +266,7 @@ fn audit_script_ast(
                                     selector: Some(spec.to_string()),
                                     viewport: None,
                                     message: format!("Unsupported bundler-only re-export '{spec}' cannot execute in potto's zero-Node WebView"),
-                                    hint: Some("Replace `.vue` SFC or Vite virtual module re-exports with native ESM modules.".into()),
+                                    hint: Some("Install `potto plugin install vue --save` for `.vue` SFCs, or replace Vite virtual module re-exports with native ESM.".into()),
                                 });
                             }
                         }
@@ -273,7 +275,8 @@ fn audit_script_ast(
                 Statement::ExportAllDeclaration(decl) => {
                     if !decl.export_kind.is_type() {
                         let spec = decl.source.value.as_str();
-                        if is_unsupported_bundler_module(spec) {
+                        let vue_plugin_on = crate::core::plugin_host::is_plugin_enabled(manifest, "vue");
+                        if is_unsupported_bundler_module(spec, vue_plugin_on) {
                             let (line, col) = line_col(source, decl.span.start as usize);
                             findings.push(Finding {
                                 rule: "deps.unsupported_bundler_module".into(),
@@ -285,7 +288,7 @@ fn audit_script_ast(
                                 selector: Some(spec.to_string()),
                                 viewport: None,
                                 message: format!("Unsupported bundler-only re-export '{spec}' cannot execute in potto's zero-Node WebView"),
-                                hint: Some("Replace `.vue` SFC or Vite virtual module re-exports with native ESM modules.".into()),
+                                hint: Some("Install `potto plugin install vue --save` for `.vue` SFCs, or replace Vite virtual module re-exports with native ESM.".into()),
                             });
                         }
                     }
@@ -518,6 +521,13 @@ fn collect_user_scripts(
             }
             collect_user_scripts(root, &path, manifest, out)?;
         } else if path.is_file() && transpiler::is_script_path(&path) {
+            if name_str.contains(".test.")
+                || name_str.contains(".spec.")
+                || name_str.contains(".stories.")
+                || name_str.ends_with(".d.ts")
+            {
+                continue;
+            }
             if let Ok(rel) = path.strip_prefix(root) {
                 out.push(rel.to_string_lossy().replace('\\', "/"));
             }
@@ -588,10 +598,10 @@ fn read_html_importmap_keys(app_dir: &Path, manifest: &AppManifest) -> BTreeSet<
     keys
 }
 
-fn is_unsupported_bundler_module(spec: &str) -> bool {
+fn is_unsupported_bundler_module(spec: &str, vue_plugin_enabled: bool) -> bool {
     spec.starts_with("virtual:")
         || spec.starts_with("~icons/")
-        || spec.to_ascii_lowercase().ends_with(".vue")
+        || (!vue_plugin_enabled && spec.to_ascii_lowercase().ends_with(".vue"))
 }
 
 fn source_type_for(path: &Path) -> SourceType {

@@ -85,7 +85,8 @@ pub fn pack_web(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> R
         synthesize_js_entry_html(&manifest.name, &web_entry, ".", &web_imports)
     } else {
         let raw = fs::read_to_string(app_dir.join(entry_norm))?;
-        inject_runtime_head(&rewrite_specifiers(&raw, &ts_rewrites), ".", &web_imports)
+        let rebased = rebase_nested_html_relative_attrs(&raw, entry_norm);
+        inject_runtime_head(&rewrite_specifiers(&rebased, &ts_rewrites), ".", &web_imports)
     };
     if let Some(ref icon_rel) = manifest.icon {
         let lower_html = index_html.to_ascii_lowercase();
@@ -216,6 +217,14 @@ fn rewrite_user_css_bare_imports(
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut i = 0usize;
     while i < len {
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
         if bytes[i] == b'@' && bytes[i..].starts_with(b"@import") {
             let mut j = i + 7;
             while j < len && bytes[j].is_ascii_whitespace() {
@@ -249,6 +258,21 @@ fn rewrite_user_css_bare_imports(
         out.replace_range(s..e, &rep);
     }
     out
+}
+
+/// For nested HTML entries (e.g. `src/renderer/index.html`) written to `dist/index.html`,
+/// rebases `./foo` attributes in `src` / `href` to `./src/renderer/foo`.
+fn rebase_nested_html_relative_attrs(html: &str, entry_norm: &str) -> String {
+    let Some((dir, _)) = entry_norm.rsplit_once('/') else {
+        return html.to_string();
+    };
+    if dir.is_empty() {
+        return html.to_string();
+    }
+    html.replace("src=\"./", &format!("src=\"./{dir}/"))
+        .replace("src='./", &format!("src='./{dir}/"))
+        .replace("href=\"./", &format!("href=\"./{dir}/"))
+        .replace("href='./", &format!("href='./{dir}/"))
 }
 
 fn walk_and_finalize_js(

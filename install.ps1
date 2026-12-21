@@ -4,7 +4,7 @@
 
 .EXAMPLE
   .\install.ps1
-  .\install.ps1 -Version v0.5.0
+  .\install.ps1 -Version v0.6.0
   .\install.ps1 -FromSource
   .\install.ps1 -SkillsOnly
 #>
@@ -70,14 +70,17 @@ function Install-FromSource {
   }
   Push-Location $ScriptDir
   try {
-    Write-Info "Building potto.exe + potto-runtime.exe + potto-tailwind.exe from source..."
-    cargo build --release --bin potto --bin potto-tailwind
+    Write-Info "Building potto.exe + potto-runtime.exe + official zero-Node plugins (tailwind, sass, vue) from source..."
+    cargo build --release --bin potto --bin potto-tailwind --bin potto-plugin-vue
+    cargo build --release --features plugin-sass --bin potto-plugin-sass
     cargo build --release --no-default-features --features sqlite-bundled --bin potto-runtime
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Copy-Item -Force "target\release\potto.exe" (Join-Path $InstallDir "potto.exe")
     Copy-Item -Force "target\release\potto-runtime.exe" (Join-Path $InstallDir "potto-runtime.exe")
     Copy-Item -Force "target\release\potto-tailwind.exe" (Join-Path $InstallDir "potto-tailwind.exe")
-    Write-Info "Installed potto.exe + potto-runtime.exe + potto-tailwind.exe -> $InstallDir"
+    Copy-Item -Force "target\release\potto-plugin-sass.exe" (Join-Path $InstallDir "potto-plugin-sass.exe")
+    Copy-Item -Force "target\release\potto-plugin-vue.exe" (Join-Path $InstallDir "potto-plugin-vue.exe")
+    Write-Info "Installed potto.exe + potto-runtime.exe + plugins -> $InstallDir"
   } finally {
     Pop-Location
   }
@@ -132,13 +135,13 @@ function Install-FromRelease {
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Copy-Item -Force (Join-Path $tmpDir "potto.exe") (Join-Path $InstallDir "potto.exe")
     Copy-Item -Force (Join-Path $tmpDir "potto-runtime.exe") (Join-Path $InstallDir "potto-runtime.exe")
-    $twExe = Join-Path $tmpDir "potto-tailwind.exe"
-    if (Test-Path $twExe) {
-      Copy-Item -Force $twExe (Join-Path $InstallDir "potto-tailwind.exe")
-      Write-Info "Installed potto $Version + potto-runtime.exe + potto-tailwind.exe -> $InstallDir"
-    } else {
-      Write-Info "Installed potto $Version + potto-runtime.exe -> $InstallDir"
+    foreach ($pluginExe in @("potto-tailwind.exe", "potto-plugin-sass.exe", "potto-plugin-vue.exe")) {
+      $p = Join-Path $tmpDir $pluginExe
+      if (Test-Path $p) {
+        Copy-Item -Force $p (Join-Path $InstallDir $pluginExe)
+      }
     }
+    Write-Info "Installed potto $Version + potto-runtime.exe (+ bundled plugins) -> $InstallDir"
   } finally {
     if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir }
   }
