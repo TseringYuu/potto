@@ -26,6 +26,7 @@ impl EphemeralVerifySession {
         let short_id = &uuid::Uuid::new_v4().simple().to_string()[..10];
         let temp_root = std::env::temp_dir().join(format!("pv-{short_id}"));
         let data_dir = temp_root.join("d");
+        #[allow(unused_mut)]
         let mut socket_path = temp_root.join("s.sock");
         #[cfg(unix)]
         if socket_path.to_string_lossy().len() >= 96 {

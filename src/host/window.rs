@@ -132,6 +132,7 @@ struct WindowSpec<'a> {
     min_width: u32,
     min_height: u32,
     resizable: bool,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     titlebar: TitlebarStyle,
     background: Option<(u8, u8, u8, u8)>,
     headless: bool,
@@ -195,8 +196,24 @@ fn build_window_and_webview<T: 'static>(
         serde_json::to_string(spec.label).unwrap_or_else(|_| "\"main\"".into())
     );
 
+    #[cfg(target_os = "windows")]
+    let mut win_web_ctx = {
+        let wv_dir = shared
+            .read()
+            .ok()
+            .map(|g| g.policy.app_data_dir().join("webview2"));
+        if let Some(ref d) = wv_dir {
+            let _ = std::fs::create_dir_all(d);
+        }
+        wry::WebContext::new(wv_dir)
+    };
+    #[cfg(target_os = "windows")]
+    let base_builder = WebViewBuilder::new_with_web_context(&mut win_web_ctx);
+    #[cfg(not(target_os = "windows"))]
+    let base_builder = WebViewBuilder::new();
+
     #[allow(unused_mut)]
-    let mut builder = WebViewBuilder::new()
+    let mut builder = base_builder
         .with_initialization_script(&init_label_script)
         .with_asynchronous_custom_protocol(PROTOCOL_SCHEME.into(), move |_id, req, resp| {
             handle_protocol_request(proto_state.clone(), req, resp);
@@ -413,6 +430,10 @@ fn cleanup_all_resources() {
         crate::host::macos_menu::remove_tray();
         crate::host::macos_hotkey::unregister_all();
     }
+    #[cfg(target_os = "windows")]
+    {
+        crate::host::windows_chrome::cleanup_all();
+    }
 }
 
 /// Handles desktop system events shared identically between standalone `potto-runtime` and `dev-cli`.
@@ -531,7 +552,15 @@ fn handle_common_host_event<T: 'static>(
             } else {
                 false
             };
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            let applied = if !headless {
+                use tao::platform::windows::WindowExtWindows;
+                let hwnd = wm.slots.get("main").map(|s| s.window.hwnd()).unwrap_or(0);
+                crate::host::windows_chrome::set_custom_menu(hwnd, &menus, proxy)
+            } else {
+                false
+            };
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             let applied = {
                 let _ = menus;
                 false
@@ -558,7 +587,19 @@ fn handle_common_host_event<T: 'static>(
             } else {
                 false
             };
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            let applied = if !headless {
+                crate::host::windows_chrome::set_tray(
+                    title.as_deref(),
+                    tooltip.as_deref(),
+                    icon_bytes.as_deref(),
+                    items.as_deref(),
+                    proxy,
+                )
+            } else {
+                false
+            };
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             let applied = {
                 let _ = (title, tooltip, icon_bytes, items);
                 false
@@ -569,7 +610,9 @@ fn handle_common_host_event<T: 'static>(
         HostEvent::RemoveTray { reply } => {
             #[cfg(target_os = "macos")]
             let removed = crate::host::macos_menu::remove_tray();
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            let removed = crate::host::windows_chrome::remove_tray();
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             let removed = false;
             let _ = reply.send(removed);
             None
@@ -577,10 +620,12 @@ fn handle_common_host_event<T: 'static>(
         HostEvent::RegisterShortcut { accelerator, reply } => {
             #[cfg(target_os = "macos")]
             let res = crate::host::macos_hotkey::register(&accelerator, proxy);
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            let res = crate::host::windows_chrome::register_shortcut(&accelerator, proxy);
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             let res: Result<(), String> = {
                 let _ = accelerator;
-                Err("global shortcuts are currently supported on macOS desktop builds".into())
+                Err("global shortcuts are supported on macOS and Windows desktop builds".into())
             };
             let _ = reply.send(res);
             None
@@ -588,7 +633,9 @@ fn handle_common_host_event<T: 'static>(
         HostEvent::UnregisterShortcut { accelerator, reply } => {
             #[cfg(target_os = "macos")]
             let removed = crate::host::macos_hotkey::unregister(&accelerator);
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            let removed = crate::host::windows_chrome::unregister_shortcut(&accelerator);
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             let removed = {
                 let _ = accelerator;
                 false
@@ -599,7 +646,9 @@ fn handle_common_host_event<T: 'static>(
         HostEvent::ListShortcuts { reply } => {
             #[cfg(target_os = "macos")]
             let list = crate::host::macos_hotkey::list();
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            let list = crate::host::windows_chrome::list_shortcuts();
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             let list: Vec<String> = Vec::new();
             let _ = reply.send(list);
             None

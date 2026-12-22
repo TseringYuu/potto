@@ -256,10 +256,8 @@ fn normalize_dynamic_dir_prefix(app_dir: &Path, raw: &str) -> Option<String> {
         .strip_prefix("./")
         .or_else(|| trimmed.strip_prefix('/'))?;
     // Trim partial filename prefix after the last '/' (e.g. "assets/model-comparison/icon-" -> "assets/model-comparison")
-    let dir_part = match stripped.rfind('/') {
-        Some(idx) => &stripped[..idx],
-        None => return None,
-    };
+    let idx = stripped.rfind('/')?;
+    let dir_part = &stripped[..idx];
     let clean = clean_components(Path::new(dir_part))?;
     if is_excluded_rel(&clean) {
         return None;

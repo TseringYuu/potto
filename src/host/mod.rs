@@ -8,6 +8,7 @@ pub mod session;
 #[cfg(feature = "dev-cli")]
 pub mod watcher;
 pub mod window;
+pub mod windows_chrome;
 
 use crate::core::manifest::AppManifest;
 use crate::core::pak::PakArchive;

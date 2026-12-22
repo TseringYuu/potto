@@ -2,7 +2,6 @@ use crate::host::SharedAppState;
 use crate::sys::{required_str, SysResult};
 use serde_json::{json, Value};
 use std::sync::{Arc, RwLock};
-use tokio::process::Command;
 
 pub async fn handle(
     state: &Arc<RwLock<SharedAppState>>,
@@ -37,60 +36,89 @@ async fn handle_send(state: &Arc<RwLock<SharedAppState>>, params: &Value) -> Sys
 
     #[cfg(target_os = "macos")]
     {
-        // Pass user strings strictly via AppleScript argv to prevent any string/quote injection.
-        let script = r#"on run argv
-  set nBody to item 1 of argv
-  set nTitle to item 2 of argv
-  set nSub to item 3 of argv
-  if nSub is not "" then
-    display notification nBody with title nTitle subtitle nSub
-  else
-    display notification nBody with title nTitle
-  end if
-end run"#;
-        let out = Command::new("/usr/bin/osascript")
-            .args(["-e", script, "--", &body, &title, &subtitle])
-            .output()
-            .await
-            .map_err(|e| ("IO_ERROR", format!("osascript notification failed: {e}")))?;
-        Ok(json!({ "ok": out.status.success(), "delivered": out.status.success() }))
+        let delivered = tokio::task::spawn_blocking(move || {
+            send_macos_native_notification(&title, &subtitle, &body)
+        })
+        .await
+        .unwrap_or(false);
+        Ok(json!({ "ok": delivered, "delivered": delivered }))
     }
 
     #[cfg(target_os = "windows")]
     {
-        let _ = subtitle;
-        let ps = r#"param([string]$t,[string]$b)
-Add-Type -AssemblyName System.Windows.Forms
-$n = New-Object System.Windows.Forms.NotifyIcon
-$n.Icon = [System.Drawing.SystemIcons]::Information
-$n.BalloonTipTitle = $t
-$n.BalloonTipText = $b
-$n.Visible = $true
-$n.ShowBalloonTip(4000)
-Start-Sleep -Milliseconds 300
-$n.Dispose()"#;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let out = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                ps,
-                &title,
-                &body,
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .await
-            .map_err(|e| ("IO_ERROR", format!("windows notification failed: {e}")))?;
-        Ok(json!({ "ok": out.status.success(), "delivered": out.status.success() }))
+        let full_body = if subtitle.is_empty() {
+            body
+        } else if body.is_empty() {
+            subtitle
+        } else {
+            format!("{subtitle} — {body}")
+        };
+        let delivered = tokio::task::spawn_blocking(move || {
+            crate::host::windows_chrome::show_notification(&title, &full_body)
+        })
+        .await
+        .unwrap_or(false);
+        Ok(json!({ "ok": delivered, "delivered": delivered }))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (title, body, subtitle);
         Ok(json!({ "ok": false, "delivered": false }))
+    }
+}
+
+/// Delivers a native macOS desktop notification directly via Cocoa `NSUserNotificationCenter`
+/// with zero child processes (no `/usr/bin/osascript`, no Script Editor attribution, Hardened Runtime safe).
+#[cfg(target_os = "macos")]
+fn send_macos_native_notification(title: &str, subtitle: &str, body: &str) -> bool {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_foundation::NSString;
+
+    let Some(notif_cls) = AnyClass::get(c"NSUserNotification") else {
+        return false;
+    };
+    let Some(center_cls) = AnyClass::get(c"NSUserNotificationCenter") else {
+        return false;
+    };
+
+    unsafe {
+        let center: *mut AnyObject = msg_send![center_cls, defaultUserNotificationCenter];
+        if center.is_null() {
+            return false;
+        }
+        let alloc_obj: *mut AnyObject = msg_send![notif_cls, alloc];
+        if alloc_obj.is_null() {
+            return false;
+        }
+        let notif: *mut AnyObject = msg_send![alloc_obj, init];
+        if notif.is_null() {
+            return false;
+        }
+
+        let ns_title = NSString::from_str(title);
+        let _: () = msg_send![notif, setTitle: &*ns_title];
+        if !subtitle.is_empty() {
+            let ns_sub = NSString::from_str(subtitle);
+            let _: () = msg_send![notif, setSubtitle: &*ns_sub];
+        }
+        if !body.is_empty() {
+            let ns_body = NSString::from_str(body);
+            let _: () = msg_send![notif, setInformativeText: &*ns_body];
+        }
+        let _: () = msg_send![center, deliverNotification: notif];
+        let _: () = msg_send![notif, release];
+        true
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    #[test]
+    fn macos_native_notification_classes_exist_without_spawning_osascript() {
+        use objc2::runtime::AnyClass;
+        assert!(AnyClass::get(c"NSUserNotification").is_some());
+        assert!(AnyClass::get(c"NSUserNotificationCenter").is_some());
     }
 }
