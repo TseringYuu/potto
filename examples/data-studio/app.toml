@@ -10,11 +10,13 @@ height = 720
 min_width = 760
 min_height = 500
 titlebar = "native"
+background = "#0c1018"
 resizable = true
 
 [permissions]
-fs_read = ["./exports", "$DROPPED", "$DIALOG"]
-fs_write = ["./exports", "$DIALOG"]
+app_data = true
+fs_read = ["$DATA", "./exports", "$DROPPED", "$DIALOG"]
+fs_write = ["$DATA", "./exports", "$DIALOG"]
 db = true
 exec = []
 net = []

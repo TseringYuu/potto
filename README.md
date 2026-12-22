@@ -82,4 +82,4 @@ Build a <your app> using potto
 
 ---
 
-[Website](https://potto.aiware.store) · [llms.txt](https://potto.aiware.store/llms.txt) · [Compatibility](docs/compatibility.md) · [Architecture](docs/architecture.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md) · [MIT License](LICENSE) © 2026 Tsering Yuu
+[Website](https://potto.aiware.store) · [llms.txt](https://potto.aiware.store/llms.txt) · [Compatibility](docs/compatibility.md) · [Architecture](docs/architecture.md) · [Plugins](docs/plugins.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md) · [MIT License](LICENSE) © 2026 Tsering Yuu

@@ -63,7 +63,7 @@ oxc_transformer = { version = "0.126", optional = true }
 percent-encoding = "2"
 reqwest = { version = "0.12", optional = true, default-features = false, features = ["json", "gzip", "http2", "system-proxy", "socks", "rustls-tls", "rustls-tls-native-roots"] }
 rfd = { version = "0.18", default-features = false }
-rusqlite = "0.44"
+rusqlite = "0.32"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"

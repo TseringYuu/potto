@@ -1,0 +1,18 @@
+[verify]
+profile = "standard"
+
+[[contract]]
+name = "persists_new_note_in_sqlite"
+requires = [
+  "clickable('#save-btn')",
+  "text('#latest-note') contains 'Zero-Node TypeScript'",
+]
+actions = [
+  { op = "fill", target = "#note-box", value = "Verified on v0.8.0" },
+  { op = "click", target = "#save-btn" },
+]
+ensures = [
+  "text('#latest-note') contains 'Verified on v0.8.0'",
+  "no_console_errors",
+  "no_failed_requests",
+]

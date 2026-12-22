@@ -153,7 +153,11 @@ fn exec_on_conn(conn: &Connection, sql: &str, params: &[Value]) -> Result<usize,
 
 fn query_on_conn(conn: &Connection, sql: &str, params: &[Value]) -> Result<Vec<Value>, String> {
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
-    let col_names: Vec<String> = stmt.column_names().map(str::to_string).collect();
+    let col_names: Vec<String> = stmt
+        .column_names()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     let bound = to_sql_params(params);
     let mut rows_iter = stmt
         .query(params_from_iter(bound))

@@ -1,0 +1,17 @@
+[verify]
+profile = "standard"
+
+[[contract]]
+name = "loads_seeded_sqlite_tables_and_renders_chart"
+requires = [
+  "count('#table-list button') >= 2",
+  "count('#result-body tr') >= 6",
+]
+actions = [
+  { op = "click", target = "#table-list button:last-child" },
+]
+ensures = [
+  "count('#result-body tr') >= 2",
+  "no_console_errors",
+  "no_failed_requests",
+]

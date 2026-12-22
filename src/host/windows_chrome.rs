@@ -171,6 +171,7 @@ fn copy_utf16_trunc(dst: &mut [u16], src: &str) {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(clippy::upper_case_acronyms)]
 mod win32_impl {
     use super::*;
     use std::cell::RefCell;

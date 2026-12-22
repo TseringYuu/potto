@@ -104,3 +104,15 @@ sequenceDiagram
     Host->>WV: 4000-node DOM/media audit + native GPU snapshot + blank-screen check
     Host-->>Agent: Verdict JSON + PNG path
 ```
+
+## Platform Roadmap
+
+| Platform / Target | Status | Notes |
+| :--- | :---: | :--- |
+| macOS Apple Silicon (`arm64` `.app` / `.dmg`) | **Supported** | Native WKWebView, Menu/Tray/Global Hotkey/Notification, codesign & notarization |
+| macOS Intel (`x86_64` `.app` / `.dmg`) | **Supported** | Prebuilt in GitHub Releases (`macos-15-intel`) |
+| Windows x64 (`x86_64` `.exe` / `.zip` / NSIS) | **Supported** | Native WebView2, Win32 Menu/Tray/Global Hotkey/Notification, PE `.ico`/VersionInfo, WebView2 NSIS check |
+| Static Web (CSR / SPA) | **Supported** | Zero-404 offline `__pkg__`, materialized CSS shims, `web_bridge.js` parity, `potto serve` |
+| macOS Universal Binary (`arm64` + `x86_64` lipo) | Planned | Single-bundle dual-arch `.app` / `.dmg` distribution |
+| Windows ARM64 (`aarch64-pc-windows-msvc`) | Planned | Native ARM64 `potto` & `potto-runtime.exe` release binaries (currently runs via Prism x64 emulation or source build) |
+| Linux Desktop (`WebKitGTK` `.AppImage` / `.deb`) | Planned | Headless Xvfb/Wayland verify parity + AppImage packaging |
