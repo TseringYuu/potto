@@ -302,7 +302,7 @@ pub fn build_version_info_resource(manifest: &AppManifest, exe_name: &str) -> Ve
 }
 
 #[cfg(target_os = "windows")]
-#[allow(clippy::upper_case_acronyms)]
+#[allow(clippy::upper_case_acronyms, clippy::manual_dangling_ptr)]
 fn embed_pe_resources_into_stub(
     stub_bytes: &mut Vec<u8>,
     _manifest: &AppManifest,
