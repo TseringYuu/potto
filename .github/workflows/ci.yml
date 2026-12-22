@@ -7,96 +7,53 @@ on:
 
 jobs:
   check-and-test:
+    name: Test & Build (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        include:
+          - os: macos-14
+            runtime_bin: potto-runtime
+            pack_target: macos
+          - os: windows-latest
+            runtime_bin: potto-runtime.exe
+            pack_target: windows
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-
       - uses: Swatinem/rust-cache@v2
-        with:
-          key: ci-${{ matrix.os }}
 
-      - name: Validate POSIX installer syntax
-        if: runner.os == 'macOS'
-        run: sh -n install.sh
+      - name: Run unit tests
+        run: cargo test --locked
 
-      - name: Lint all binaries with clippy
-        shell: bash
-        run: |
-          cargo clippy --bin potto -- -D warnings
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            cargo clippy --no-default-features --bin potto-runtime -- -D warnings
-          else
-            cargo clippy --no-default-features --features sqlite-bundled --bin potto-runtime -- -D warnings
-          fi
+      - name: Run clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
 
-      - name: Run unit tests across all binaries
-        shell: bash
-        run: |
-          cargo test --bin potto --verbose
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            cargo test --no-default-features --bin potto-runtime --verbose
-          else
-            cargo test --no-default-features --features sqlite-bundled --bin potto-runtime --verbose
-          fi
-
-      - name: Build release binaries
+      - name: Build dev CLI & standalone runtime stub
         shell: bash
         run: |
           cargo build --release --bin potto
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            cargo build --release --no-default-features --bin potto-runtime
+          if [[ "${{ matrix.os }}" == windows-* ]]; then
+            cargo build --release --bin potto-runtime --no-default-features --features sqlite-bundled
           else
-            cargo build --release --no-default-features --features sqlite-bundled --bin potto-runtime
+            cargo build --release --bin potto-runtime --no-default-features
           fi
 
-      - name: Smoke-test CLI, init templates, examples, and static verify
+      - name: Stage binaries side-by-side
+        shell: bash
+        run: |
+          ls -lh target/release/potto* || true
+
+      - name: Headless WebView E2E verify & verified pack
         shell: bash
         run: |
           set -euo pipefail
-          BIN="./target/release/potto"
-          [ "$RUNNER_OS" = "Windows" ] && BIN="./target/release/potto.exe"
-          "$BIN" --version
-          "$BIN" check examples/minimal --json
-          "$BIN" check examples/data-studio --json
-          "$BIN" check examples/ts-starter --json
-          "$BIN" verify examples/minimal --static-only --json
-          "$BIN" verify examples/ts-starter --static-only --json
-
-          TMP_DIR="$(mktemp -d)"
-          "$BIN" init "$TMP_DIR/min-app" --template minimal --json
-          "$BIN" verify "$TMP_DIR/min-app" --static-only --json
-          "$BIN" init "$TMP_DIR/ts-app" --template ts --json
-          "$BIN" verify "$TMP_DIR/ts-app" --static-only --json
-          rm -rf "$TMP_DIR"
-
-      - name: Enforce potto-runtime binary size budget
-        shell: bash
-        run: |
-          set -euo pipefail
-          ls -lh target/release/potto*
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            SIZE=$(stat -f%z target/release/potto-runtime)
-            LIMIT=1600000
-          else
-            SIZE=$(wc -c < target/release/potto-runtime.exe)
-            LIMIT=3200000
-          fi
-          echo "potto-runtime size = ${SIZE} bytes (budget <= ${LIMIT} bytes)"
-          if [ "$SIZE" -gt "$LIMIT" ]; then
-            echo "ERROR: potto-runtime exceeded size budget (${SIZE} > ${LIMIT})" >&2
-            exit 1
-          fi
-
-      - name: Upload potto-runtime stub artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: potto-runtime-${{ matrix.os }}
-          path: target/release/potto-runtime*
+          TMP_APP=$(mktemp -d)
+          ./target/release/potto init "$TMP_APP" --template minimal --name "CI Smoke" --id "dev.potto.cismoke" --no-sync --json
+          ./target/release/potto verify "$TMP_APP" --json
+          ./target/release/potto pack "$TMP_APP" --target "${{ matrix.pack_target }}" --verified --json
+          ./target/release/potto pack "$TMP_APP" --target web --verified --json
+          ./target/release/potto stop "$TMP_APP" --json

@@ -325,7 +325,7 @@ fn dispatch_proc_event(
     let script = format!(
         "window.__pottoInternal && window.__pottoInternal.dispatchProc({serialized});"
     );
-    let _ = proxy.send_event(HostEvent::EvalScript { script });
+    let _ = proxy.send_event(HostEvent::EvalScript { label: None, script });
 }
 
 fn check_exec_and_cwd(

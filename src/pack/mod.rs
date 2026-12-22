@@ -13,6 +13,10 @@ pub struct PackOptions {
     pub out_dir: PathBuf,
     pub runtime_bin: Option<PathBuf>,
     pub sign_identity: Option<String>,
+    pub dmg: bool,
+    pub notarize_profile: Option<String>,
+    pub installer: bool,
+    pub download_runtime: bool,
 }
 
 pub fn run_pack(opts: PackOptions) -> Result<Value> {

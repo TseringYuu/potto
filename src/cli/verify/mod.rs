@@ -12,9 +12,9 @@ use crate::host::SessionCommand;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use spec::{
-    compute_source_sha256, load_verdict, match_allow, parse_viewport, resolve_profile,
-    save_verdict, ExemptedFinding, Finding, PerfMetrics, Severity, Verdict, VerifyProfile,
-    VerifySpecFile, VerifySummary,
+    compute_source_sha256, load_verdict, match_allow, parse_ignore_rect, parse_viewport,
+    resolve_profile, save_verdict, validate_spec, ExemptedFinding, Finding, PerfMetrics, Severity,
+    Verdict, VerifyProfile, VerifySpecFile, VerifySummary, ViewportSummary,
 };
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -29,11 +29,14 @@ pub struct VerifyOptions {
     pub fuzz_steps: Option<usize>,
     pub fuzz_seed: Option<u64>,
     pub screenshot: Option<String>,
+    pub initial_screenshot: Option<String>,
     pub baseline: Option<PathBuf>,
     pub max_diff_pct: Option<f64>,
     pub diff_out: Option<PathBuf>,
     pub verdict_out: Option<PathBuf>,
     pub wait_ms: Option<u64>,
+    pub fresh_storage: Option<bool>,
+    pub viewports: Vec<String>,
 }
 
 pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
@@ -59,6 +62,7 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
     let mut contract_outcomes = Vec::new();
     let mut fuzz_outcome = None;
     let mut perf_metrics: Option<PerfMetrics> = None;
+    let mut viewport_summaries: Vec<ViewportSummary> = Vec::new();
     let mut visual_diff_outcome: Option<visual_diff::VisualDiffOutcome> = None;
 
     let baseline_path: Option<PathBuf> = opts.baseline.clone().or_else(|| {
@@ -67,6 +71,10 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
             if p.is_absolute() { p } else { app_dir.join(p) }
         })
     });
+    let effective_initial_screenshot: Option<String> = opts
+        .initial_screenshot
+        .clone()
+        .or_else(|| spec_file.verify.initial_screenshot.clone());
     let effective_screenshot: Option<String> = opts.screenshot.clone().or_else(|| {
         baseline_path.as_ref().map(|_| {
             app_dir
@@ -76,17 +84,42 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
         })
     });
 
-    // Layer 1: Static AST / CSP / Permissions / Offline Dependency Proofs
+    // Layer 0: Static validation of potto.verify.toml (predicates, action ops, viewports, duplicate names)
+    let spec_findings = validate_spec(&spec_file);
+    let has_spec_errors = !spec_findings.is_empty();
+    checks_total += 1;
+    raw_findings.extend(spec_findings);
+
+    // Layer 1: Static AST / CSP / Permissions / Offline Dependency / Local Asset Proofs
     let static_res = static_audit::run_static_audit(&app_dir, &manifest, profile)?;
     checks_total += static_res.checks_run;
     raw_findings.extend(static_res.findings);
 
     // Layer 2 & 3: Headless Native WebView Invariants, Declarative Contracts, Optional Seeded Fuzz
+    let mut saved_initial_screenshot: Option<String> = None;
     let mut saved_screenshot: Option<String> = None;
-    if !opts.static_only && !static_res.has_syntax_errors {
+    let mut collected_mask_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
+    for raw_rect in &spec_file.verify.ignore_rects {
+        if let Ok(r) = parse_ignore_rect(raw_rect) {
+            collected_mask_rects.push(r);
+        }
+    }
+    if !opts.static_only && !static_res.has_syntax_errors && !has_spec_errors {
         let _ = deps::ensure_synced(&app_dir, &manifest, false)?;
         let snap = SnapshotStore::new(&app_dir).capture()?;
         snapshot_id = Some(snap.id);
+
+        // Hermetic storage isolation is DEFAULT ON for `potto verify` (incognito WebView +
+        // isolated temp SQLite/$DATA sandbox) so repeated verifications are strictly idempotent.
+        let use_fresh = opts
+            .fresh_storage
+            .or(spec_file.verify.fresh_storage)
+            .unwrap_or(true);
+        let _ephemeral_guard = if use_fresh {
+            Some(client::EphemeralVerifySession::spawn(&app_dir)?)
+        } else {
+            None
+        };
 
         let (eval_rep, _) =
             client::ensure_session_and_send(&app_dir, true, SessionCommand::Eval)?;
@@ -106,6 +139,10 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                 hint: Some("Check app.toml entry and console/runtime boot errors.".into()),
             });
         } else {
+            // Wait for any in-flight startup `potto:sys` IPC calls (e.g. SQLite schema/seeding or
+            // `$DATA` hydration in useEffect) to settle so initial inspect & contracts never race.
+            wait_for_bootstrap_ipc_quiescence(&app_dir);
+
             // Optional settle delay (`--wait-ms` or `[verify] wait_ms`) so async bootstrap /
             // splash fades / debounced canvas layouts settle before the first inspect & screenshot.
             let settle_ms = opts.wait_ms.or(spec_file.verify.wait_ms).unwrap_or(0).min(15_000);
@@ -125,10 +162,16 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
             }
 
             // Determine target viewports:
+            // - CLI `--viewport` overrides `potto.verify.toml` `[verify] viewports`.
             // - Default is ONLY the app's own declared [window] dimensions (zero surprise mobile overflow on desktop apps!).
             let default_vp = (manifest.window.width, manifest.window.height);
+            let raw_vps: &[String] = if !opts.viewports.is_empty() {
+                &opts.viewports
+            } else {
+                &spec_file.verify.viewports
+            };
             let mut viewports: Vec<(u32, u32)> = Vec::new();
-            for raw_vp in &spec_file.verify.viewports {
+            for raw_vp in raw_vps {
                 viewports.push(parse_viewport(raw_vp)?);
             }
             if viewports.is_empty() {
@@ -146,8 +189,16 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                         },
                     )?;
                 }
-                let shot_arg = if vp_idx == 0 && spec_file.contract.is_empty() {
-                    effective_screenshot.clone()
+                let initial_shot_arg = if vp_idx == 0 {
+                    effective_initial_screenshot
+                        .clone()
+                        .or_else(|| {
+                            if spec_file.contract.is_empty() {
+                                effective_screenshot.clone()
+                            } else {
+                                None
+                            }
+                        })
                 } else {
                     None
                 };
@@ -155,21 +206,27 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                     &app_dir,
                     true,
                     SessionCommand::Inspect {
-                        screenshot: shot_arg.clone(),
+                        screenshot: initial_shot_arg.clone(),
                     },
                 )?;
                 if vp_idx == 0
-                    && shot_arg.is_some()
+                    && initial_shot_arg.is_some()
                     && insp_rep.ok
                     && insp_rep.data.get("screenshot_error").is_none()
                 {
-                    saved_screenshot = insp_rep
+                    let resolved_path = insp_rep
                         .data
                         .get("screenshot_path")
                         .or_else(|| insp_rep.data.get("screenshot"))
                         .and_then(Value::as_str)
                         .map(String::from)
-                        .or(shot_arg);
+                        .or(initial_shot_arg);
+                    if effective_initial_screenshot.is_some() {
+                        saved_initial_screenshot = resolved_path.clone();
+                    }
+                    if spec_file.contract.is_empty() && effective_screenshot.is_some() {
+                        saved_screenshot = resolved_path;
+                    }
                 }
                 if vp_idx == 0 && insp_rep.ok {
                     if let Some(pv) = insp_rep.data.get("perf") {
@@ -186,8 +243,10 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                     }
                 }
                 let vp_label = format!("{vw}x{vh}");
-                // 5 core runtime checks per viewport: runtime errors, resource loads, empty root, overlaps, overflow/clipping
-                checks_total += 5;
+                // 8 core runtime checks per viewport: runtime errors, resource/stylesheet loads,
+                // empty root, broken images, overlaps, overflow/clipping, placeholder leaks, media/canvas
+                checks_total += 8;
+                let before_vp_findings = raw_findings.len();
                 if !insp_rep.ok {
                     raw_findings.push(Finding {
                         rule: "runtime.inspect_failed".into(),
@@ -197,7 +256,7 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                         line: None,
                         col: None,
                         selector: None,
-                        viewport: Some(vp_label),
+                        viewport: Some(vp_label.clone()),
                         message: insp_rep
                             .error
                             .unwrap_or_else(|| "inspect failed".into()),
@@ -206,6 +265,36 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                 } else {
                     collect_runtime_findings(&insp_rep.data, &vp_label, profile, &mut raw_findings);
                 }
+                let vp_slice = &raw_findings[before_vp_findings..];
+                viewport_summaries.push(ViewportSummary {
+                    viewport: vp_label,
+                    dom_nodes: insp_rep
+                        .data
+                        .get("perf")
+                        .and_then(|p| p.get("dom_nodes"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize,
+                    viewport_overflow_x: insp_rep
+                        .data
+                        .get("window")
+                        .and_then(|w| w.get("viewport_overflow_x"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    blockers: vp_slice.iter().filter(|f| f.severity == Severity::Blocker).count(),
+                    advisories: vp_slice.iter().filter(|f| f.severity == Severity::Advisory).count(),
+                    canvases: insp_rep
+                        .data
+                        .get("canvases")
+                        .and_then(Value::as_array)
+                        .map(Vec::len)
+                        .unwrap_or(0),
+                    broken_images: insp_rep
+                        .data
+                        .get("broken_images")
+                        .and_then(Value::as_array)
+                        .map(Vec::len)
+                        .unwrap_or(0),
+                });
             }
 
             if resized {
@@ -223,6 +312,7 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
             }
 
             // Layer 3: Declarative Behavioral Contracts (`[[contract]]` in potto.verify.toml)
+            let default_ensure_timeout = spec_file.verify.ensure_timeout_ms.unwrap_or(500);
             for contract in &spec_file.contract {
                 checks_total += 1;
                 if let Some(ref vp_str) = contract.viewport {
@@ -235,7 +325,16 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                         },
                     )?;
                 }
-                let outcome = contracts::run_contract(&app_dir, contract)?;
+                let outcome = contracts::run_contract(&app_dir, contract, default_ensure_timeout)?;
+                if let Some(ref c_shot) = contract.screenshot {
+                    let _ = client::ensure_session_and_send(
+                        &app_dir,
+                        true,
+                        SessionCommand::Inspect {
+                            screenshot: Some(c_shot.clone()),
+                        },
+                    );
+                }
                 if !outcome.ok {
                     raw_findings.push(Finding {
                         rule: format!("contract.{}", contract.name),
@@ -292,6 +391,110 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                 }
             }
 
+            // Collect dynamic `mask_selectors` bounding rects in exact PNG pixel coordinates
+            if baseline_path.is_some() && !spec_file.verify.mask_selectors.is_empty() {
+                if let Ok(sels_js) = serde_json::to_string(&spec_file.verify.mask_selectors) {
+                    if let Ok((rep, _)) = client::ensure_session_and_send(
+                        &app_dir,
+                        true,
+                        SessionCommand::Act {
+                            action: json!({
+                                "op": "eval_js",
+                                "code": format!("return window.__pottoInspect?.getMaskRects ? window.__pottoInspect.getMaskRects({sels_js}) : null;")
+                            }),
+                        },
+                    ) {
+                        if let Some(val) = rep.data.get("value") {
+                            let vw = val.get("vw").and_then(Value::as_f64).unwrap_or(1.0).max(1.0);
+                            let vh = val.get("vh").and_then(Value::as_f64).unwrap_or(1.0).max(1.0);
+                            let fallback_dpr = val.get("dpr").and_then(Value::as_f64).unwrap_or(1.0).max(1.0);
+                            let (sx, sy) = saved_screenshot
+                                .as_deref()
+                                .and_then(|p| visual_diff::png_dimensions(std::path::Path::new(p)).ok())
+                                .map(|(pw, ph)| (pw as f64 / vw, ph as f64 / vh))
+                                .unwrap_or((fallback_dpr, fallback_dpr));
+                            if let Some(arr) = val.get("rects").and_then(Value::as_array) {
+                                for item in arr {
+                                    if let Some(nums) = item.as_array() {
+                                        if nums.len() == 4 {
+                                            let pad = 2.0 * sx.max(sy);
+                                            let x = ((nums[0].as_f64().unwrap_or(0.0) * sx) - pad).max(0.0).floor() as u32;
+                                            let y = ((nums[1].as_f64().unwrap_or(0.0) * sy) - pad).max(0.0).floor() as u32;
+                                            let w = ((nums[2].as_f64().unwrap_or(0.0) * sx) + 2.0 * pad).ceil() as u32;
+                                            let h = ((nums[3].as_f64().unwrap_or(0.0) * sy) + 2.0 * pad).ceil() as u32;
+                                            if w > 0 && h > 0 {
+                                                collected_mask_rects.push((x, y, w, h));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Layer 3.1: Blank/Solid-Color Screenshot Guard (catches CSS opacity:0 / opaque white-screen covers)
+            let check_blank_shot = spec_file
+                .verify
+                .check_blank_screenshot
+                .unwrap_or(profile != VerifyProfile::Migrated);
+            if check_blank_shot {
+                let mut temp_blank_shot: Option<PathBuf> = None;
+                let shot_to_check: Option<PathBuf> = saved_screenshot
+                    .as_deref()
+                    .or(saved_initial_screenshot.as_deref())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_file())
+                    .or_else(|| {
+                        let tmp = std::env::temp_dir().join(format!(
+                            "potto-blank-probe-{}.png",
+                            uuid::Uuid::new_v4()
+                        ));
+                        let tmp_str = tmp.to_string_lossy().into_owned();
+                        if let Ok((shot_rep, _)) = client::ensure_session_and_send(
+                            &app_dir,
+                            true,
+                            SessionCommand::Inspect {
+                                screenshot: Some(tmp_str),
+                            },
+                        ) {
+                            if shot_rep.ok
+                                && shot_rep.data.get("screenshot_error").is_none()
+                                && tmp.is_file()
+                            {
+                                temp_blank_shot = Some(tmp.clone());
+                                return Some(tmp);
+                            }
+                        }
+                        None
+                    });
+                if let Some(ref p) = shot_to_check {
+                    checks_total += 1;
+                    if let Ok(false) = visual_diff::check_png_non_blank(p) {
+                        raw_findings.push(Finding {
+                            rule: "ui.blank_screenshot".into(),
+                            severity: Severity::Blocker,
+                            layer: "runtime".into(),
+                            file: if temp_blank_shot.is_some() {
+                                None
+                            } else {
+                                Some(p.to_string_lossy().into_owned())
+                            },
+                            line: None,
+                            col: None,
+                            selector: Some("body".into()),
+                            viewport: None,
+                            message: "Captured screenshot rendered as a uniform solid single-color blank screen".into(),
+                            hint: Some("Check for full-screen opaque overlays, root opacity: 0, or failed initial paint.".into()),
+                        });
+                    }
+                }
+                if let Some(tmp) = temp_blank_shot {
+                    let _ = std::fs::remove_file(tmp);
+                }
+            }
+
             // Optional Layer 3.2: Screenshot Visual Regression Diff against `--baseline`
             if let Some(ref base_png) = baseline_path {
                 checks_total += 1;
@@ -316,11 +519,12 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                         )),
                     });
                 } else if let Some(ref actual_png) = saved_screenshot {
-                    let diff_res = visual_diff::compare_png_files(
+                    let diff_res = visual_diff::compare_png_files_with_masks(
                         base_png,
                         std::path::Path::new(actual_png),
                         max_pct,
                         opts.diff_out.as_deref(),
+                        &collected_mask_rects,
                     )?;
                     if !diff_res.ok {
                         raw_findings.push(Finding {
@@ -406,8 +610,10 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
 
     let contracts_total = contract_outcomes.len();
     let contracts_passed = contract_outcomes.iter().filter(|c| c.ok).count();
-    let failed_unique_rules: std::collections::BTreeSet<&str> =
-        blockers.iter().map(|b| b.rule.as_str()).collect();
+    let failed_unique_rules: std::collections::BTreeSet<(&str, Option<&str>)> = blockers
+        .iter()
+        .map(|b| (b.rule.as_str(), b.viewport.as_deref()))
+        .collect();
     let checks_passed = checks_total.saturating_sub(failed_unique_rules.len());
     let ok = blockers.is_empty();
 
@@ -427,9 +633,14 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    // Re-hash after writing any in-app screenshot so `potto verify --screenshot shot.png &&
-    // potto pack --verified` never treats verify's own screenshot output as a source edit.
-    if saved_screenshot.is_some() {
+    // Re-hash after writing any in-app screenshot/diff so `potto verify --screenshot shot.png &&
+    // potto pack --verified` never treats verify's own PNG outputs as a source edit.
+    let wrote_contract_shot = spec_file.contract.iter().any(|c| c.screenshot.is_some());
+    if saved_screenshot.is_some()
+        || saved_initial_screenshot.is_some()
+        || wrote_contract_shot
+        || opts.diff_out.is_some()
+    {
         if let Ok(refreshed) = compute_source_sha256(&app_dir) {
             source_sha256 = refreshed;
         }
@@ -455,6 +666,7 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
             fuzz_steps: fuzz_outcome.as_ref().map(|f| f.steps_executed).unwrap_or(0),
         },
         perf: perf_metrics,
+        viewports: viewport_summaries,
         visual_diff: visual_diff_outcome,
         blockers,
         advisories,
@@ -464,6 +676,7 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
         regression,
         rollback_hint,
         snapshot_id,
+        initial_screenshot: saved_initial_screenshot,
         screenshot: saved_screenshot,
     };
 
@@ -613,6 +826,22 @@ fn collect_runtime_findings(
             let Some(path) = req.get("path").and_then(Value::as_str) else {
                 continue;
             };
+            let clean_path = path.split(['?', '#']).next().unwrap_or(path);
+            let is_css = clean_path.to_ascii_lowercase().ends_with(".css");
+            if is_css {
+                out.push(Finding {
+                    rule: "runtime.stylesheet_failed".into(),
+                    severity: Severity::Blocker,
+                    layer: "runtime".into(),
+                    file: Some(path.to_string()),
+                    line: None,
+                    col: None,
+                    selector: Some("link".into()),
+                    viewport: Some(viewport.into()),
+                    message: format!("Local stylesheet request failed with HTTP {status}: {path}"),
+                    hint: Some("Verify the stylesheet file exists and is valid CSS.".into()),
+                });
+            }
             if already_reported.iter().any(|u| u == path || u.ends_with(path)) {
                 continue;
             }
@@ -710,6 +939,10 @@ fn collect_runtime_findings(
                 "TEXT_TRUNCATION" => {
                     let txt = issue.get("text").and_then(Value::as_str).unwrap_or("");
                     let tag = issue.get("tag").and_then(Value::as_str).unwrap_or("element");
+                    let sel = issue
+                        .get("selector")
+                        .and_then(Value::as_str)
+                        .unwrap_or(tag);
                     let severity = match profile {
                         VerifyProfile::Strict => Severity::Blocker,
                         VerifyProfile::Migrated | VerifyProfile::Standard => Severity::Advisory,
@@ -721,16 +954,20 @@ fn collect_runtime_findings(
                         file: None,
                         line: None,
                         col: None,
-                        selector: Some(tag.into()),
+                        selector: Some(sel.into()),
                         viewport: Some(viewport.into()),
-                        message: format!("Clipped text in <{tag}>: \"{txt}\""),
+                        message: format!("Clipped text in `{sel}`: \"{txt}\""),
                         hint: Some("Give the container more space, allow wrapping, or set `text-overflow: ellipsis` / `data-potto-ellipsis-ok`.".into()),
                     });
                 }
                 "ZERO_SIZE_VISIBLE" => {
                     let tag = issue.get("tag").and_then(Value::as_str).unwrap_or("element");
-                    let id = issue.get("id").and_then(Value::as_str);
-                    let sel = id.map(|i| format!("#{i}")).unwrap_or_else(|| tag.to_string());
+                    let sel = issue
+                        .get("selector")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                        .or_else(|| issue.get("id").and_then(Value::as_str).map(|i| format!("#{i}")))
+                        .unwrap_or_else(|| tag.to_string());
                     let severity = match profile {
                         VerifyProfile::Strict => Severity::Blocker,
                         VerifyProfile::Migrated | VerifyProfile::Standard => Severity::Advisory,
@@ -748,7 +985,149 @@ fn collect_runtime_findings(
                         hint: Some("Check CSS flex/grid sizing or hide inactive panels with `display: none`.".into()),
                     });
                 }
+                "BROKEN_IMAGE" => {
+                    let sel = issue.get("selector").and_then(Value::as_str).unwrap_or("img");
+                    let src = issue.get("src").and_then(Value::as_str).unwrap_or("");
+                    let severity = match profile {
+                        VerifyProfile::Migrated => Severity::Advisory,
+                        VerifyProfile::Standard | VerifyProfile::Strict => Severity::Blocker,
+                    };
+                    out.push(Finding {
+                        rule: "ui.broken_image".into(),
+                        severity,
+                        layer: "runtime".into(),
+                        file: if src.is_empty() { None } else { Some(src.to_string()) },
+                        line: None,
+                        col: None,
+                        selector: Some(sel.into()),
+                        viewport: Some(viewport.into()),
+                        message: format!("Visible image `{sel}` failed to decode (naturalWidth == 0): {src}"),
+                        hint: Some("Verify image path/bytes, declare dynamic asset folders in `[build].raw_dirs`, or mark intentional placeholders with `data-potto-ignore-image`.".into()),
+                    });
+                }
+                "STYLESHEET_FAILED" => {
+                    let href = issue.get("href").and_then(Value::as_str).unwrap_or("");
+                    let already = out.iter().any(|f| {
+                        f.rule == "runtime.stylesheet_failed"
+                            && f.file.as_deref().map(|p| href.ends_with(p) || p.ends_with(href)).unwrap_or(false)
+                    });
+                    if already {
+                        continue;
+                    }
+                    let sel = issue.get("selector").and_then(Value::as_str).unwrap_or("link");
+                    out.push(Finding {
+                        rule: "runtime.stylesheet_failed".into(),
+                        severity: Severity::Blocker,
+                        layer: "runtime".into(),
+                        file: if href.is_empty() { None } else { Some(href.to_string()) },
+                        line: None,
+                        col: None,
+                        selector: Some(sel.into()),
+                        viewport: Some(viewport.into()),
+                        message: format!("Local stylesheet failed to load: {href}"),
+                        hint: Some("Verify the stylesheet file exists and is valid CSS.".into()),
+                    });
+                }
+                "FONT_LOAD_FAILED" => {
+                    let family = issue.get("family").and_then(Value::as_str).unwrap_or("unknown");
+                    let severity = match profile {
+                        VerifyProfile::Strict => Severity::Blocker,
+                        VerifyProfile::Migrated | VerifyProfile::Standard => Severity::Advisory,
+                    };
+                    out.push(Finding {
+                        rule: "ui.font_load_failed".into(),
+                        severity,
+                        layer: "runtime".into(),
+                        file: None,
+                        line: None,
+                        col: None,
+                        selector: Some(family.into()),
+                        viewport: Some(viewport.into()),
+                        message: format!("Web font face `{family}` failed to load"),
+                        hint: Some("Bundle `.woff2` fonts locally or verify `potto sync` mirrored CSS font URLs.".into()),
+                    });
+                }
+                "PLACEHOLDER_LEAK" => {
+                    let sel = issue.get("selector").and_then(Value::as_str).unwrap_or("element");
+                    let token = issue.get("token").and_then(Value::as_str).unwrap_or("undefined");
+                    let txt = issue.get("text").and_then(Value::as_str).unwrap_or("");
+                    let severity = match profile {
+                        VerifyProfile::Migrated => Severity::Advisory,
+                        VerifyProfile::Standard | VerifyProfile::Strict => Severity::Blocker,
+                    };
+                    out.push(Finding {
+                        rule: "ui.placeholder_leak".into(),
+                        severity,
+                        layer: "runtime".into(),
+                        file: None,
+                        line: None,
+                        col: None,
+                        selector: Some(sel.into()),
+                        viewport: Some(viewport.into()),
+                        message: format!("Unintended JS value `{token}` rendered in `{sel}`: \"{txt}\""),
+                        hint: Some("Guard missing/NaN values before rendering, or mark intentional technical strings with `data-potto-ignore-text`.".into()),
+                    });
+                }
                 _ => {}
+            }
+        }
+    }
+
+    // 3. Whole-viewport horizontal overflow (`window.viewport_overflow_x`)
+    let vp_ov_x = report
+        .get("window")
+        .and_then(|w| w.get("viewport_overflow_x"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if vp_ov_x > 4 {
+        let severity = match profile {
+            VerifyProfile::Strict => Severity::Blocker,
+            VerifyProfile::Migrated | VerifyProfile::Standard => Severity::Advisory,
+        };
+        out.push(Finding {
+            rule: "ui.viewport_overflow_x".into(),
+            severity,
+            layer: "runtime".into(),
+            file: None,
+            line: None,
+            col: None,
+            selector: Some("html".into()),
+            viewport: Some(viewport.into()),
+            message: format!("Document overflows viewport horizontally by {vp_ov_x}px at {viewport}"),
+            hint: Some("Eliminate wide fixed-width blocks or add responsive breakpoints / overflow-x containers.".into()),
+        });
+    }
+
+    // 4. Blank visible `<canvas>` check (Advisory in standard/migrated, Blocker in strict)
+    if let Some(canvases) = report.get("canvases").and_then(Value::as_array) {
+        for c in canvases {
+            let non_blank = c.get("non_blank").and_then(Value::as_bool);
+            let rect = c.get("rect").and_then(Value::as_array);
+            let (cw, ch) = rect
+                .filter(|r| r.len() == 4)
+                .map(|r| (r[2].as_u64().unwrap_or(0), r[3].as_u64().unwrap_or(0)))
+                .unwrap_or((0, 0));
+            if non_blank == Some(false) && cw >= 32 && ch >= 32 {
+                let sel = c
+                    .get("selector")
+                    .and_then(Value::as_str)
+                    .unwrap_or("canvas");
+                let severity = match profile {
+                    VerifyProfile::Strict => Severity::Blocker,
+                    VerifyProfile::Migrated | VerifyProfile::Standard => Severity::Advisory,
+                };
+                out.push(Finding {
+                    rule: "ui.blank_canvas".into(),
+                    severity,
+                    layer: "runtime".into(),
+                    file: None,
+                    line: None,
+                    col: None,
+                    selector: Some(sel.into()),
+                    viewport: Some(viewport.into()),
+                    message: format!("Visible canvas `{sel}` ({cw}x{ch}) rendered completely blank"),
+                    hint: Some("Verify chart/WebGL draw calls completed or exempt intentional blank drawing canvases via [[allow]].".into()),
+                });
             }
         }
     }
@@ -811,6 +1190,46 @@ fn evaluate_perf_budgets(
     }
 }
 
+fn wait_for_bootstrap_ipc_quiescence(app_dir: &std::path::Path) {
+    let deadline = Instant::now() + std::time::Duration::from_millis(3000);
+    let probe = r#"return window.__pottoInternal?.rpcStats ? window.__pottoInternal.rpcStats() : { pending: 0, total: 0, quietMs: 999999 };"#;
+    let mut first = true;
+    while Instant::now() < deadline {
+        let Ok((rep, _)) = client::ensure_session_and_send(
+            app_dir,
+            true,
+            SessionCommand::Act {
+                action: json!({ "op": "eval_js", "code": probe }),
+            },
+        ) else {
+            return;
+        };
+        let val = rep.data.get("value");
+        let pending = val
+            .and_then(|v| v.get("pending"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let total = val
+            .and_then(|v| v.get("total"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let quiet_ms = val
+            .and_then(|v| v.get("quietMs"))
+            .and_then(Value::as_u64)
+            .unwrap_or(999_999);
+        if pending == 0 && (total == 0 || quiet_ms >= 100) {
+            if first && total == 0 {
+                first = false;
+                std::thread::sleep(std::time::Duration::from_millis(35));
+                continue;
+            }
+            return;
+        }
+        first = false;
+        std::thread::sleep(std::time::Duration::from_millis(35));
+    }
+}
+
 pub fn bail_if_failed(verdict: &Verdict) -> Result<()> {
     if !verdict.ok {
         bail!(
@@ -822,4 +1241,138 @@ pub fn bail_if_failed(verdict: &Verdict) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_findings_profile_matrix_covers_all_media_layout_and_error_rules() {
+        let report = json!({
+            "window": { "width": 390, "height": 844, "viewport_overflow_x": 42 },
+            "perf": { "dom_nodes": 120, "load_ms": 30 },
+            "errors": [
+                { "stage": "runtime", "message": "ReferenceError: foo is not defined", "file": "app.js", "line": 3, "col": 5 },
+                { "stage": "resource", "message": "404", "file": "potto://app/missing.png" },
+                { "stage": "resource", "message": "CDN timeout", "file": "https://cdn.example.com/x.png" },
+                { "stage": "console", "message": "React hydration note" }
+            ],
+            "failed_requests": [
+                { "status": 404, "path": "/missing.png" },
+                { "status": 404, "path": "/__pkg__/missing-chunk.mjs" }
+            ],
+            "canvases": [
+                { "selector": "#chart-dead", "rect": [0, 0, 300, 200], "non_blank": false },
+                { "selector": "#tiny-spacer", "rect": [0, 0, 16, 16], "non_blank": false },
+                { "selector": "#chart-live", "rect": [0, 0, 300, 200], "non_blank": true }
+            ],
+            "layout_issues": [
+                { "code": "ELEMENT_OVERLAP", "selectors": ["#a", "#b"], "intentional_overlay": false, "overlap_area_px": 200 },
+                { "code": "ELEMENT_OVERLAP", "selectors": ["#modal", "#bg"], "intentional_overlay": true, "overlap_area_px": 5000 },
+                { "code": "BROKEN_IMAGE", "selector": "#hero-img", "src": "./broken.png" },
+                { "code": "STYLESHEET_FAILED", "selector": "link", "href": "potto://app/bad.css" },
+                { "code": "FONT_LOAD_FAILED", "family": "Inter" },
+                { "code": "PLACEHOLDER_LEAK", "selector": "#kpi-pct", "token": "undefined", "text": "undefined%" },
+                { "code": "TEXT_TRUNCATION", "tag": "span", "selector": ".badge-title", "text": "Long clipped label" },
+                { "code": "ZERO_SIZE_VISIBLE", "tag": "button", "selector": "#collapsed-btn" }
+            ],
+            "interactive_targets": [{ "ref": "@e1" }]
+        });
+
+        let mut std_out = Vec::new();
+        collect_runtime_findings(&report, "390x844", VerifyProfile::Standard, &mut std_out);
+
+        // Intentional overlay must NEVER appear
+        assert!(!std_out.iter().any(|f| f.message.contains("#modal")));
+        // Duplicate /missing.png from resource + failed_requests must be deduplicated; missing-chunk.mjs reported
+        assert_eq!(std_out.iter().filter(|f| f.rule == "runtime.missing_local_resource").count(), 2);
+        // Blockers in Standard: uncaught_error, missing_local_resource(x2), real overlap, broken_image, stylesheet_failed, placeholder_leak
+        for rule in [
+            "runtime.uncaught_error",
+            "runtime.missing_local_resource",
+            "ui.no_overlap",
+            "ui.broken_image",
+            "runtime.stylesheet_failed",
+            "ui.placeholder_leak",
+        ] {
+            assert!(
+                std_out.iter().any(|f| f.rule == rule && f.severity == Severity::Blocker),
+                "expected Blocker for {rule} in Standard, got: {std_out:?}"
+            );
+        }
+        // Advisories in Standard: external_resource_failed, console_error, font_load_failed, text_truncation, zero_size_visible, viewport_overflow_x, blank_canvas (only #chart-dead, not #tiny-spacer!)
+        assert_eq!(std_out.iter().filter(|f| f.rule == "ui.blank_canvas").count(), 1);
+        assert_eq!(
+            std_out.iter().find(|f| f.rule == "ui.no_text_truncation").unwrap().selector.as_deref(),
+            Some(".badge-title")
+        );
+        for rule in [
+            "runtime.external_resource_failed",
+            "runtime.console_error",
+            "ui.font_load_failed",
+            "ui.no_text_truncation",
+            "ui.zero_size_visible",
+            "ui.viewport_overflow_x",
+            "ui.blank_canvas",
+        ] {
+            assert!(
+                std_out.iter().any(|f| f.rule == rule && f.severity == Severity::Advisory),
+                "expected Advisory for {rule} in Standard"
+            );
+        }
+
+        // Strict promotes ALL advisories to Blocker
+        let mut strict_out = Vec::new();
+        collect_runtime_findings(&report, "390x844", VerifyProfile::Strict, &mut strict_out);
+        assert!(strict_out.iter().all(|f| f.severity == Severity::Blocker));
+
+        // Migrated softens overlap, broken_image, placeholder_leak to Advisory, while keeping uncaught/stylesheet/missing_local Blocker
+        let mut mig_out = Vec::new();
+        collect_runtime_findings(&report, "390x844", VerifyProfile::Migrated, &mut mig_out);
+        for rule in ["ui.no_overlap", "ui.broken_image", "ui.placeholder_leak"] {
+            assert!(mig_out.iter().any(|f| f.rule == rule && f.severity == Severity::Advisory));
+        }
+        for rule in ["runtime.uncaught_error", "runtime.stylesheet_failed", "runtime.missing_local_resource"] {
+            assert!(mig_out.iter().any(|f| f.rule == rule && f.severity == Severity::Blocker));
+        }
+    }
+
+    #[test]
+    fn promotes_blank_screen_console_typeerror_to_blocker_even_in_migrated() {
+        let report = json!({
+            "perf": { "dom_nodes": 12 },
+            "interactive_targets": [],
+            "layout_issues": [{ "code": "EMPTY_ROOT" }],
+            "errors": [
+                { "stage": "console", "message": "TypeError: Cannot read properties of undefined (reading 'map')" }
+            ]
+        });
+        let mut out = Vec::new();
+        collect_runtime_findings(&report, "1280x720", VerifyProfile::Migrated, &mut out);
+        assert!(out.iter().any(|f| f.rule == "runtime.console_error" && f.severity == Severity::Blocker));
+        assert!(out.iter().any(|f| f.rule == "ui.empty_root" && f.severity == Severity::Blocker));
+    }
+
+    #[test]
+    fn evaluate_perf_budgets_checks_dom_and_load_limits() {
+        let perf = PerfMetrics {
+            dom_nodes: 5200,
+            load_ms: Some(900),
+            dom_content_loaded_ms: Some(400),
+            first_paint_ms: Some(500),
+            js_heap_mb: Some(42.0),
+        };
+        let mut checks = 0;
+        let mut out = Vec::new();
+        evaluate_perf_budgets(&perf, None, None, &mut checks, &mut out);
+        assert_eq!(checks, 0);
+        assert!(out.iter().any(|f| f.rule == "perf.dom_nodes_high" && f.severity == Severity::Advisory));
+
+        out.clear();
+        evaluate_perf_budgets(&perf, Some(3000), Some(500), &mut checks, &mut out);
+        assert_eq!(checks, 2);
+        assert!(out.iter().any(|f| f.rule == "perf.dom_budget" && f.severity == Severity::Blocker));
+        assert!(out.iter().any(|f| f.rule == "perf.load_budget" && f.severity == Severity::Blocker));
+    }
 }

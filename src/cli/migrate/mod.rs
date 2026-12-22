@@ -155,19 +155,49 @@ pub(super) struct AutoTransformStats {
 
 pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
     let started = Instant::now();
-    let src_dir = opts
+    let orig_src_dir = opts
         .src_dir
         .canonicalize()
         .with_context(|| format!("source directory not found: {}", opts.src_dir.display()))?;
-    let pkg_path = src_dir.join("package.json");
-    let has_pkg_json = pkg_path.is_file();
-    let has_static_html = ["index.html", "src/index.html", "public/index.html", "src/renderer/index.html"]
+    let mut src_dir = orig_src_dir.clone();
+    let mut monorepo_subdir: Option<String> = None;
+    let mut pkg_path = src_dir.join("package.json");
+    let mut has_pkg_json = pkg_path.is_file();
+    let mut has_static_html = ["index.html", "src/index.html", "public/index.html", "src/renderer/index.html"]
         .iter()
         .any(|p| src_dir.join(p).is_file());
     if !has_pkg_json && !has_static_html {
+        for sub in [
+            "apps/web",
+            "apps/desktop",
+            "apps/client",
+            "apps/app",
+            "packages/web",
+            "packages/app",
+            "packages/client",
+            "frontend",
+            "web",
+            "client",
+            "app",
+            "renderer",
+        ] {
+            let cand = orig_src_dir.join(sub);
+            if cand.join("package.json").is_file() || cand.join("index.html").is_file() {
+                src_dir = cand;
+                pkg_path = src_dir.join("package.json");
+                has_pkg_json = pkg_path.is_file();
+                has_static_html = ["index.html", "src/index.html", "public/index.html"]
+                    .iter()
+                    .any(|p| src_dir.join(p).is_file());
+                monorepo_subdir = Some(sub.to_string());
+                break;
+            }
+        }
+    }
+    if !has_pkg_json && !has_static_html {
         bail!(
             "No package.json or index.html found in {}. `potto migrate` expects a Web/Vite/Electron/Tauri or static HTML project.",
-            src_dir.display()
+            orig_src_dir.display()
         );
     }
 
@@ -180,6 +210,18 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
 
     let mut todos: Vec<MigrateTodo> = Vec::new();
     let mut stats = AutoTransformStats::default();
+    if let Some(ref sub) = monorepo_subdir {
+        todos.push(MigrateTodo {
+            severity: "info",
+            kind: "MONOREPO_FRONTEND_SUBDIR",
+            file: format!("{sub}/package.json"),
+            line: 1,
+            message: format!(
+                "No root package.json found; automatically inspected monorepo frontend subdir `{sub}`."
+            ),
+            hint: format!("Pass `<repo>/{sub}` directly when running a full migration."),
+        });
+    }
     if !has_pkg_json {
         todos.push(MigrateTodo {
             severity: "info",
@@ -501,6 +543,50 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
     let tailwind_detected = todos
         .iter()
         .any(|t| matches!(t.kind, "TAILWIND_BUILD_PLUGIN" | "TAILWIND_DIRECTIVE"));
+    let sass_detected = todos
+        .iter()
+        .any(|t| t.kind.contains("SASS") || t.kind.contains("SCSS"));
+    let has_next_or_ssr = pkg
+        .get("dependencies")
+        .and_then(Value::as_object)
+        .map(|d| {
+            d.contains_key("next")
+                || d.contains_key("nuxt")
+                || d.contains_key("@sveltejs/kit")
+                || d.contains_key("@tanstack/react-start")
+        })
+        .unwrap_or(false);
+    let (rec_strategy, rec_reason) = if !vue_files.is_empty() || has_next_or_ssr {
+        (
+            "REBUILD",
+            if !vue_files.is_empty() {
+                "Vue SFC (.vue) files detected; zero-Node potto ships no Vue compiler. Prefer a clean React/TS + native CSS rebuild or attach a community precompile plugin."
+            } else {
+                "SSR meta-framework (Next.js/Nuxt/SvelteKit) detected; reuse pure domain modules/packages (`HYBRID`) or rebuild UI shell in zero-Node React/TS + native CSS (`REBUILD`)."
+            },
+        )
+    } else if tailwind_detected || sass_detected || blocking_todos > 0 {
+        (
+            "HYBRID",
+            "Core TS/JS logic and npm runtime packages can be reused directly while replacing bundler-coupled CSS/UI shell (Tailwind/Sass/MUI/Semi-UI) with native CSS, or attaching a BYO precompile hook under `[plugins]`.",
+        )
+    } else {
+        (
+            "MIGRATE",
+            "Pure ESM/TS/React/HTML project with zero bundler lock-in — ready for direct zero-Node migration.",
+        )
+    };
+    let strategy_recommendation = json!({
+        "strategy": rec_strategy,
+        "reason": rec_reason,
+        "signals": {
+            "vue_sfc_files": vue_files.len(),
+            "tailwind_detected": tailwind_detected,
+            "sass_detected": sass_detected,
+            "ssr_framework_detected": has_next_or_ssr,
+            "blocking_todos": blocking_todos,
+        }
+    });
     let user_decision_required = if tailwind_detected {
         json!({
             "topic": "tailwind_css",
@@ -562,6 +648,7 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
             "total": todos.len(),
         },
         "tailwind_detected": tailwind_detected,
+        "strategy_recommendation": strategy_recommendation,
         "user_decision_required": user_decision_required,
         "sync": sync_report,
         "sync_error": sync_error,

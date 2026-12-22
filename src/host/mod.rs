@@ -1,4 +1,6 @@
 #[cfg(target_os = "macos")]
+pub mod macos_hotkey;
+#[cfg(target_os = "macos")]
 pub mod macos_menu;
 pub mod protocol;
 #[cfg(feature = "dev-cli")]
@@ -23,9 +25,7 @@ use std::collections::VecDeque;
 #[cfg(feature = "dev-cli")]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
-#[cfg(feature = "dev-cli")]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
 pub const PROTOCOL_SCHEME: &str = "potto";
@@ -135,29 +135,93 @@ pub enum HostEvent {
         reply: oneshot::Sender<SessionReply>,
     },
     WebViewIpc {
+        label: String,
         raw: String,
     },
     EvalScript {
+        label: Option<String>,
         script: String,
     },
     SetTitle {
+        label: String,
         title: String,
     },
     Resize {
+        label: String,
         width: u32,
         height: u32,
     },
     SetZoom {
+        label: String,
         scale: f64,
     },
     SetCloseGuard {
+        label: String,
         enabled: bool,
     },
-    StartDragging,
-    ToggleMaximize,
-    CloseWindow,
+    StartDragging {
+        label: String,
+    },
+    ToggleMaximize {
+        label: String,
+    },
+    CloseWindow {
+        label: String,
+    },
     QueryFullscreen {
+        label: String,
         reply: oneshot::Sender<bool>,
+    },
+    OpenWindow {
+        options: serde_json::Value,
+        reply: oneshot::Sender<Result<serde_json::Value, String>>,
+    },
+    ListWindows {
+        reply: oneshot::Sender<Vec<String>>,
+    },
+    FocusWindow {
+        label: String,
+        reply: oneshot::Sender<bool>,
+    },
+    EmitWindowMessage {
+        from: String,
+        target: String,
+        event: String,
+        payload: serde_json::Value,
+    },
+    SetCustomMenu {
+        menus: Vec<serde_json::Value>,
+        reply: oneshot::Sender<bool>,
+    },
+    SetTray {
+        title: Option<String>,
+        tooltip: Option<String>,
+        icon_bytes: Option<Vec<u8>>,
+        items: Option<Vec<serde_json::Value>>,
+        reply: oneshot::Sender<bool>,
+    },
+    RemoveTray {
+        reply: oneshot::Sender<bool>,
+    },
+    RegisterShortcut {
+        accelerator: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    UnregisterShortcut {
+        accelerator: String,
+        reply: oneshot::Sender<bool>,
+    },
+    ListShortcuts {
+        reply: oneshot::Sender<Vec<String>>,
+    },
+    MenuClick {
+        id: String,
+    },
+    TrayClick {
+        id: String,
+    },
+    GlobalShortcut {
+        accelerator: String,
     },
     #[cfg(feature = "dev-cli")]
     DevReload,
@@ -172,6 +236,7 @@ pub struct SharedAppState {
     pub app_dir: PathBuf,
     pub manifest: AppManifest,
     pub policy: PermissionPolicy,
+    pub db_conn: Arc<Mutex<Option<(PathBuf, rusqlite::Connection)>>>,
     pub events: Arc<EventBus>,
     pub pak: Option<Arc<PakArchive>>,
     pub import_map: BTreeMap<String, String>,

@@ -8,6 +8,17 @@
   const dropListeners = new Set();
   const dragEventListeners = new Set();
   const eventListeners = new Set();
+  const windowMessageListeners = new Set();
+  const activeWebStreams = new Map();
+  let nextWebStreamId = 1;
+  const winChannel = typeof BroadcastChannel === "function" ? new BroadcastChannel("potto:win") : null;
+  if (winChannel) {
+    winChannel.onmessage = (ev) => {
+      for (const cb of windowMessageListeners) {
+        try { cb(ev.data); } catch (e) { console.error(e); }
+      }
+    };
+  }
   const pickedFiles = new Map();
   let nextPickId = 1;
   const LS_PREFIX = "potto:web:fs:";
@@ -195,6 +206,7 @@
       },
       mkdir: async () => ({ ok: true }),
       homeDir: async () => "/web-home",
+      dataDir: async () => "$DATA",
       exists: async (path) => {
         const has = pickedFiles.has(path)
           || localStorage.getItem(LS_PREFIX + path) !== null
@@ -233,7 +245,48 @@
         return String(path);
       },
     }),
+    app: Object.freeze({
+      paths: async () => ({
+        appId: "web",
+        name: document.title || "Potto Web App",
+        version: "0.0.0",
+        dataDir: "$DATA",
+        cacheDir: "$CACHE",
+        appDir: ".",
+      }),
+      checkUpdate: async (url) => {
+        const resp = await window.fetch(url, { headers: { Accept: "application/json" } });
+        if (!resp.ok) throw webErr("NET_ERROR", `update manifest failed with HTTP ${resp.status}`);
+        const m = await resp.json();
+        return {
+          updateAvailable: false,
+          currentVersion: "0.0.0",
+          latestVersion: String(m.version || "0.0.0"),
+          platform: "web",
+          url: m.url || null,
+          sha256: m.sha256 || null,
+          notes: m.notes || null,
+          pubDate: m.pub_date || m.pubDate || null,
+        };
+      },
+    }),
     win: Object.freeze({
+      label: "main",
+      open: async (opts = {}) => {
+        const w = window.open(opts.url || "./", opts.label || "_blank");
+        return { ok: Boolean(w), label: opts.label || "popup", alreadyOpen: false };
+      },
+      list: async () => ["main"],
+      focus: async () => { window.focus(); return { ok: true, focused: true }; },
+      emit: async (target, event, payload = null) => {
+        const msg = { from: "main", target, event, payload };
+        if (winChannel) winChannel.postMessage(msg);
+        return { ok: true };
+      },
+      onMessage: (cb) => {
+        windowMessageListeners.add(cb);
+        return () => windowMessageListeners.delete(cb);
+      },
       setTitle: async (title) => {
         document.title = String(title ?? "");
         return { ok: true };
@@ -253,6 +306,34 @@
         const handler = () => cb(Boolean(document.fullscreenElement));
         document.addEventListener("fullscreenchange", handler);
         return () => document.removeEventListener("fullscreenchange", handler);
+      },
+    }),
+    menu: Object.freeze({
+      set: async () => ({ ok: false, applied: false }),
+      onClick: () => () => {},
+    }),
+    tray: Object.freeze({
+      set: async () => ({ ok: false, applied: false }),
+      remove: async () => ({ ok: true, removed: false }),
+      onClick: () => () => {},
+    }),
+    shortcut: Object.freeze({
+      register: async () => ({ ok: false, accelerator: "" }),
+      unregister: async () => ({ ok: true, removed: false }),
+      list: async () => [],
+      onTrigger: () => () => {},
+    }),
+    notify: Object.freeze({
+      send: async (opts = {}) => {
+        if (typeof Notification === "undefined") return { ok: false, delivered: false };
+        if (Notification.permission === "default") {
+          try { await Notification.requestPermission(); } catch (_) {}
+        }
+        if (Notification.permission === "granted") {
+          new Notification(String(opts.title || ""), { body: String(opts.body || "") });
+          return { ok: true, delivered: true };
+        }
+        return { ok: false, delivered: false };
       },
     }),
     drop: Object.freeze({
@@ -301,6 +382,102 @@
         resp.headers.forEach((v, k) => { headers[k] = v; });
         const body = await resp.text();
         return { status: resp.status, ok: resp.ok, url: resp.url, headers, body };
+      },
+      abortStream: async (id) => {
+        const ctrl = activeWebStreams.get(id);
+        if (ctrl) {
+          ctrl.abort();
+          activeWebStreams.delete(id);
+          return { ok: true, aborted: true };
+        }
+        return { ok: true, aborted: false };
+      },
+      fetchStream: async (url, opts = {}) => {
+        const id = `ws_${nextWebStreamId++}`;
+        const ctrl = new AbortController();
+        activeWebStreams.set(id, ctrl);
+        const resp = await window.fetch(url, {
+          method: opts.method || "GET",
+          headers: opts.headers || undefined,
+          body: opts.body,
+          signal: ctrl.signal,
+        });
+        const headers = {};
+        resp.headers.forEach((v, k) => { headers[k] = v; });
+        const reader = resp.body ? resp.body.getReader() : null;
+        const decoder = new TextDecoder();
+        const queue = [];
+        let waiting = null;
+        let finished = false;
+        let streamErr = null;
+        let resolveDone, rejectDone;
+        const done = new Promise((res, rej) => { resolveDone = res; rejectDone = rej; });
+        done.catch(() => {});
+
+        (async () => {
+          let totalBytes = 0;
+          try {
+            if (reader) {
+              while (true) {
+                const { value, done: d } = await reader.read();
+                if (d) break;
+                totalBytes += value.byteLength;
+                const text = decoder.decode(value, { stream: true });
+                if (text) {
+                  if (typeof opts.onChunk === "function") opts.onChunk(text);
+                  if (waiting) {
+                    const w = waiting; waiting = null;
+                    w.resolve({ value: text, done: false });
+                  } else {
+                    queue.push(text);
+                  }
+                }
+              }
+              const tail = decoder.decode();
+              if (tail) {
+                if (typeof opts.onChunk === "function") opts.onChunk(tail);
+                if (waiting) {
+                  const w = waiting; waiting = null;
+                  w.resolve({ value: tail, done: false });
+                } else {
+                  queue.push(tail);
+                }
+              }
+            }
+            finished = true;
+            activeWebStreams.delete(id);
+            if (typeof opts.onEnd === "function") opts.onEnd({ totalBytes });
+            if (waiting) { const w = waiting; waiting = null; w.resolve({ value: undefined, done: true }); }
+            resolveDone({ totalBytes });
+          } catch (err) {
+            streamErr = err;
+            finished = true;
+            activeWebStreams.delete(id);
+            if (typeof opts.onError === "function") opts.onError(err);
+            if (waiting) { const w = waiting; waiting = null; w.reject(err); }
+            rejectDone(err);
+          }
+        })();
+
+        return {
+          id,
+          status: resp.status,
+          ok: resp.ok,
+          url: resp.url,
+          headers,
+          done,
+          abort: async () => { ctrl.abort(); activeWebStreams.delete(id); return { ok: true, aborted: true }; },
+          [Symbol.asyncIterator]() {
+            return {
+              next() {
+                if (queue.length > 0) return Promise.resolve({ value: queue.shift(), done: false });
+                if (streamErr) return Promise.reject(streamErr);
+                if (finished) return Promise.resolve({ value: undefined, done: true });
+                return new Promise((resolve, reject) => { waiting = { resolve, reject }; });
+              },
+            };
+          },
+        };
       },
     }),
     db: Object.freeze({

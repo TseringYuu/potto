@@ -56,8 +56,14 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
     let mut sign_note = String::new();
 
     if cfg!(target_os = "macos") {
-        let status = Command::new("codesign")
-            .args(["--force", "--deep", "--sign", sign_identity])
+        let mut sign_cmd = Command::new("codesign");
+        sign_cmd.args(["--force", "--deep"]);
+        if sign_identity != "-" {
+            // Hardened runtime + secure timestamp are required by Apple Notarization.
+            sign_cmd.args(["--options", "runtime", "--timestamp"]);
+        }
+        let status = sign_cmd
+            .args(["--sign", sign_identity])
             .arg(&bundle_dir)
             .output()
             .context("failed to execute macOS codesign")?;
@@ -75,11 +81,52 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
         sign_note = "assembled unsigned .app off-macOS; sign on macOS before distribution".into();
     }
 
+    // Optional macOS DMG packaging (`--dmg`) with /Applications drag-install symlink
+    let mut dmg_path_out: Option<String> = None;
+    let mut dmg_bytes_out: Option<u64> = None;
+    if opts.dmg {
+        if !cfg!(target_os = "macos") {
+            bail!("--dmg packaging is only supported on macOS");
+        }
+        let dmg_path = build_macos_dmg(&opts.out_dir, &bundle_dir, &app_name)?;
+        if sign_identity != "-" {
+            let _ = Command::new("codesign")
+                .args(["--force", "--timestamp", "--sign", sign_identity])
+                .arg(&dmg_path)
+                .output();
+        }
+        dmg_bytes_out = fs::metadata(&dmg_path).ok().map(|m| m.len());
+        dmg_path_out = Some(dmg_path.to_string_lossy().into_owned());
+    }
+
+    // Optional Apple Notarization (`--notarize <keychain-profile>`) + stapling
+    let mut notarized = false;
+    let mut notarize_note: Option<String> = None;
+    if let Some(ref profile) = opts.notarize_profile {
+        if !cfg!(target_os = "macos") {
+            bail!("--notarize is only supported on macOS");
+        }
+        if sign_identity == "-" {
+            bail!("Apple notarization requires a real Developer ID certificate via --sign <identity>");
+        }
+        let (ok_not, note) = notarize_and_staple(
+            &bundle_dir,
+            dmg_path_out.as_deref().map(Path::new),
+            profile,
+        )?;
+        notarized = ok_not;
+        if !note.is_empty() {
+            notarize_note = Some(note);
+        }
+    }
+
     let total_bytes = dir_size_bytes(&bundle_dir);
     Ok(json!({
         "ok": true,
         "target": "macos",
         "output": bundle_dir.to_string_lossy(),
+        "dmg": dmg_path_out,
+        "dmg_bytes": dmg_bytes_out,
         "duration_ms": started.elapsed().as_millis(),
         "bundle_bytes": total_bytes,
         "runtime_flavor": runtime_flavor,
@@ -92,8 +139,119 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
         "sign_identity": sign_identity,
         "sign_verified": sign_verified,
         "sign_note": if sign_note.is_empty() { Value::Null } else { Value::String(sign_note) },
+        "notarized": notarized,
+        "notarize_note": notarize_note,
         "warnings": warnings,
     }))
+}
+
+fn build_macos_dmg(out_dir: &Path, bundle_dir: &Path, app_name: &str) -> Result<std::path::PathBuf> {
+    let dmg_path = out_dir.join(format!("{app_name}.dmg"));
+    if dmg_path.exists() {
+        let _ = fs::remove_file(&dmg_path);
+    }
+    let staging = std::env::temp_dir().join(format!(
+        "potto-dmg-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&staging)?;
+    let bundle_name = bundle_dir
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("invalid .app bundle path"))?;
+    let cp_status = Command::new("/bin/cp")
+        .args(["-R"])
+        .arg(bundle_dir)
+        .arg(staging.join(bundle_name))
+        .output()
+        .context("failed to stage .app for DMG")?;
+    if !cp_status.status.success() {
+        let _ = fs::remove_dir_all(&staging);
+        bail!(
+            "failed to copy .app into DMG staging dir: {}",
+            String::from_utf8_lossy(&cp_status.stderr)
+        );
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink("/Applications", staging.join("Applications"));
+    }
+
+    let hdi = Command::new("/usr/bin/hdiutil")
+        .args(["create", "-volname", app_name, "-srcfolder"])
+        .arg(&staging)
+        .args(["-ov", "-format", "UDZO"])
+        .arg(&dmg_path)
+        .output()
+        .context("failed to run macOS hdiutil")?;
+    let _ = fs::remove_dir_all(&staging);
+    if !hdi.status.success() {
+        bail!(
+            "hdiutil create failed: {}",
+            String::from_utf8_lossy(&hdi.stderr).trim()
+        );
+    }
+    Ok(dmg_path)
+}
+
+fn notarize_and_staple(
+    bundle_dir: &Path,
+    dmg_opt: Option<&Path>,
+    keychain_profile: &str,
+) -> Result<(bool, String)> {
+    let mut temp_zip: Option<std::path::PathBuf> = None;
+    let submit_target = if let Some(dmg) = dmg_opt {
+        dmg.to_path_buf()
+    } else {
+        let z = std::env::temp_dir().join(format!(
+            "potto-notarize-{}-{}.zip",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ditto = Command::new("/usr/bin/ditto")
+            .args(["-c", "-k", "--keepParent"])
+            .arg(bundle_dir)
+            .arg(&z)
+            .output()
+            .context("failed to zip .app for notarization via ditto")?;
+        if !ditto.status.success() {
+            bail!(
+                "ditto zip failed: {}",
+                String::from_utf8_lossy(&ditto.stderr).trim()
+            );
+        }
+        temp_zip = Some(z.clone());
+        z
+    };
+
+    let submit = Command::new("/usr/bin/xcrun")
+        .args(["notarytool", "submit"])
+        .arg(&submit_target)
+        .args(["--keychain-profile", keychain_profile, "--wait"])
+        .output()
+        .context("failed to execute xcrun notarytool")?;
+    if let Some(z) = temp_zip {
+        let _ = fs::remove_file(z);
+    }
+    if !submit.status.success() {
+        let msg = String::from_utf8_lossy(&submit.stderr).trim().to_string();
+        return Ok((false, format!("notarytool submit failed: {msg}")));
+    }
+
+    let staple_target = dmg_opt.unwrap_or(bundle_dir);
+    let staple = Command::new("/usr/bin/xcrun")
+        .args(["stapler", "staple"])
+        .arg(staple_target)
+        .output();
+    let stapled = staple.map(|o| o.status.success()).unwrap_or(false);
+    Ok((
+        true,
+        if stapled {
+            "notarized and stapled".into()
+        } else {
+            "notarized (stapler returned non-zero)".into()
+        },
+    ))
 }
 
 fn embed_macos_icon(app_dir: &Path, manifest: &AppManifest, res_dir: &Path) -> Result<bool> {

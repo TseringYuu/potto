@@ -147,12 +147,14 @@ fn cmd_check(args: &[String]) -> Result<()> {
     let _policy = PermissionPolicy::from_config(&dir, &manifest.permissions)?;
     let cfg = TranspileConfig::from_manifest(&dir, &manifest);
     let syntax_errors = transpiler::check_app_scripts(&dir, &cfg)?;
+    let reach = crate::core::pack_graph::collect_reachable_files_with_warnings(&dir, &manifest)?;
     let ok = syntax_errors.is_empty();
     emit(&json!({
         "ok": ok,
         "app_dir": dir.canonicalize().unwrap_or(dir),
         "manifest": manifest,
         "diagnostics": syntax_errors,
+        "warnings": reach.warnings,
     }), json_mode);
     if !ok {
         if json_mode {
@@ -166,9 +168,11 @@ fn cmd_check(args: &[String]) -> Result<()> {
 fn cmd_verify(args: &[String]) -> Result<()> {
     let (mut dir, mut dir_set, mut json_mode, mut static_only) =
         (PathBuf::from("."), false, false, false);
-    let (mut profile, mut fuzz_steps, mut fuzz_seed, mut screenshot, mut verdict_out) =
+    let (mut profile, mut fuzz_steps, mut fuzz_seed, mut screenshot, mut initial_screenshot, mut verdict_out) =
+        (None, None, None, None, None, None);
+    let (mut baseline, mut max_diff_pct, mut diff_out, mut wait_ms, mut fresh_storage) =
         (None, None, None, None, None);
-    let (mut baseline, mut max_diff_pct, mut diff_out, mut wait_ms) = (None, None, None, None);
+    let mut viewports: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -177,17 +181,30 @@ fn cmd_verify(args: &[String]) -> Result<()> {
                 profile = Some(args.get(i).ok_or_else(|| anyhow!("--profile needs value (migrated|standard|strict)"))?.clone());
             }
             "--static-only" => static_only = true,
+            "--fresh-storage" => fresh_storage = Some(true),
+            "--keep-storage" => fresh_storage = Some(false),
             "--fuzz" => {
                 i += 1;
                 fuzz_steps = Some(args.get(i).ok_or_else(|| anyhow!("--fuzz needs integer step count"))?.parse()?);
             }
-            "--seed" => {
+            "--seed" | "--fuzz-seed" => {
                 i += 1;
                 fuzz_seed = Some(args.get(i).ok_or_else(|| anyhow!("--seed needs integer"))?.parse()?);
+            }
+            "--viewport" | "--viewports" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| anyhow!("--viewport needs WxH (e.g. 375x812)"))?;
+                for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    viewports.push(part.to_string());
+                }
             }
             "--screenshot" => {
                 i += 1;
                 screenshot = Some(args.get(i).ok_or_else(|| anyhow!("--screenshot needs path"))?.clone());
+            }
+            "--initial-screenshot" => {
+                i += 1;
+                initial_screenshot = Some(args.get(i).ok_or_else(|| anyhow!("--initial-screenshot needs path"))?.clone());
             }
             "--baseline" => {
                 i += 1;
@@ -226,11 +243,14 @@ fn cmd_verify(args: &[String]) -> Result<()> {
         fuzz_steps,
         fuzz_seed,
         screenshot,
+        initial_screenshot,
         baseline,
         max_diff_pct,
         diff_out,
         verdict_out,
         wait_ms,
+        fresh_storage,
+        viewports,
     })?;
     emit(&serde_json::to_value(&verdict)?, json_mode);
     if !verdict.ok {
@@ -307,38 +327,66 @@ fn cmd_inspect(args: &[String]) -> Result<()> {
 }
 
 fn cmd_act(args: &[String]) -> Result<()> {
-    let (mut dir, mut json_mode, mut hold_ms, mut cancel_dialog, mut click_at, mut pos, mut i) =
-        (PathBuf::from("."), false, 0u64, false, None::<String>, Vec::new(), 0);
+    let (mut dir, mut json_mode, mut hold_ms, mut cancel_dialog, mut click_at, mut pointer_mode, mut steps, mut pos, mut i) =
+        (PathBuf::from("."), false, 0u64, false, None::<String>, false, 8u32, Vec::new(), 0);
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "USAGE:\n  potto act [--dir <dir>] click (<@ref|css> | --at <x,y>) [--json]\n  potto act [--dir <dir>] type|set <@ref|css> <text> [--json]\n  potto act [--dir <dir>] key <key|chord> [target] [--hold-ms <ms>] [--json]\n  potto act [--dir <dir>] scroll <dx> <dy> [target] [--json]\n  potto act [--dir <dir>] resize <w> <h> [--json]\n  potto act [--dir <dir>] mock-dialog (<path> | --cancel) [--json]\n  potto act [--dir <dir>] eval-js <expr-or-async-body> [--json]"
+                    "USAGE:\n  potto act [--dir <dir>] click (<@ref|css> | --at <x,y>) [--pointer] [--json]\n  potto act [--dir <dir>] pointer-click (<@ref|css> | --at <x,y>) [--json]\n  potto act [--dir <dir>] drag <from-sel|x,y> <to-sel|x,y> [--steps <n>] [--json]\n  potto act [--dir <dir>] type|set <@ref|css> <text> [--json]\n  potto act [--dir <dir>] key <key|chord> [target] [--hold-ms <ms>] [--json]\n  potto act [--dir <dir>] scroll <dx> <dy> [target] [--json]\n  potto act [--dir <dir>] resize <w> <h> [--json]\n  potto act [--dir <dir>] mock-dialog (<path> | --cancel) [--json]\n  potto act [--dir <dir>] eval-js <expr-or-async-body> [--json]"
                 );
                 return Ok(());
             }
             "--dir" => { i += 1; dir = PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--dir needs path"))?); }
             "--hold-ms" => { i += 1; hold_ms = args.get(i).ok_or_else(|| anyhow!("--hold-ms needs integer"))?.parse()?; }
             "--at" => { i += 1; click_at = Some(args.get(i).ok_or_else(|| anyhow!("--at needs x,y"))?.clone()); }
+            "--steps" => { i += 1; steps = args.get(i).ok_or_else(|| anyhow!("--steps needs integer"))?.parse()?; }
+            "--pointer" => pointer_mode = true,
             "--cancel" => cancel_dialog = true,
             "--json" => json_mode = true,
             s => pos.push(s.to_string()),
         }
         i += 1;
     }
-    if pos.is_empty() { bail!("usage: potto act [--dir <dir>] <click|type|set|key|scroll|resize|mock-dialog|eval-js> ..."); }
+    if pos.is_empty() { bail!("usage: potto act [--dir <dir>] <click|pointer-click|drag|type|set|key|scroll|resize|mock-dialog|eval-js> ..."); }
     let action = match pos[0].as_str() {
-        "click" => {
+        "click" | "pointer-click" | "pointer_click" => {
+            let is_ptr = pointer_mode || pos[0] != "click";
+            let op_name = if is_ptr { "pointer_click" } else { "click" };
             if let Some(ref at_raw) = click_at {
                 let (xs, ys) = at_raw
                     .split_once(',')
                     .ok_or_else(|| anyhow!("--at expects x,y (e.g. --at 320,240)"))?;
                 let x: f64 = xs.trim().parse().map_err(|_| anyhow!("invalid x in --at '{at_raw}'"))?;
                 let y: f64 = ys.trim().parse().map_err(|_| anyhow!("invalid y in --at '{at_raw}'"))?;
-                json!({ "op": "click", "x": x, "y": y })
+                json!({ "op": op_name, "x": x, "y": y })
             } else {
-                json!({ "op": "click", "target": pos.get(1).ok_or_else(|| anyhow!("click needs target or --at x,y"))? })
+                json!({ "op": op_name, "target": pos.get(1).ok_or_else(|| anyhow!("click needs target or --at x,y"))?, "pointer": is_ptr })
             }
+        }
+        "drag" => {
+            let from_raw = pos.get(1).ok_or_else(|| anyhow!("drag needs <from> <to>"))?;
+            let to_raw = pos.get(2).ok_or_else(|| anyhow!("drag needs <from> <to>"))?;
+            let parse_xy = |raw: &str| -> Option<(f64, f64)> {
+                let (xs, ys) = raw.split_once(',')?;
+                Some((xs.trim().parse().ok()?, ys.trim().parse().ok()?))
+            };
+            let mut obj = serde_json::Map::new();
+            obj.insert("op".into(), json!("drag"));
+            obj.insert("steps".into(), json!(steps));
+            if let Some((fx, fy)) = parse_xy(from_raw) {
+                obj.insert("from_x".into(), json!(fx));
+                obj.insert("from_y".into(), json!(fy));
+            } else {
+                obj.insert("from".into(), json!(from_raw));
+            }
+            if let Some((tx, ty)) = parse_xy(to_raw) {
+                obj.insert("to_x".into(), json!(tx));
+                obj.insert("to_y".into(), json!(ty));
+            } else {
+                obj.insert("to".into(), json!(to_raw));
+            }
+            Value::Object(obj)
         }
         "type" | "set" => json!({ "op": pos[0], "target": pos.get(1).ok_or_else(|| anyhow!("type/set needs target"))?, "text": pos.get(2).ok_or_else(|| anyhow!("type/set needs text"))? }),
         "key" => json!({ "op": "key", "key": pos.get(1).ok_or_else(|| anyhow!("key needs key"))?, "target": pos.get(2), "hold_ms": hold_ms }),
@@ -428,15 +476,20 @@ fn cmd_events(args: &[String]) -> Result<()> {
 }
 
 fn cmd_pack(args: &[String]) -> Result<()> {
-    let (mut dir, mut target, mut out_dir, mut runtime_bin, mut sign_identity) =
-        (PathBuf::from("."), String::from("macos"), None, None, None);
-    let (mut verified, mut json_mode, mut dir_set, mut i) = (false, false, false, 0);
+    let (mut dir, mut target, mut out_dir, mut runtime_bin, mut sign_identity, mut notarize_profile) =
+        (PathBuf::from("."), String::from("macos"), None, None, None, None);
+    let (mut verified, mut dmg, mut installer, mut download_runtime, mut json_mode, mut dir_set, mut i) =
+        (false, false, false, false, false, false, 0);
     while i < args.len() {
         match args[i].as_str() {
             "--target" | "-t" => { i += 1; target = args.get(i).ok_or_else(|| anyhow!("--target needs value"))?.clone(); }
             "--out" | "-o" => { i += 1; out_dir = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--out needs path"))?)); }
             "--runtime" => { i += 1; runtime_bin = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--runtime needs path"))?)); }
             "--sign" => { i += 1; sign_identity = Some(args.get(i).ok_or_else(|| anyhow!("--sign needs identity"))?.clone()); }
+            "--notarize" => { i += 1; notarize_profile = Some(args.get(i).ok_or_else(|| anyhow!("--notarize needs Apple keychain profile name"))?.clone()); }
+            "--dmg" => dmg = true,
+            "--installer" => installer = true,
+            "--download-runtime" => download_runtime = true,
             "--verified" => verified = true,
             "--json" => json_mode = true,
             s if s.starts_with('-') => bail!("unknown flag '{s}' for pack"),
@@ -450,7 +503,17 @@ fn cmd_pack(args: &[String]) -> Result<()> {
         verify::assert_verified_for_pack(&canon)?;
     }
     let out_dir = out_dir.unwrap_or_else(|| dir.join("dist"));
-    let res = run_pack(PackOptions { app_dir: dir, target, out_dir, runtime_bin, sign_identity })?;
+    let res = run_pack(PackOptions {
+        app_dir: dir,
+        target,
+        out_dir,
+        runtime_bin,
+        sign_identity,
+        dmg,
+        notarize_profile,
+        installer,
+        download_runtime,
+    })?;
     emit(&res, json_mode);
     Ok(())
 }
@@ -524,21 +587,31 @@ fn cmd_dev(args: &[String]) -> Result<()> {
         let _ = crate::core::plugin_host::run_precompile_plugins(&dir, &manifest, "auto");
     }
     let sock = socket_path_for_dir(&dir);
-    window::run_host(dir, Some(sock), false, true)
+    window::run_host(dir, Some(sock), false, true, false, None)
 }
 
 fn cmd_internal_host(args: &[String]) -> Result<()> {
-    let (mut dir, mut sock, mut headless, mut i) = (None, None, false, 0);
+    let (mut dir, mut sock, mut headless, mut incognito, mut data_dir, mut i) =
+        (None, None, false, false, None, 0);
     while i < args.len() {
         match args[i].as_str() {
             "--dir" => { i += 1; dir = args.get(i).map(PathBuf::from); }
             "--socket" => { i += 1; sock = args.get(i).map(PathBuf::from); }
             "--headless" => headless = true,
+            "--incognito" => incognito = true,
+            "--data-dir" => { i += 1; data_dir = args.get(i).map(PathBuf::from); }
             _ => {}
         }
         i += 1;
     }
-    window::run_host(dir.ok_or_else(|| anyhow!("__host missing --dir"))?, sock, headless, false)
+    window::run_host(
+        dir.ok_or_else(|| anyhow!("__host missing --dir"))?,
+        sock,
+        headless,
+        false,
+        incognito,
+        data_dir,
+    )
 }
 
 fn parse_dir_and_json(args: &[String]) -> Result<(PathBuf, bool)> {
@@ -562,14 +635,14 @@ fn print_subcommand_help(sub: &str) {
         "add" => "USAGE: potto add [--dir <dir>] <pkg[@ver]> ... [--json]\nAdd npm ESM packages to app.toml [deps] and mirror them offline to .potto/pkg + potto.lock.",
         "sync" => "USAGE: potto sync [dir] [--force] [--json]\nSync app.toml [deps] with on-demand AST tree-shaking into .potto/pkg + potto.lock.",
         "check" => "USAGE: potto check [dir] [--json]\nValidate app.toml schema, permissions, and JS/JSX/TS/TSX syntax via embedded oxc.",
-        "verify" => "USAGE: potto verify [dir] [--profile <migrated|standard|strict>] [--static-only] [--fuzz <n>] [--seed <u64>] [--screenshot <png>] [--baseline <png>] [--max-diff-pct <f64>] [--diff-out <png>] [--verdict <path>] [--json]\nRun contract-first static + headless runtime verification, perf probes, optional visual diff against a baseline PNG, and behavioral [[contract]] assertions; writes source-bound .potto/verdict.json.",
+        "verify" => "USAGE: potto verify [dir] [--profile <migrated|standard|strict>] [--static-only] [--fresh-storage|--keep-storage] [--fuzz <n>] [--seed <u64>] [--screenshot <png>] [--baseline <png>] [--max-diff-pct <f64>] [--diff-out <png>] [--verdict <path>] [--json]\nRun contract-first static + hermetic headless runtime verification, perf probes, optional visual diff against a baseline PNG, and behavioral [[contract]] assertions; writes source-bound .potto/verdict.json.",
         "eval" => "USAGE: potto eval [dir] [--headless|--visible] [--json]\nSnapshot and hot-reload app in a persistent non-focus-stealing WebView session.",
         "inspect" => "USAGE: potto inspect [dir] [--screenshot <png>] [--json]\nRun Shadow-piercing DOM/ARIA/layout audit and optional native GPU PNG screenshot.",
-        "act" => "USAGE:\n  potto act [--dir <dir>] click (<@ref|css> | --at <x,y>) [--json]\n  potto act [--dir <dir>] type|set <@ref|css> <text> [--json]\n  potto act [--dir <dir>] key <key|chord> [target] [--hold-ms <ms>] [--json]\n  potto act [--dir <dir>] scroll <dx> <dy> [target] [--json]\n  potto act [--dir <dir>] resize <w> <h> [--json]\n  potto act [--dir <dir>] mock-dialog (<path> | --cancel) [--json]\n  potto act [--dir <dir>] eval-js <expr-or-async-body> [--json]",
+        "act" => "USAGE:\n  potto act [--dir <dir>] click (<@ref|css> | --at <x,y>) [--pointer] [--json]\n  potto act [--dir <dir>] pointer-click (<@ref|css> | --at <x,y>) [--json]\n  potto act [--dir <dir>] drag <from-sel|x,y> <to-sel|x,y> [--steps <n>] [--json]\n  potto act [--dir <dir>] type|set <@ref|css> <text> [--json]\n  potto act [--dir <dir>] key <key|chord> [target] [--hold-ms <ms>] [--json]\n  potto act [--dir <dir>] scroll <dx> <dy> [target] [--json]\n  potto act [--dir <dir>] resize <w> <h> [--json]\n  potto act [--dir <dir>] mock-dialog (<path> | --cancel) [--json]\n  potto act [--dir <dir>] eval-js <expr-or-async-body> [--json]",
         "patch" => "USAGE: potto patch [dir] --file <rel> (--target <s> --replace <s> | --content <s> | --content-file <p>) [--atomic|--no-atomic] [--inspect] [--json]\nAtomically edit a file with optional hot-reload/inspect and automatic rollback on failure.",
         "rollback" => "USAGE: potto rollback [dir] [snapshot_id] [--json]\nRestore a previous snapshot and hot-reload.",
         "events" => "USAGE: potto events [dir] [--wait-ms <ms> | --push <json>] [--json]\nDrain GUI -> Agent events or push an Agent -> GUI event.",
-        "pack" => "USAGE: potto pack [dir] --target <macos|windows|web> [-o <dir>] [--runtime <bin>] [--sign <id>] [--verified] [--json]\nZero-compiler packaging into standalone macOS .app, Windows .exe, or static Web (use --verified to require a fresh passing potto verify verdict).",
+        "pack" => "USAGE: potto pack [dir] --target <macos|windows|web> [-o <dir>] [--runtime <bin>] [--sign <id>] [--dmg] [--notarize <profile>] [--installer] [--download-runtime] [--verified] [--json]\nZero-compiler packaging into standalone macOS .app/.dmg, Windows .exe/.zip/NSIS, or static Web (use --verified to require a fresh passing potto verify verdict).",
         "serve" => "USAGE: potto serve [dir] [--port <4173>] [--host <127.0.0.1>] [--json]\nZero-Node local HTTP/1.1 static Web preview server with SPA fallback.",
         "migrate" => "USAGE: potto migrate [src-dir] [--out <dst-dir>] [--dry-run] [--no-sync] [--json]\nMigrate a Node.js + Vite + React/Preact/Vue app to zero-Node potto and emit structured todos.",
         "plugin" => "USAGE: potto plugin <search [query] | list | install <name|path> [--save --dir <dir>] | remove <name> | run [dir]> [--json]\nDiscover, install, list, and run zero-Node companion precompiler plugins (tailwind, sass, vue, or custom).",

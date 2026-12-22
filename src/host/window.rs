@@ -1,10 +1,8 @@
 #[cfg(feature = "dev-cli")]
 use crate::core::deps;
-use crate::core::manifest::AppManifest;
-#[cfg(target_os = "macos")]
-use crate::core::manifest::TitlebarStyle;
+use crate::core::manifest::{AppManifest, TitlebarStyle};
 use crate::core::pak::{PakArchive, StandaloneLock, LOCK_FILE_NAME};
-use crate::core::policy::PermissionPolicy;
+use crate::core::policy::{resolve_app_data_dir, PermissionPolicy};
 use crate::host::protocol::handle_protocol_request;
 #[cfg(feature = "dev-cli")]
 use crate::host::protocol::INSPECT_JS;
@@ -21,9 +19,9 @@ use crate::sys::dispatch_sys_rpc;
 use crate::sys::events::EventBus;
 use anyhow::anyhow;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 #[cfg(feature = "dev-cli")]
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 #[cfg(feature = "dev-cli")]
 use std::path::Path;
 use std::path::PathBuf;
@@ -34,12 +32,12 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::WindowBuilder;
+use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+use tao::window::{Window, WindowBuilder, WindowId};
 #[cfg(feature = "dev-cli")]
 use tokio::sync::oneshot;
 use uuid::Uuid;
-use wry::WebViewBuilder;
+use wry::{WebView, WebViewBuilder};
 #[cfg(target_os = "windows")]
 use wry::WebViewBuilderExtWindows;
 
@@ -47,6 +45,72 @@ use wry::WebViewBuilderExtWindows;
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 #[cfg(target_os = "macos")]
 use tao::platform::macos::WindowBuilderExtMacOS;
+
+const MAX_WINDOWS: usize = 12;
+
+struct WindowSlot {
+    window: Window,
+    webview: WebView,
+    close_guard: bool,
+    last_fullscreen: bool,
+}
+
+#[derive(Default)]
+struct WindowManager {
+    slots: HashMap<String, WindowSlot>,
+    id_to_label: HashMap<WindowId, String>,
+}
+
+impl WindowManager {
+    fn insert(&mut self, label: String, window: Window, webview: WebView) {
+        let id = window.id();
+        let last_fullscreen = window.fullscreen().is_some();
+        self.id_to_label.insert(id, label.clone());
+        self.slots.insert(
+            label,
+            WindowSlot {
+                window,
+                webview,
+                close_guard: false,
+                last_fullscreen,
+            },
+        );
+    }
+
+    fn remove(&mut self, label: &str) -> Option<WindowSlot> {
+        if let Some(slot) = self.slots.remove(label) {
+            self.id_to_label.remove(&slot.window.id());
+            Some(slot)
+        } else {
+            None
+        }
+    }
+
+    fn label_for_id(&self, id: WindowId) -> Option<String> {
+        self.id_to_label.get(&id).cloned()
+    }
+
+    fn eval_target(&self, label: Option<&str>, script: &str) {
+        match label {
+            Some(l) => {
+                if let Some(slot) = self.slots.get(l) {
+                    let _ = slot.webview.evaluate_script(script);
+                }
+            }
+            None => {
+                for slot in self.slots.values() {
+                    let _ = slot.webview.evaluate_script(script);
+                }
+            }
+        }
+    }
+
+    fn labels(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.slots.keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+}
 
 #[cfg(feature = "dev-cli")]
 struct PendingInspect {
@@ -56,6 +120,21 @@ struct PendingInspect {
     png_error: Option<String>,
     started: Instant,
     reply: oneshot::Sender<SessionReply>,
+}
+
+struct WindowSpec<'a> {
+    label: &'a str,
+    title: &'a str,
+    width: u32,
+    height: u32,
+    min_width: u32,
+    min_height: u32,
+    resizable: bool,
+    titlebar: TitlebarStyle,
+    background: Option<(u8, u8, u8, u8)>,
+    headless: bool,
+    incognito: bool,
+    initial_url: &'a str,
 }
 
 pub fn run_standalone(pak: PakArchive) -> anyhow::Result<()> {
@@ -69,53 +148,62 @@ pub fn run_standalone(pak: PakArchive) -> anyhow::Result<()> {
         .and_then(|s| serde_json::from_str::<StandaloneLock>(&s).ok())
         .map(|l| l.imports)
         .unwrap_or_default();
-    let app_dir = dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("potto")
-        .join(&manifest.id);
-    std::fs::create_dir_all(&app_dir)?;
-    let policy = PermissionPolicy::from_config(&app_dir, &manifest.permissions)?;
-    run_standalone_loop(app_dir, manifest, policy, import_map, Arc::new(pak))
+    let app_data_dir = resolve_app_data_dir(&manifest.id, None);
+    std::fs::create_dir_all(&app_data_dir)?;
+    let policy = PermissionPolicy::from_config_with_data_dir(
+        &app_data_dir,
+        &manifest.permissions,
+        app_data_dir.clone(),
+    )?;
+    run_standalone_loop(app_data_dir, manifest, policy, import_map, Arc::new(pak))
 }
 
-fn build_window_and_webview(
-    event_loop: &tao::event_loop::EventLoop<HostEvent>,
-    proxy: &tao::event_loop::EventLoopProxy<HostEvent>,
+fn build_window_and_webview<T: 'static>(
+    target: &EventLoopWindowTarget<T>,
+    proxy: &EventLoopProxy<HostEvent>,
     shared: &Arc<RwLock<SharedAppState>>,
-    manifest: &AppManifest,
-    headless: bool,
-    initial_url: &str,
-) -> anyhow::Result<(tao::window::Window, wry::WebView)> {
+    spec: &WindowSpec<'_>,
+) -> anyhow::Result<(Window, WebView)> {
     let mut wb = WindowBuilder::new()
-        .with_title(&manifest.name)
-        .with_inner_size(LogicalSize::new(manifest.window.width, manifest.window.height))
-        .with_min_inner_size(LogicalSize::new(manifest.window.min_width, manifest.window.min_height))
-        .with_resizable(manifest.window.resizable);
-    if headless {
+        .with_title(spec.title)
+        .with_inner_size(LogicalSize::new(spec.width, spec.height))
+        .with_min_inner_size(LogicalSize::new(spec.min_width, spec.min_height))
+        .with_resizable(spec.resizable);
+    if spec.headless {
         wb = wb.with_focused(false).with_focusable(false);
     }
 
     #[cfg(target_os = "macos")]
-    if manifest.window.titlebar == TitlebarStyle::Overlay {
+    if spec.titlebar == TitlebarStyle::Overlay {
         wb = wb
             .with_titlebar_transparent(true)
             .with_fullsize_content_view(true)
             .with_title_hidden(true);
     }
 
-    let window = wb.build(event_loop)?;
+    let window = wb.build(target)?;
     let proto_state = shared.clone();
     let ipc_proxy = proxy.clone();
+    let ipc_label = spec.label.to_string();
     let drop_state = shared.clone();
     let drop_proxy = proxy.clone();
+    let drop_label = spec.label.to_string();
+    let init_label_script = format!(
+        "window.__pottoWindowLabel = {};",
+        serde_json::to_string(spec.label).unwrap_or_else(|_| "\"main\"".into())
+    );
 
     #[allow(unused_mut)]
     let mut builder = WebViewBuilder::new()
+        .with_initialization_script(&init_label_script)
         .with_asynchronous_custom_protocol(PROTOCOL_SCHEME.into(), move |_id, req, resp| {
             handle_protocol_request(proto_state.clone(), req, resp);
         })
         .with_ipc_handler(move |req| {
-            let _ = ipc_proxy.send_event(HostEvent::WebViewIpc { raw: req.into_body() });
+            let _ = ipc_proxy.send_event(HostEvent::WebViewIpc {
+                label: ipc_label.clone(),
+                raw: req.into_body(),
+            });
         })
         .with_drag_drop_handler(move |ev| {
             match ev {
@@ -130,7 +218,10 @@ fn build_window_and_webview(
                     let script = format!(
                         "window.__pottoInternal && window.__pottoInternal.dispatchDragEvent({payload});"
                     );
-                    let _ = drop_proxy.send_event(HostEvent::EvalScript { script });
+                    let _ = drop_proxy.send_event(HostEvent::EvalScript {
+                        label: Some(drop_label.clone()),
+                        script,
+                    });
                 }
                 wry::DragDropEvent::Over { position } => {
                     let payload = json!({
@@ -140,7 +231,10 @@ fn build_window_and_webview(
                     let script = format!(
                         "window.__pottoInternal && window.__pottoInternal.dispatchDragEvent({payload});"
                     );
-                    let _ = drop_proxy.send_event(HostEvent::EvalScript { script });
+                    let _ = drop_proxy.send_event(HostEvent::EvalScript {
+                        label: Some(drop_label.clone()),
+                        script,
+                    });
                 }
                 wry::DragDropEvent::Drop { paths, position } => {
                     if let Ok(mut guard) = drop_state.write() {
@@ -157,39 +251,354 @@ fn build_window_and_webview(
                     let script = format!(
                         "window.__pottoInternal && (window.__pottoInternal.dispatchDrop({payload}.paths, {payload}.pos), window.__pottoInternal.dispatchDragEvent({payload}));"
                     );
-                    let _ = drop_proxy.send_event(HostEvent::EvalScript { script });
+                    let _ = drop_proxy.send_event(HostEvent::EvalScript {
+                        label: Some(drop_label.clone()),
+                        script,
+                    });
                 }
                 wry::DragDropEvent::Leave => {
                     let script = "window.__pottoInternal && window.__pottoInternal.dispatchDragEvent({type:'leave'});".to_string();
-                    let _ = drop_proxy.send_event(HostEvent::EvalScript { script });
+                    let _ = drop_proxy.send_event(HostEvent::EvalScript {
+                        label: Some(drop_label.clone()),
+                        script,
+                    });
                 }
                 _ => {}
             }
             false
         })
-        .with_url(initial_url);
+        .with_url(spec.initial_url);
+
+    if spec.incognito {
+        builder = builder.with_incognito(true);
+    }
 
     #[cfg(target_os = "windows")]
     {
         builder = builder.with_https_scheme(true);
     }
 
-    let bg_rgba = manifest.window_background_rgba();
-    if let Some(rgba) = bg_rgba {
+    if let Some(rgba) = spec.background {
         builder = builder.with_background_color(rgba);
     }
 
     let webview = builder.build(&window)?;
     #[cfg(target_os = "macos")]
     {
-        if let Some(rgba) = bg_rgba {
+        if let Some(rgba) = spec.background {
             crate::host::macos_menu::apply_window_background(&webview, rgba);
-        }
-        if !headless {
-            crate::host::macos_menu::install_default_menu(&manifest.name);
         }
     }
     Ok((window, webview))
+}
+
+fn open_child_window<T: 'static>(
+    target: &EventLoopWindowTarget<T>,
+    proxy: &EventLoopProxy<HostEvent>,
+    shared: &Arc<RwLock<SharedAppState>>,
+    wm: &mut WindowManager,
+    options: &Value,
+    headless: bool,
+    incognito: bool,
+) -> Result<Value, String> {
+    if wm.slots.len() >= MAX_WINDOWS {
+        return Err(format!("maximum open windows ({MAX_WINDOWS}) reached"));
+    }
+    let label = options
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+        .map(String::from)
+        .unwrap_or_else(|| format!("win_{}", &Uuid::new_v4().simple().to_string()[..8]));
+    if label == "main" {
+        return Err("cannot overwrite primary 'main' window label".into());
+    }
+    if let Some(existing) = wm.slots.get(&label) {
+        existing.window.set_focus();
+        return Ok(json!({ "ok": true, "label": label, "alreadyOpen": true }));
+    }
+
+    let manifest = shared
+        .read()
+        .map(|g| g.manifest.clone())
+        .map_err(|_| "state lock poisoned".to_string())?;
+    let origin = app_origin_for_id(&manifest.id);
+
+    let raw_url = options.get("url").and_then(Value::as_str).unwrap_or("/");
+    if raw_url.contains("://") && !raw_url.starts_with(&origin) {
+        return Err("child window url must be a relative path within the app origin".into());
+    }
+    let full_url = if raw_url.starts_with(&origin) {
+        raw_url.to_string()
+    } else {
+        let rel = raw_url.trim_start_matches("./");
+        if rel.starts_with('/') {
+            format!("{origin}{rel}")
+        } else {
+            format!("{origin}/{rel}")
+        }
+    };
+
+    let title = options
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or(&manifest.name);
+    let width = options.get("width").and_then(Value::as_u64).unwrap_or(820).clamp(160, 4096) as u32;
+    let height = options.get("height").and_then(Value::as_u64).unwrap_or(580).clamp(160, 4096) as u32;
+    let min_width = options.get("minWidth").and_then(Value::as_u64).unwrap_or(240).min(width as u64) as u32;
+    let min_height = options.get("minHeight").and_then(Value::as_u64).unwrap_or(180).min(height as u64) as u32;
+    let resizable = options.get("resizable").and_then(Value::as_bool).unwrap_or(true);
+    let titlebar = match options.get("titlebar").and_then(Value::as_str) {
+        Some("overlay") => TitlebarStyle::Overlay,
+        Some("native") => TitlebarStyle::Native,
+        _ => manifest.window.titlebar,
+    };
+
+    let spec = WindowSpec {
+        label: &label,
+        title,
+        width,
+        height,
+        min_width,
+        min_height,
+        resizable,
+        titlebar,
+        background: manifest.window_background_rgba(),
+        headless,
+        incognito,
+        initial_url: &full_url,
+    };
+    let (win, wv) = build_window_and_webview(target, proxy, shared, &spec).map_err(|e| e.to_string())?;
+    #[cfg(feature = "dev-cli")]
+    if headless {
+        platform::apply_headless_window_style(&wv);
+    }
+    wm.insert(label.clone(), win, wv);
+    Ok(json!({ "ok": true, "label": label, "url": full_url, "alreadyOpen": false }))
+}
+
+fn cleanup_all_resources() {
+    crate::sys::exec::kill_all_blocking();
+    crate::sys::net::abort_all_blocking();
+    #[cfg(target_os = "macos")]
+    {
+        crate::host::macos_menu::remove_tray();
+        crate::host::macos_hotkey::unregister_all();
+    }
+}
+
+/// Handles desktop system events shared identically between standalone `potto-runtime` and `dev-cli`.
+/// Returns `true` if the application should exit immediately.
+fn handle_common_host_event<T: 'static>(
+    event: HostEvent,
+    target: &EventLoopWindowTarget<T>,
+    proxy: &EventLoopProxy<HostEvent>,
+    shared: &Arc<RwLock<SharedAppState>>,
+    wm: &mut WindowManager,
+    headless: bool,
+    incognito: bool,
+) -> Option<HostEvent> {
+    match event {
+        HostEvent::EvalScript { label, script } => {
+            wm.eval_target(label.as_deref(), &script);
+            None
+        }
+        HostEvent::SetTitle { label, title } => {
+            if let Some(slot) = wm.slots.get(&label) {
+                slot.window.set_title(&title);
+            }
+            None
+        }
+        HostEvent::Resize { label, width, height } => {
+            if let Some(slot) = wm.slots.get(&label) {
+                slot.window.set_inner_size(LogicalSize::new(width, height));
+            }
+            None
+        }
+        HostEvent::SetZoom { label, scale } => {
+            if let Some(slot) = wm.slots.get(&label) {
+                let _ = slot.webview.zoom(scale.clamp(0.5, 3.0));
+            }
+            None
+        }
+        HostEvent::SetCloseGuard { label, enabled } => {
+            if let Some(slot) = wm.slots.get_mut(&label) {
+                slot.close_guard = enabled;
+            }
+            None
+        }
+        HostEvent::StartDragging { label } => {
+            if let Some(slot) = wm.slots.get(&label) {
+                let _ = slot.window.drag_window();
+            }
+            None
+        }
+        HostEvent::ToggleMaximize { label } => {
+            if let Some(slot) = wm.slots.get(&label) {
+                slot.window.set_maximized(!slot.window.is_maximized());
+            }
+            None
+        }
+        HostEvent::QueryFullscreen { label, reply } => {
+            let fs = wm
+                .slots
+                .get(&label)
+                .map(|s| s.window.fullscreen().is_some())
+                .unwrap_or(false);
+            let _ = reply.send(fs);
+            None
+        }
+        HostEvent::OpenWindow { options, reply } => {
+            let res = open_child_window(target, proxy, shared, wm, &options, headless, incognito);
+            let _ = reply.send(res);
+            None
+        }
+        HostEvent::ListWindows { reply } => {
+            let _ = reply.send(wm.labels());
+            None
+        }
+        HostEvent::FocusWindow { label, reply } => {
+            let focused = if let Some(slot) = wm.slots.get(&label) {
+                slot.window.set_focus();
+                true
+            } else {
+                false
+            };
+            let _ = reply.send(focused);
+            None
+        }
+        HostEvent::EmitWindowMessage {
+            from,
+            target: dst,
+            event: evt_name,
+            payload,
+        } => {
+            let msg = json!({ "from": from, "event": evt_name, "payload": payload });
+            let ser = serde_json::to_string(&msg)
+                .unwrap_or_else(|_| "null".into())
+                .replace('\u{2028}', "\\u2028")
+                .replace('\u{2029}', "\\u2029");
+            let script = format!(
+                "window.__pottoInternal && window.__pottoInternal.dispatchWindowMessage({ser});"
+            );
+            if dst == "*" {
+                wm.eval_target(None, &script);
+            } else {
+                wm.eval_target(Some(&dst), &script);
+            }
+            None
+        }
+        HostEvent::SetCustomMenu { menus, reply } => {
+            #[cfg(target_os = "macos")]
+            let applied = if !headless {
+                let app_name = shared
+                    .read()
+                    .map(|g| g.manifest.name.clone())
+                    .unwrap_or_else(|_| "Potto".into());
+                crate::host::macos_menu::set_custom_menu(&app_name, &menus, proxy)
+            } else {
+                false
+            };
+            #[cfg(not(target_os = "macos"))]
+            let applied = {
+                let _ = menus;
+                false
+            };
+            let _ = reply.send(applied);
+            None
+        }
+        HostEvent::SetTray {
+            title,
+            tooltip,
+            icon_bytes,
+            items,
+            reply,
+        } => {
+            #[cfg(target_os = "macos")]
+            let applied = if !headless {
+                crate::host::macos_menu::set_tray(
+                    title.as_deref(),
+                    tooltip.as_deref(),
+                    icon_bytes.as_deref(),
+                    items.as_deref(),
+                    proxy,
+                )
+            } else {
+                false
+            };
+            #[cfg(not(target_os = "macos"))]
+            let applied = {
+                let _ = (title, tooltip, icon_bytes, items);
+                false
+            };
+            let _ = reply.send(applied);
+            None
+        }
+        HostEvent::RemoveTray { reply } => {
+            #[cfg(target_os = "macos")]
+            let removed = crate::host::macos_menu::remove_tray();
+            #[cfg(not(target_os = "macos"))]
+            let removed = false;
+            let _ = reply.send(removed);
+            None
+        }
+        HostEvent::RegisterShortcut { accelerator, reply } => {
+            #[cfg(target_os = "macos")]
+            let res = crate::host::macos_hotkey::register(&accelerator, proxy);
+            #[cfg(not(target_os = "macos"))]
+            let res: Result<(), String> = {
+                let _ = accelerator;
+                Err("global shortcuts are currently supported on macOS desktop builds".into())
+            };
+            let _ = reply.send(res);
+            None
+        }
+        HostEvent::UnregisterShortcut { accelerator, reply } => {
+            #[cfg(target_os = "macos")]
+            let removed = crate::host::macos_hotkey::unregister(&accelerator);
+            #[cfg(not(target_os = "macos"))]
+            let removed = {
+                let _ = accelerator;
+                false
+            };
+            let _ = reply.send(removed);
+            None
+        }
+        HostEvent::ListShortcuts { reply } => {
+            #[cfg(target_os = "macos")]
+            let list = crate::host::macos_hotkey::list();
+            #[cfg(not(target_os = "macos"))]
+            let list: Vec<String> = Vec::new();
+            let _ = reply.send(list);
+            None
+        }
+        HostEvent::MenuClick { id } => {
+            let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".into());
+            let script = format!(
+                "window.__pottoInternal && window.__pottoInternal.dispatchMenuClick({id_json});"
+            );
+            wm.eval_target(None, &script);
+            None
+        }
+        HostEvent::TrayClick { id } => {
+            let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".into());
+            let script = format!(
+                "window.__pottoInternal && window.__pottoInternal.dispatchTrayClick({id_json});"
+            );
+            wm.eval_target(None, &script);
+            None
+        }
+        HostEvent::GlobalShortcut { accelerator } => {
+            let acc_json = serde_json::to_string(&accelerator).unwrap_or_else(|_| "\"\"".into());
+            let script = format!(
+                "window.__pottoInternal && window.__pottoInternal.dispatchShortcut({acc_json});"
+            );
+            wm.eval_target(None, &script);
+            None
+        }
+        other => Some(other),
+    }
 }
 
 fn run_standalone_loop(
@@ -204,7 +613,7 @@ fn run_standalone_loop(
         .enable_all()
         .build()?;
 
-    let event_loop = EventLoopBuilder::<HostEvent>::with_user_event().build();
+    let event_loop: EventLoop<HostEvent> = EventLoopBuilder::<HostEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
     let events = Arc::new(EventBus::new());
@@ -212,6 +621,7 @@ fn run_standalone_loop(
         app_dir,
         manifest: manifest.clone(),
         policy,
+        db_conn: Arc::new(std::sync::Mutex::new(None)),
         events,
         pak: Some(pak),
         import_map,
@@ -225,87 +635,108 @@ fn run_standalone_loop(
     }));
 
     let initial_origin = app_origin_for_id(&manifest.id);
-    let (window, webview) = build_window_and_webview(
-        &event_loop,
-        &proxy,
-        &shared,
-        &manifest,
-        false,
-        &format!("{initial_origin}/"),
-    )?;
+    let main_url = format!("{initial_origin}/");
+    let main_spec = WindowSpec {
+        label: "main",
+        title: &manifest.name,
+        width: manifest.window.width,
+        height: manifest.window.height,
+        min_width: manifest.window.min_width,
+        min_height: manifest.window.min_height,
+        resizable: manifest.window.resizable,
+        titlebar: manifest.window.titlebar,
+        background: manifest.window_background_rgba(),
+        headless: false,
+        incognito: false,
+        initial_url: &main_url,
+    };
+    let (window, webview) = build_window_and_webview(&event_loop, &proxy, &shared, &main_spec)?;
+    #[cfg(target_os = "macos")]
+    crate::host::macos_menu::install_default_menu(&manifest.name);
 
-    let mut close_guard = false;
-    let mut last_fullscreen = window.fullscreen().is_some();
+    let mut wm = WindowManager::default();
+    wm.insert("main".into(), window, webview);
 
-    event_loop.run(move |event, _, control_flow| {
+    event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                if close_guard {
-                    let _ = webview.evaluate_script(
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                let Some(label) = wm.label_for_id(window_id) else { return };
+                let guarded = wm.slots.get(&label).map(|s| s.close_guard).unwrap_or(false);
+                if guarded {
+                    wm.eval_target(
+                        Some(&label),
                         "window.__pottoInternal && window.__pottoInternal.dispatchWindowEvent({type:'close_requested'});",
                     );
-                } else {
-                    crate::sys::exec::kill_all_blocking();
+                } else if label == "main" {
+                    cleanup_all_resources();
                     *control_flow = ControlFlow::Exit;
+                } else {
+                    wm.remove(&label);
                 }
             }
-            Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
-                let fs = window.fullscreen().is_some();
-                if fs != last_fullscreen {
-                    last_fullscreen = fs;
-                    let script = format!(
-                        "window.__pottoInternal && window.__pottoInternal.dispatchWindowEvent({{type:'fullscreen',fullscreen:{fs}}});"
-                    );
-                    let _ = webview.evaluate_script(&script);
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Resized(_),
+                ..
+            } => {
+                if let Some(label) = wm.label_for_id(window_id) {
+                    if let Some(slot) = wm.slots.get_mut(&label) {
+                        let fs = slot.window.fullscreen().is_some();
+                        if fs != slot.last_fullscreen {
+                            slot.last_fullscreen = fs;
+                            let script = format!(
+                                "window.__pottoInternal && window.__pottoInternal.dispatchWindowEvent({{type:'fullscreen',fullscreen:{fs}}});"
+                            );
+                            let _ = slot.webview.evaluate_script(&script);
+                        }
+                    }
                 }
             }
-            Event::UserEvent(HostEvent::EvalScript { script }) => {
-                let _ = webview.evaluate_script(&script);
-            }
-            Event::UserEvent(HostEvent::SetTitle { title }) => window.set_title(&title),
-            Event::UserEvent(HostEvent::Resize { width, height }) => {
-                window.set_inner_size(LogicalSize::new(width, height));
-            }
-            Event::UserEvent(HostEvent::SetZoom { scale }) => {
-                let _ = webview.zoom(scale.clamp(0.5, 3.0));
-            }
-            Event::UserEvent(HostEvent::SetCloseGuard { enabled }) => {
-                close_guard = enabled;
-            }
-            Event::UserEvent(HostEvent::StartDragging) => {
-                let _ = window.drag_window();
-            }
-            Event::UserEvent(HostEvent::ToggleMaximize) => {
-                window.set_maximized(!window.is_maximized());
-            }
-            Event::UserEvent(HostEvent::CloseWindow) => {
-                crate::sys::exec::kill_all_blocking();
-                *control_flow = ControlFlow::Exit;
-            }
-            Event::UserEvent(HostEvent::QueryFullscreen { reply }) => {
-                let _ = reply.send(window.fullscreen().is_some());
-            }
-            Event::UserEvent(HostEvent::WebViewIpc { raw }) => {
-                let Ok(msg) = serde_json::from_str::<Value>(&raw) else { return };
-                match msg.get("type").and_then(Value::as_str).unwrap_or("") {
-                    "window_drag" => {
-                        let _ = window.drag_window();
+            Event::UserEvent(ev) => {
+                let Some(rem) = handle_common_host_event(ev, target, &proxy, &shared, &mut wm, false, false) else {
+                    return;
+                };
+                match rem {
+                    HostEvent::CloseWindow { label } => {
+                        if label == "main" {
+                            cleanup_all_resources();
+                            *control_flow = ControlFlow::Exit;
+                        } else {
+                            wm.remove(&label);
+                        }
                     }
-                    "window_toggle_maximize" => {
-                        window.set_maximized(!window.is_maximized());
-                    }
-                    "sys_rpc" => {
-                        let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                        let method = msg.get("method").and_then(Value::as_str).unwrap_or("").to_string();
-                        let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                        dispatch_sys_rpc(&rt, shared.clone(), proxy.clone(), id, method, params);
+                    HostEvent::WebViewIpc { label, raw } => {
+                        let Ok(msg) = serde_json::from_str::<Value>(&raw) else { return };
+                        match msg.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "window_drag" => {
+                                if let Some(slot) = wm.slots.get(&label) {
+                                    let _ = slot.window.drag_window();
+                                }
+                            }
+                            "window_toggle_maximize" => {
+                                if let Some(slot) = wm.slots.get(&label) {
+                                    slot.window.set_maximized(!slot.window.is_maximized());
+                                }
+                            }
+                            "sys_rpc" => {
+                                let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                                let method = msg.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+                                let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                                dispatch_sys_rpc(&rt, shared.clone(), proxy.clone(), label, id, method, params);
+                            }
+                            _ => {}
+                        }
                     }
                     _ => {}
                 }
             }
             Event::LoopDestroyed => {
-                crate::sys::exec::kill_all_blocking();
+                cleanup_all_resources();
             }
             _ => {}
         }
@@ -318,14 +749,34 @@ pub fn run_host(
     socket_path: Option<PathBuf>,
     headless: bool,
     watch_dev: bool,
+    incognito: bool,
+    data_dir_override: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let app_dir = app_dir.canonicalize()?;
     let manifest = AppManifest::load_from_dir(&app_dir)?;
     let _ = crate::core::plugin_host::run_precompile_plugins(&app_dir, &manifest, "auto")?;
     let (lock, _) = deps::ensure_synced(&app_dir, &manifest, false)?;
     let import_map = lock.map(|l| l.imports).unwrap_or_default();
-    let policy = PermissionPolicy::from_config(&app_dir, &manifest.permissions)?;
-    run_event_loop(app_dir, manifest, policy, import_map, None, socket_path, headless, watch_dev)
+    let app_data_dir = resolve_app_data_dir(&manifest.id, data_dir_override.as_deref());
+    let isolate_local = incognito && data_dir_override.is_some();
+    let policy = PermissionPolicy::from_config_with_options(
+        &app_dir,
+        &manifest.permissions,
+        app_data_dir,
+        isolate_local,
+    )?;
+    run_event_loop(
+        app_dir,
+        manifest,
+        policy,
+        import_map,
+        None,
+        socket_path,
+        headless,
+        watch_dev,
+        incognito,
+        data_dir_override,
+    )
 }
 
 #[cfg(feature = "dev-cli")]
@@ -339,6 +790,8 @@ fn run_event_loop(
     socket_path: Option<PathBuf>,
     headless: bool,
     watch_dev: bool,
+    incognito: bool,
+    data_dir_override: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -365,6 +818,7 @@ fn run_event_loop(
         app_dir: app_dir.clone(),
         manifest: manifest.clone(),
         policy,
+        db_conn: Arc::new(std::sync::Mutex::new(None)),
         events: events.clone(),
         pak,
         import_map,
@@ -376,17 +830,31 @@ fn run_event_loop(
     }));
 
     let mut current_origin = app_origin_for_id(&manifest.id);
-    let (window, webview) = build_window_and_webview(
-        &event_loop,
-        &proxy,
-        &shared,
-        &manifest,
+    let main_url = format!("{current_origin}/");
+    let main_spec = WindowSpec {
+        label: "main",
+        title: &manifest.name,
+        width: manifest.window.width,
+        height: manifest.window.height,
+        min_width: manifest.window.min_width,
+        min_height: manifest.window.min_height,
+        resizable: manifest.window.resizable,
+        titlebar: manifest.window.titlebar,
+        background: manifest.window_background_rgba(),
         headless,
-        &format!("{current_origin}/"),
-    )?;
+        incognito,
+        initial_url: &main_url,
+    };
+    let (window, webview) = build_window_and_webview(&event_loop, &proxy, &shared, &main_spec)?;
     if headless {
         platform::apply_headless_window_style(&webview);
+    } else {
+        #[cfg(target_os = "macos")]
+        crate::host::macos_menu::install_default_menu(&manifest.name);
     }
+
+    let mut wm = WindowManager::default();
+    wm.insert("main".into(), window, webview);
 
     let mut boot_ready = false;
     let mut pending_until_boot: Vec<(SessionCommand, oneshot::Sender<SessionReply>)> = Vec::new();
@@ -397,347 +865,395 @@ fn run_event_loop(
     let mut pending_act: HashMap<String, oneshot::Sender<SessionReply>> = HashMap::new();
     let mut next_req: u64 = 1;
     let cleanup_sock = socket_path.clone();
-    let mut close_guard = false;
-    let mut last_fullscreen = window.fullscreen().is_some();
 
-    event_loop.run(move |event, _, control_flow| {
+    event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                if close_guard {
-                    let _ = webview.evaluate_script(
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                let Some(label) = wm.label_for_id(window_id) else { return };
+                let guarded = wm.slots.get(&label).map(|s| s.close_guard).unwrap_or(false);
+                if guarded {
+                    wm.eval_target(
+                        Some(&label),
                         "window.__pottoInternal && window.__pottoInternal.dispatchWindowEvent({type:'close_requested'});",
                     );
-                } else {
-                    crate::sys::exec::kill_all_blocking();
+                } else if label == "main" {
+                    cleanup_all_resources();
                     if let Some(ref p) = cleanup_sock {
                         let _ = std::fs::remove_file(p);
                     }
                     *control_flow = ControlFlow::Exit;
+                } else {
+                    wm.remove(&label);
                 }
             }
-            Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
-                let fs = window.fullscreen().is_some();
-                if fs != last_fullscreen {
-                    last_fullscreen = fs;
-                    let script = format!(
-                        "window.__pottoInternal && window.__pottoInternal.dispatchWindowEvent({{type:'fullscreen',fullscreen:{fs}}});"
-                    );
-                    let _ = webview.evaluate_script(&script);
-                }
-            }
-            Event::UserEvent(HostEvent::EvalScript { script }) => {
-                let _ = webview.evaluate_script(&script);
-            }
-            Event::UserEvent(HostEvent::SetTitle { title }) => window.set_title(&title),
-            Event::UserEvent(HostEvent::Resize { width, height }) => {
-                window.set_inner_size(LogicalSize::new(width, height));
-            }
-            Event::UserEvent(HostEvent::SetZoom { scale }) => {
-                let _ = webview.zoom(scale.clamp(0.5, 3.0));
-            }
-            Event::UserEvent(HostEvent::SetCloseGuard { enabled }) => {
-                close_guard = enabled;
-            }
-            Event::UserEvent(HostEvent::StartDragging) => {
-                let _ = window.drag_window();
-            }
-            Event::UserEvent(HostEvent::ToggleMaximize) => {
-                window.set_maximized(!window.is_maximized());
-            }
-            Event::UserEvent(HostEvent::CloseWindow) => {
-                crate::sys::exec::kill_all_blocking();
-                if let Some(ref p) = cleanup_sock {
-                    let _ = std::fs::remove_file(p);
-                }
-                *control_flow = ControlFlow::Exit;
-            }
-            Event::UserEvent(HostEvent::QueryFullscreen { reply }) => {
-                let _ = reply.send(window.fullscreen().is_some());
-            }
-            Event::UserEvent(HostEvent::DevReload) => {
-                if let Ok((m, p, imap)) = reload_manifest_and_policy(&app_dir) {
-                    if let Ok(epoch) = update_shared(&shared, m.clone(), p, imap) {
-                        let next_origin = app_origin_for_id(&m.id);
-                        let same_origin = next_origin == current_origin;
-                        current_origin = next_origin.clone();
-                        let was_booted = boot_ready;
-                        boot_ready = false;
-                        schedule_boot_timeout(&rt, &proxy, epoch);
-                        window.set_title(&m.name);
-                        let _ = reload_webview_clean(&webview, &next_origin, same_origin && was_booted);
-                    }
-                }
-            }
-            Event::UserEvent(HostEvent::BootTimeout { epoch }) => {
-                let cur_epoch = shared.read().map(|g| g.reload_epoch).unwrap_or(0);
-                if cur_epoch == epoch && !boot_ready {
-                    boot_ready = true;
-                    for (queued_cmd, queued_reply) in pending_until_boot.drain(..) {
-                        let _ = proxy.send_event(HostEvent::SessionCall {
-                            command: queued_cmd,
-                            reply: queued_reply,
-                        });
-                    }
-                }
-            }
-            Event::UserEvent(HostEvent::WebViewIpc { raw }) => {
-                let Ok(msg) = serde_json::from_str::<Value>(&raw) else { return };
-                match msg.get("type").and_then(Value::as_str).unwrap_or("") {
-                    "boot_ready" => {
-                        boot_ready = true;
-                        if let Some((started, tx)) = pending_eval.take() {
-                            let epoch = shared.read().map(|g| g.reload_epoch).unwrap_or(0);
-                            let errs = msg.get("errorCount").and_then(Value::as_u64).unwrap_or(0);
-                            let _ = tx.send(SessionReply::ok(json!({
-                                "duration_ms": started.elapsed().as_millis(),
-                                "reload_epoch": epoch,
-                                "runtime_error_count": errs,
-                            })));
-                        }
-                        for (queued_cmd, queued_reply) in pending_until_boot.drain(..) {
-                            let _ = proxy.send_event(HostEvent::SessionCall {
-                                command: queued_cmd,
-                                reply: queued_reply,
-                            });
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Resized(_),
+                ..
+            } => {
+                if let Some(label) = wm.label_for_id(window_id) {
+                    if let Some(slot) = wm.slots.get_mut(&label) {
+                        let fs = slot.window.fullscreen().is_some();
+                        if fs != slot.last_fullscreen {
+                            slot.last_fullscreen = fs;
+                            let script = format!(
+                                "window.__pottoInternal && window.__pottoInternal.dispatchWindowEvent({{type:'fullscreen',fullscreen:{fs}}});"
+                            );
+                            let _ = slot.webview.evaluate_script(&script);
                         }
                     }
-                    "inspect_result" => {
-                        let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                        if let Some(mut item) = pending_inspect.remove(&id) {
-                            let mut rep = msg.get("report").cloned().unwrap_or_else(|| json!({}));
-                            if let Ok(guard) = shared.read() {
-                                if let Ok(reqs) = guard.failed_requests.lock() {
-                                    if !reqs.is_empty() {
-                                        if let Some(obj) = rep.as_object_mut() {
-                                            let failed_json: Vec<Value> = reqs
-                                                .iter()
-                                                .map(|(st, p)| json!({ "status": st, "path": p }))
-                                                .collect();
-                                            obj.insert("failed_requests".into(), Value::Array(failed_json));
+                }
+            }
+            Event::UserEvent(ev) => {
+                let Some(rem) = handle_common_host_event(ev, target, &proxy, &shared, &mut wm, headless, incognito) else {
+                    return;
+                };
+                match rem {
+                    HostEvent::CloseWindow { label } => {
+                        if label == "main" {
+                            cleanup_all_resources();
+                            if let Some(ref p) = cleanup_sock {
+                                let _ = std::fs::remove_file(p);
+                            }
+                            *control_flow = ControlFlow::Exit;
+                        } else {
+                            wm.remove(&label);
+                        }
+                    }
+                    HostEvent::DevReload => {
+                        if let Ok((m, p, imap)) = reload_manifest_and_policy(
+                            &app_dir,
+                            data_dir_override.as_deref(),
+                            incognito && data_dir_override.is_some(),
+                        ) {
+                            if let Ok(epoch) = update_shared(&shared, m.clone(), p, imap) {
+                                let next_origin = app_origin_for_id(&m.id);
+                                let same_origin = next_origin == current_origin;
+                                current_origin = next_origin.clone();
+                                let was_booted = boot_ready;
+                                boot_ready = false;
+                                schedule_boot_timeout(&rt, &proxy, epoch);
+                                if let Some(main_slot) = wm.slots.get("main") {
+                                    main_slot.window.set_title(&m.name);
+                                    let _ = reload_webview_clean(
+                                        &main_slot.webview,
+                                        &next_origin,
+                                        same_origin && was_booted,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    HostEvent::BootTimeout { epoch } => {
+                        let cur_epoch = shared.read().map(|g| g.reload_epoch).unwrap_or(0);
+                        if cur_epoch == epoch && !boot_ready {
+                            boot_ready = true;
+                            for (queued_cmd, queued_reply) in pending_until_boot.drain(..) {
+                                let _ = proxy.send_event(HostEvent::SessionCall {
+                                    command: queued_cmd,
+                                    reply: queued_reply,
+                                });
+                            }
+                        }
+                    }
+                    HostEvent::WebViewIpc { label, raw } => {
+                        let Ok(msg) = serde_json::from_str::<Value>(&raw) else { return };
+                        match msg.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "boot_ready" if label == "main" => {
+                                boot_ready = true;
+                                if let Some((started, tx)) = pending_eval.take() {
+                                    let epoch = shared.read().map(|g| g.reload_epoch).unwrap_or(0);
+                                    let errs = msg.get("errorCount").and_then(Value::as_u64).unwrap_or(0);
+                                    let _ = tx.send(SessionReply::ok(json!({
+                                        "duration_ms": started.elapsed().as_millis(),
+                                        "reload_epoch": epoch,
+                                        "runtime_error_count": errs,
+                                    })));
+                                }
+                                for (queued_cmd, queued_reply) in pending_until_boot.drain(..) {
+                                    let _ = proxy.send_event(HostEvent::SessionCall {
+                                        command: queued_cmd,
+                                        reply: queued_reply,
+                                    });
+                                }
+                            }
+                            "inspect_result" => {
+                                let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                                if let Some(mut item) = pending_inspect.remove(&id) {
+                                    let mut rep = msg.get("report").cloned().unwrap_or_else(|| json!({}));
+                                    if let Ok(guard) = shared.read() {
+                                        if let Ok(reqs) = guard.failed_requests.lock() {
+                                            if !reqs.is_empty() {
+                                                if let Some(obj) = rep.as_object_mut() {
+                                                    let failed_json: Vec<Value> = reqs
+                                                        .iter()
+                                                        .map(|(st, p)| json!({ "status": st, "path": p }))
+                                                        .collect();
+                                                    obj.insert("failed_requests".into(), Value::Array(failed_json));
+                                                }
+                                            }
                                         }
+                                    }
+                                    item.report = Some(rep);
+                                    if item.png_ready {
+                                        finish_inspect(item);
+                                    } else if let Some(out_path) = item.screenshot_path.clone() {
+                                        if let Some(main_slot) = wm.slots.get("main") {
+                                            let (png_tx, png_rx) = oneshot::channel();
+                                            platform::capture_png(&main_slot.webview, png_tx);
+                                            let done_proxy = proxy.clone();
+                                            let done_id = id.clone();
+                                            rt.spawn(async move {
+                                                let err = match png_rx.await {
+                                                    Ok(Ok(bytes)) => {
+                                                        if let Some(parent) = PathBuf::from(&out_path).parent() {
+                                                            let _ = std::fs::create_dir_all(parent);
+                                                        }
+                                                        std::fs::write(&out_path, bytes).err().map(|e| e.to_string())
+                                                    }
+                                                    Ok(Err(e)) => Some(e),
+                                                    Err(_) => Some("snapshot channel dropped".into()),
+                                                };
+                                                let msg = json!({ "type": "png_captured", "id": done_id, "error": err });
+                                                let _ = done_proxy.send_event(HostEvent::WebViewIpc {
+                                                    label: "main".into(),
+                                                    raw: msg.to_string(),
+                                                });
+                                            });
+                                        }
+                                        pending_inspect.insert(id, item);
+                                    } else {
+                                        pending_inspect.insert(id, item);
                                     }
                                 }
                             }
-                            item.report = Some(rep);
-                            if item.png_ready {
-                                finish_inspect(item);
-                            } else if let Some(out_path) = item.screenshot_path.clone() {
-                                // Capture PNG right after inspect_result (which waited 2x rAF)
-                                // so canvas & DOM paints are flushed to the GPU compositor.
-                                let (png_tx, png_rx) = oneshot::channel();
-                                platform::capture_png(&webview, png_tx);
-                                let done_proxy = proxy.clone();
-                                let done_id = id.clone();
+                            "act_result" => {
+                                let id = msg.get("id").and_then(Value::as_str).unwrap_or("");
+                                if let Some(tx) = pending_act.remove(id) {
+                                    let res = msg.get("result").cloned().unwrap_or(Value::Null);
+                                    if res.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                                        let _ = tx.send(SessionReply::ok(res));
+                                    } else {
+                                        let err = res.get("error").and_then(Value::as_str).unwrap_or("act failed");
+                                        let _ = tx.send(SessionReply::err(err));
+                                    }
+                                }
+                            }
+                            "sys_rpc" => {
+                                let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                                let method = msg.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+                                let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                                dispatch_sys_rpc(&rt, shared.clone(), proxy.clone(), label, id, method, params);
+                            }
+                            "window_drag" => {
+                                if let Some(slot) = wm.slots.get(&label) {
+                                    let _ = slot.window.drag_window();
+                                }
+                            }
+                            "window_toggle_maximize" => {
+                                if let Some(slot) = wm.slots.get(&label) {
+                                    slot.window.set_maximized(!slot.window.is_maximized());
+                                }
+                            }
+                            "headless_raf" if headless => {
+                                let tick_proxy = proxy.clone();
+                                let tick_label = label.clone();
                                 rt.spawn(async move {
-                                    let err = match png_rx.await {
-                                        Ok(Ok(bytes)) => {
-                                            if let Some(parent) = PathBuf::from(&out_path).parent() {
-                                                let _ = std::fs::create_dir_all(parent);
-                                            }
-                                            std::fs::write(&out_path, bytes).err().map(|e| e.to_string())
-                                        }
-                                        Ok(Err(e)) => Some(e),
-                                        Err(_) => Some("snapshot channel dropped".into()),
-                                    };
-                                    let msg = json!({ "type": "png_captured", "id": done_id, "error": err });
-                                    let _ = done_proxy.send_event(HostEvent::WebViewIpc { raw: msg.to_string() });
+                                    tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                                    let _ = tick_proxy.send_event(HostEvent::EvalScript {
+                                        label: Some(tick_label),
+                                        script: "window.__pottoFlushRaf && window.__pottoFlushRaf();".into(),
+                                    });
                                 });
-                                pending_inspect.insert(id, item);
-                            } else {
-                                pending_inspect.insert(id, item);
                             }
+                            "png_captured" => {
+                                let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                                if let Some(mut item) = pending_inspect.remove(&id) {
+                                    item.png_ready = true;
+                                    item.png_error = msg.get("error").and_then(Value::as_str).map(String::from);
+                                    if item.report.is_some() { finish_inspect(item); } else { pending_inspect.insert(id, item); }
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    "act_result" => {
-                        let id = msg.get("id").and_then(Value::as_str).unwrap_or("");
-                        if let Some(tx) = pending_act.remove(id) {
-                            let res = msg.get("result").cloned().unwrap_or(Value::Null);
-                            if res.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-                                let _ = tx.send(SessionReply::ok(res));
-                            } else {
-                                let err = res.get("error").and_then(Value::as_str).unwrap_or("act failed");
-                                let _ = tx.send(SessionReply::err(err));
-                            }
+                    HostEvent::SessionCall { command, reply } => match command {
+                        SessionCommand::Ping => {
+                            let info = shared.read().map(|g| json!({
+                                "pid": std::process::id(), "app_id": g.manifest.id,
+                                "name": g.manifest.name, "reload_epoch": g.reload_epoch,
+                                "headless": headless, "incognito": incognito,
+                                "windows": wm.labels(),
+                            }));
+                            let _ = reply.send(SessionReply::ok(info.unwrap_or(Value::Null)));
                         }
-                    }
-                    "sys_rpc" => {
-                        let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                        let method = msg.get("method").and_then(Value::as_str).unwrap_or("").to_string();
-                        let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                        dispatch_sys_rpc(&rt, shared.clone(), proxy.clone(), id, method, params);
-                    }
-                    "window_drag" => {
-                        let _ = window.drag_window();
-                    }
-                    "window_toggle_maximize" => {
-                        window.set_maximized(!window.is_maximized());
-                    }
-                    "headless_raf" if headless => {
-                        let tick_proxy = proxy.clone();
-                        rt.spawn(async move {
-                            tokio::time::sleep(std::time::Duration::from_millis(16)).await;
-                            let _ = tick_proxy.send_event(HostEvent::EvalScript {
-                                script: "window.__pottoFlushRaf && window.__pottoFlushRaf();".into(),
+                        SessionCommand::Eval => match reload_manifest_and_policy(
+                            &app_dir,
+                            data_dir_override.as_deref(),
+                            incognito && data_dir_override.is_some(),
+                        ) {
+                            Ok((m, p, imap)) => match update_shared(&shared, m.clone(), p, imap) {
+                                Ok(epoch) => {
+                                    let next_origin = app_origin_for_id(&m.id);
+                                    let same_origin = next_origin == current_origin;
+                                    current_origin = next_origin.clone();
+                                    let was_booted = boot_ready;
+                                    boot_ready = false;
+                                    schedule_boot_timeout(&rt, &proxy, epoch);
+                                    if let Some(main_slot) = wm.slots.get("main") {
+                                        main_slot.window.set_title(&m.name);
+                                        main_slot.window.set_inner_size(LogicalSize::new(m.window.width, m.window.height));
+                                        pending_eval = Some((Instant::now(), reply));
+                                        if let Err(e) = reload_webview_clean(
+                                            &main_slot.webview,
+                                            &next_origin,
+                                            same_origin && was_booted,
+                                        ) {
+                                            if let Some((_, tx)) = pending_eval.take() {
+                                                let _ = tx.send(SessionReply::err(format!("reload failed: {e}")));
+                                            }
+                                        }
+                                    } else {
+                                        let _ = reply.send(SessionReply::err("main window closed"));
+                                    }
+                                }
+                                Err(e) => { let _ = reply.send(SessionReply::err(e)); }
+                            },
+                            Err(e) => { let _ = reply.send(SessionReply::err(e)); }
+                        },
+                        SessionCommand::Inspect { screenshot } => {
+                            if !boot_ready {
+                                pending_until_boot.push((SessionCommand::Inspect { screenshot }, reply));
+                                return;
+                            }
+                            let req_id = format!("ins_{next_req}");
+                            next_req += 1;
+                            let wait_paint = screenshot.is_some();
+                            pending_inspect.insert(req_id.clone(), PendingInspect {
+                                report: None, screenshot_path: screenshot,
+                                png_ready: !wait_paint, png_error: None,
+                                started: Instant::now(), reply,
                             });
-                        });
-                    }
-                    "png_captured" => {
-                        let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                        if let Some(mut item) = pending_inspect.remove(&id) {
-                            item.png_ready = true;
-                            item.png_error = msg.get("error").and_then(Value::as_str).map(String::from);
-                            if item.report.is_some() { finish_inspect(item); } else { pending_inspect.insert(id, item); }
+                            let script = format!(
+                                "{INSPECT_JS}\nwindow.__pottoInspect.runInspect({}, {});",
+                                serde_json::to_string(&req_id).unwrap(),
+                                wait_paint
+                            );
+                            wm.eval_target(Some("main"), &script);
                         }
-                    }
+                        SessionCommand::Act { action } => {
+                            let op_pre = action.get("op").and_then(Value::as_str).unwrap_or("");
+                            if op_pre == "resize" {
+                                let w = action.get("width").and_then(Value::as_u64).unwrap_or(1100) as u32;
+                                let h = action.get("height").and_then(Value::as_u64).unwrap_or(720) as u32;
+                                if let Some(main_slot) = wm.slots.get("main") {
+                                    main_slot.window.set_inner_size(LogicalSize::new(w, h));
+                                }
+                                let _ = reply.send(SessionReply::ok(json!({ "ok": true, "op": "resize", "width": w, "height": h })));
+                                return;
+                            }
+                            if op_pre == "mock_dialog" {
+                                let mocked = action
+                                    .get("path")
+                                    .and_then(Value::as_str)
+                                    .map(|s| {
+                                        let p = PathBuf::from(s);
+                                        if p.is_absolute() { p } else { app_dir.join(p) }
+                                    });
+                                if let Ok(guard) = shared.read() {
+                                    if let Ok(mut q) = guard.mock_dialogs.lock() {
+                                        q.push_back(mocked.clone());
+                                    }
+                                }
+                                let _ = reply.send(SessionReply::ok(json!({
+                                    "ok": true,
+                                    "op": "mock_dialog",
+                                    "queued_path": mocked.map(|p| p.to_string_lossy().into_owned()),
+                                })));
+                                return;
+                            }
+                            if !boot_ready {
+                                pending_until_boot.push((SessionCommand::Act { action }, reply));
+                                return;
+                            }
+                            let req_id = format!("act_{next_req}");
+                            next_req += 1;
+                            pending_act.insert(req_id.clone(), reply);
+                            let id_json = serde_json::to_string(&req_id).unwrap();
+                            let op = action.get("op").and_then(Value::as_str).unwrap_or("");
+                            let hold_ms = action.get("hold_ms").and_then(Value::as_u64).unwrap_or(0).min(10_000);
+                            let target_win = action
+                                .get("window")
+                                .and_then(Value::as_str)
+                                .unwrap_or("main")
+                                .to_string();
+                            if op == "key" && hold_ms > 0 {
+                                let down_script = format!(
+                                    "{INSPECT_JS}\nwindow.__pottoInspect.keyPhase({id_json}, {action}, 'down');"
+                                );
+                                wm.eval_target(Some(&target_win), &down_script);
+                                let up_script = format!(
+                                    "window.__pottoInspect && window.__pottoInspect.keyPhase({id_json}, {action}, 'up');"
+                                );
+                                let key_proxy = proxy.clone();
+                                rt.spawn(async move {
+                                    tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
+                                    let _ = key_proxy.send_event(HostEvent::EvalScript {
+                                        label: Some(target_win),
+                                        script: up_script,
+                                    });
+                                });
+                                return;
+                            }
+                            let script = if op == "eval_js" {
+                                let code = action.get("code").and_then(Value::as_str).unwrap_or("");
+                                match build_eval_js_script(&id_json, code) {
+                                    Ok(s) => s,
+                                    Err(msg) => {
+                                        if let Some(tx) = pending_act.remove(&req_id) {
+                                            let _ = tx.send(SessionReply::err(msg));
+                                        }
+                                        return;
+                                    }
+                                }
+                            } else {
+                                format!(
+                                    "{INSPECT_JS}\nwindow.__pottoInspect.runAct({id_json}, {action});"
+                                )
+                            };
+                            wm.eval_target(Some(&target_win), &script);
+                        }
+                        SessionCommand::Events { wait_ms } => {
+                            let bus = events.clone();
+                            rt.spawn(async move {
+                                let list = bus.wait_and_drain(wait_ms).await;
+                                let _ = reply.send(SessionReply::ok(json!({ "events": list })));
+                            });
+                        }
+                        SessionCommand::PushEvent { event } => {
+                            let script = format!(
+                                "window.__pottoInternal && window.__pottoInternal.dispatchEvent({event});"
+                            );
+                            wm.eval_target(None, &script);
+                            let _ = reply.send(SessionReply::ok(json!({ "ok": true })));
+                        }
+                        SessionCommand::Stop => {
+                            cleanup_all_resources();
+                            let _ = reply.send(SessionReply::ok(json!({ "stopped": true })));
+                            if let Some(ref p) = cleanup_sock { let _ = std::fs::remove_file(p); }
+                            *control_flow = ControlFlow::Exit;
+                        }
+                    },
                     _ => {}
                 }
             }
-            Event::UserEvent(HostEvent::SessionCall { command, reply }) => match command {
-                SessionCommand::Ping => {
-                    let info = shared.read().map(|g| json!({
-                        "pid": std::process::id(), "app_id": g.manifest.id,
-                        "name": g.manifest.name, "reload_epoch": g.reload_epoch, "headless": headless,
-                    }));
-                    let _ = reply.send(SessionReply::ok(info.unwrap_or(Value::Null)));
-                }
-                SessionCommand::Eval => match reload_manifest_and_policy(&app_dir) {
-                    Ok((m, p, imap)) => match update_shared(&shared, m.clone(), p, imap) {
-                        Ok(epoch) => {
-                            let next_origin = app_origin_for_id(&m.id);
-                            let same_origin = next_origin == current_origin;
-                            current_origin = next_origin.clone();
-                            let was_booted = boot_ready;
-                            boot_ready = false;
-                            schedule_boot_timeout(&rt, &proxy, epoch);
-                            window.set_title(&m.name);
-                            window.set_inner_size(LogicalSize::new(m.window.width, m.window.height));
-                            pending_eval = Some((Instant::now(), reply));
-                            if let Err(e) = reload_webview_clean(&webview, &next_origin, same_origin && was_booted) {
-                                if let Some((_, tx)) = pending_eval.take() {
-                                    let _ = tx.send(SessionReply::err(format!("reload failed: {e}")));
-                                }
-                            }
-                        }
-                        Err(e) => { let _ = reply.send(SessionReply::err(e)); }
-                    },
-                    Err(e) => { let _ = reply.send(SessionReply::err(e)); }
-                },
-                SessionCommand::Inspect { screenshot } => {
-                    if !boot_ready {
-                        pending_until_boot.push((SessionCommand::Inspect { screenshot }, reply));
-                        return;
-                    }
-                    let req_id = format!("ins_{next_req}");
-                    next_req += 1;
-                    let wait_paint = screenshot.is_some();
-                    pending_inspect.insert(req_id.clone(), PendingInspect {
-                        report: None, screenshot_path: screenshot,
-                        png_ready: !wait_paint, png_error: None,
-                        started: Instant::now(), reply,
-                    });
-                    let script = format!(
-                        "{INSPECT_JS}\nwindow.__pottoInspect.runInspect({}, {});",
-                        serde_json::to_string(&req_id).unwrap(),
-                        wait_paint
-                    );
-                    let _ = webview.evaluate_script(&script);
-                }
-                SessionCommand::Act { action } => {
-                    let op_pre = action.get("op").and_then(Value::as_str).unwrap_or("");
-                    if op_pre == "resize" {
-                        let w = action.get("width").and_then(Value::as_u64).unwrap_or(1100) as u32;
-                        let h = action.get("height").and_then(Value::as_u64).unwrap_or(720) as u32;
-                        window.set_inner_size(LogicalSize::new(w, h));
-                        let _ = reply.send(SessionReply::ok(json!({ "ok": true, "op": "resize", "width": w, "height": h })));
-                        return;
-                    }
-                    if op_pre == "mock_dialog" {
-                        let mocked = action
-                            .get("path")
-                            .and_then(Value::as_str)
-                            .map(|s| {
-                                let p = PathBuf::from(s);
-                                if p.is_absolute() { p } else { app_dir.join(p) }
-                            });
-                        if let Ok(guard) = shared.read() {
-                            if let Ok(mut q) = guard.mock_dialogs.lock() {
-                                q.push_back(mocked.clone());
-                            }
-                        }
-                        let _ = reply.send(SessionReply::ok(json!({
-                            "ok": true,
-                            "op": "mock_dialog",
-                            "queued_path": mocked.map(|p| p.to_string_lossy().into_owned()),
-                        })));
-                        return;
-                    }
-                    if !boot_ready {
-                        pending_until_boot.push((SessionCommand::Act { action }, reply));
-                        return;
-                    }
-                    let req_id = format!("act_{next_req}");
-                    next_req += 1;
-                    pending_act.insert(req_id.clone(), reply);
-                    let id_json = serde_json::to_string(&req_id).unwrap();
-                    let op = action.get("op").and_then(Value::as_str).unwrap_or("");
-                    let hold_ms = action.get("hold_ms").and_then(Value::as_u64).unwrap_or(0).min(10_000);
-                    if op == "key" && hold_ms > 0 {
-                        let down_script = format!(
-                            "{INSPECT_JS}\nwindow.__pottoInspect.keyPhase({id_json}, {action}, 'down');"
-                        );
-                        let _ = webview.evaluate_script(&down_script);
-                        let up_script = format!(
-                            "window.__pottoInspect && window.__pottoInspect.keyPhase({id_json}, {action}, 'up');"
-                        );
-                        let key_proxy = proxy.clone();
-                        rt.spawn(async move {
-                            tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
-                            let _ = key_proxy.send_event(HostEvent::EvalScript { script: up_script });
-                        });
-                        return;
-                    }
-                    let script = if op == "eval_js" {
-                        let code = action.get("code").and_then(Value::as_str).unwrap_or("");
-                        match build_eval_js_script(&id_json, code) {
-                            Ok(s) => s,
-                            Err(msg) => {
-                                if let Some(tx) = pending_act.remove(&req_id) {
-                                    let _ = tx.send(SessionReply::err(msg));
-                                }
-                                return;
-                            }
-                        }
-                    } else {
-                        format!(
-                            "{INSPECT_JS}\nwindow.__pottoInspect.runAct({id_json}, {action});"
-                        )
-                    };
-                    let _ = webview.evaluate_script(&script);
-                }
-                SessionCommand::Events { wait_ms } => {
-                    let bus = events.clone();
-                    rt.spawn(async move {
-                        let list = bus.wait_and_drain(wait_ms).await;
-                        let _ = reply.send(SessionReply::ok(json!({ "events": list })));
-                    });
-                }
-                SessionCommand::PushEvent { event } => {
-                    let script = format!(
-                        "window.__pottoInternal && window.__pottoInternal.dispatchEvent({event});"
-                    );
-                    let _ = webview.evaluate_script(&script);
-                    let _ = reply.send(SessionReply::ok(json!({ "ok": true })));
-                }
-                SessionCommand::Stop => {
-                    crate::sys::exec::kill_all_blocking();
-                    let _ = reply.send(SessionReply::ok(json!({ "stopped": true })));
-                    if let Some(ref p) = cleanup_sock { let _ = std::fs::remove_file(p); }
-                    *control_flow = ControlFlow::Exit;
-                }
-            },
             Event::LoopDestroyed => {
-                crate::sys::exec::kill_all_blocking();
+                cleanup_all_resources();
                 if let Some(ref p) = cleanup_sock {
                     let _ = std::fs::remove_file(p);
                 }
@@ -750,10 +1266,19 @@ fn run_event_loop(
 #[cfg(feature = "dev-cli")]
 fn reload_manifest_and_policy(
     app_dir: &Path,
+    data_dir_override: Option<&Path>,
+    isolate_local: bool,
 ) -> Result<(AppManifest, PermissionPolicy, BTreeMap<String, String>), String> {
     let m = AppManifest::load_from_dir(app_dir).map_err(|e| e.to_string())?;
     let _ = crate::core::plugin_host::run_precompile_plugins(app_dir, &m, "auto");
-    let p = PermissionPolicy::from_config(app_dir, &m.permissions).map_err(|e| e.to_string())?;
+    let app_data_dir = resolve_app_data_dir(&m.id, data_dir_override);
+    let p = PermissionPolicy::from_config_with_options(
+        app_dir,
+        &m.permissions,
+        app_data_dir,
+        isolate_local,
+    )
+    .map_err(|e| e.to_string())?;
     let (lock, _) = deps::ensure_synced(app_dir, &m, false).map_err(|e| e.to_string())?;
     let imap = lock.map(|l| l.imports).unwrap_or_default();
     Ok((m, p, imap))
@@ -842,7 +1367,6 @@ fn build_eval_js_script(id_json: &str, code: &str) -> Result<String, String> {
     let body = if is_valid_js_expression(trimmed) {
         format!("return (\n{trimmed}\n);")
     } else {
-        // Validate statement block syntax upfront so JS syntax errors fail in <1ms instead of timing out.
         let prefix = "async () => {\n";
         let check_wrap = format!("{prefix}{trimmed}\n}};");
         let allocator = oxc_allocator::Allocator::default();
@@ -855,8 +1379,6 @@ fn build_eval_js_script(id_json: &str, code: &str) -> Result<String, String> {
                 .unwrap_or_else(|| "invalid JavaScript syntax".into());
             return Err(format!("eval-js syntax error: {msg}"));
         }
-        // Automatically return the trailing expression value in multi-statement blocks
-        // (e.g. `const items = document.querySelectorAll('.row'); items.length`).
         let mut rewritten = trimmed.to_string();
         if let Some(Statement::ExpressionStatement(wrap_stmt)) = parsed.program.body.first() {
             if let Expression::ArrowFunctionExpression(arrow) = &wrap_stmt.expression {

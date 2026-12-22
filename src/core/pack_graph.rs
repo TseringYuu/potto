@@ -11,7 +11,7 @@ use crate::core::manifest::AppManifest;
 use anyhow::Result;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Expression, ImportExpression, JSXAttributeValue, Statement, StringLiteral,
+    Expression, ImportExpression, JSXAttributeValue, Statement, StringLiteral, TemplateLiteral,
 };
 use oxc_ast_visit::Visit;
 use oxc_parser::Parser;
@@ -58,6 +58,7 @@ pub struct ReachabilityReport {
 }
 
 /// Returns sorted app-relative POSIX paths of every file transitively required by the app.
+#[allow(dead_code)]
 pub fn collect_reachable_files(app_dir: &Path, manifest: &AppManifest) -> Result<Vec<String>> {
     Ok(collect_reachable_files_with_warnings(app_dir, manifest)?.files)
 }
@@ -71,6 +72,7 @@ pub fn collect_reachable_files_with_warnings(
     let mut queue: VecDeque<String> = VecDeque::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut warned_files: BTreeSet<String> = BTreeSet::new();
+    let mut dynamic_asset_dirs: Vec<(String, String)> = Vec::new();
 
     let enqueue = |rel: String, visited: &mut BTreeSet<String>, queue: &mut VecDeque<String>| {
         if visited.insert(rel.clone()) {
@@ -148,7 +150,7 @@ pub fn collect_reachable_files_with_warnings(
                         }
                     }
                     for block in extract_html_inline_scripts(&html) {
-                        let (refs, bare_assets, has_dyn_tpl) = extract_script_refs(Path::new("inline.mjs"), &block);
+                        let (refs, bare_assets, dyn_prefixes, has_dyn_tpl) = extract_script_refs(Path::new("inline.mjs"), &block);
                         for candidate in refs {
                             if let Some(target) = resolve_asset_candidate(app_dir, Path::new(&rel), &candidate, true) {
                                 enqueue(target, &mut visited, &mut queue);
@@ -158,6 +160,9 @@ pub fn collect_reachable_files_with_warnings(
                             if let Some(target) = resolve_bare_asset_literal(app_dir, Path::new(&rel), &bare) {
                                 enqueue(target, &mut visited, &mut queue);
                             }
+                        }
+                        for pfx in dyn_prefixes {
+                            dynamic_asset_dirs.push((rel.clone(), pfx));
                         }
                         if has_dyn_tpl && warned_files.insert(rel.clone()) {
                             warnings.push(format!(
@@ -178,7 +183,7 @@ pub fn collect_reachable_files_with_warnings(
             }
             "js" | "mjs" | "jsx" | "ts" | "mts" | "tsx" => {
                 if let Ok(src) = fs::read_to_string(&full) {
-                    let (refs, bare_assets, has_dyn_tpl) = extract_script_refs(Path::new(&rel), &src);
+                    let (refs, bare_assets, dyn_prefixes, has_dyn_tpl) = extract_script_refs(Path::new(&rel), &src);
                     for candidate in refs {
                         if let Some(target) = resolve_asset_candidate(app_dir, Path::new(&rel), &candidate, true) {
                             enqueue(target, &mut visited, &mut queue);
@@ -188,6 +193,9 @@ pub fn collect_reachable_files_with_warnings(
                         if let Some(target) = resolve_bare_asset_literal(app_dir, Path::new(&rel), &bare) {
                             enqueue(target, &mut visited, &mut queue);
                         }
+                    }
+                    for pfx in dyn_prefixes {
+                        dynamic_asset_dirs.push((rel.clone(), pfx));
                     }
                     if has_dyn_tpl && warned_files.insert(rel.clone()) {
                         warnings.push(format!(
@@ -200,10 +208,74 @@ pub fn collect_reachable_files_with_warnings(
         }
     }
 
+    // Detect dynamic template-literal asset directories (e.g. `./assets/samples/${id}.png`)
+    // that exist on disk with unpacked files and warn the user to declare `[build].raw_dirs` or `include`.
+    let mut warned_dyn_dirs: BTreeSet<String> = BTreeSet::new();
+    for (importer, raw_prefix) in dynamic_asset_dirs {
+        let Some(dir_rel) = normalize_dynamic_dir_prefix(app_dir, &raw_prefix) else {
+            continue;
+        };
+        if !warned_dyn_dirs.insert(dir_rel.clone()) {
+            continue;
+        }
+        if manifest.is_raw_path(Path::new(&dir_rel)) {
+            continue;
+        }
+        let dir_full = app_dir.join(&dir_rel);
+        if dir_full.is_dir() && dir_has_unpacked_files(app_dir, &dir_full, &visited) {
+            warnings.push(format!(
+                "Dynamic asset template `{raw_prefix}...` in {importer} references local directory `{dir_rel}` containing unpacked files; add \"{dir_rel}\" to `[build].raw_dirs` or `[build].include` in app.toml."
+            ));
+        }
+    }
+
     Ok(ReachabilityReport {
         files: visited.into_iter().collect(),
         warnings,
     })
+}
+
+fn normalize_dynamic_dir_prefix(app_dir: &Path, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("./")
+        .or_else(|| trimmed.strip_prefix('/'))?;
+    // Trim partial filename prefix after the last '/' (e.g. "assets/model-comparison/icon-" -> "assets/model-comparison")
+    let dir_part = match stripped.rfind('/') {
+        Some(idx) => &stripped[..idx],
+        None => return None,
+    };
+    let clean = clean_components(Path::new(dir_part))?;
+    if is_excluded_rel(&clean) {
+        return None;
+    }
+    if app_dir.join(&clean).is_dir() {
+        Some(clean)
+    } else {
+        None
+    }
+}
+
+fn dir_has_unpacked_files(app_dir: &Path, dir: &Path, visited: &BTreeSet<String>) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if dir_has_unpacked_files(app_dir, &p, visited) {
+                return true;
+            }
+        } else if p.is_file() {
+            if let Ok(rel) = p.strip_prefix(app_dir) {
+                let norm = normalize_path_to_posix(rel);
+                if !is_excluded_rel(&norm) && !visited.contains(&norm) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn collect_include_pattern(
@@ -285,9 +357,10 @@ fn walk_dir_enqueue(
     }
 }
 
-fn extract_script_refs(rel_path: &Path, source: &str) -> (Vec<String>, Vec<String>, bool) {
+fn extract_script_refs(rel_path: &Path, source: &str) -> (Vec<String>, Vec<String>, Vec<String>, bool) {
     let mut out = Vec::new();
     let mut bare_assets = Vec::new();
+    let mut dynamic_prefixes = Vec::new();
     let st = source_type_for(rel_path);
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, st).parse();
@@ -311,20 +384,23 @@ fn extract_script_refs(rel_path: &Path, source: &str) -> (Vec<String>, Vec<Strin
     }
 
     // 2. Dynamic `import("./...")`, `new URL("./...", import.meta.url)`, local `fetch("/...")`,
-    //    bare relative asset literals (`'LDR_LLL1_0.png'`, `'music.mp3'`), and JSX asset attributes
+    //    bare relative asset literals (`'LDR_LLL1_0.png'`, `'music.mp3'`), template prefixes
+    //    (`./assets/samples/${id}.png`), and JSX asset attributes
     let mut visitor = AssetStringVisitor {
         refs: &mut out,
         bare_assets: &mut bare_assets,
+        dynamic_prefixes: &mut dynamic_prefixes,
         has_dynamic_non_literal_import: false,
     };
     visitor.visit_program(&parsed.program);
     let has_dyn = visitor.has_dynamic_non_literal_import;
-    (out, bare_assets, has_dyn)
+    (out, bare_assets, dynamic_prefixes, has_dyn)
 }
 
 struct AssetStringVisitor<'a> {
     refs: &'a mut Vec<String>,
     bare_assets: &'a mut Vec<String>,
+    dynamic_prefixes: &'a mut Vec<String>,
     has_dynamic_non_literal_import: bool,
 }
 
@@ -336,6 +412,22 @@ impl<'a, 'b> Visit<'b> for AssetStringVisitor<'a> {
             self.has_dynamic_non_literal_import = true;
         }
         oxc_ast_visit::walk::walk_import_expression(self, expr);
+    }
+
+    fn visit_template_literal(&mut self, tpl: &TemplateLiteral<'b>) {
+        if !tpl.expressions.is_empty() {
+            if let Some(first) = tpl.quasis.first() {
+                let raw = first.value.raw.as_str().trim();
+                if (raw.starts_with("./") || raw.starts_with('/'))
+                    && raw.len() > 2
+                    && !raw.starts_with("/__")
+                    && raw.contains('/')
+                {
+                    self.dynamic_prefixes.push(raw.to_string());
+                }
+            }
+        }
+        oxc_ast_visit::walk::walk_template_literal(self, tpl);
     }
 
     fn visit_string_literal(&mut self, lit: &StringLiteral<'b>) {
@@ -632,6 +724,24 @@ fn resolve_asset_candidate(
         return Some(candidate_rel);
     }
 
+    // Browser document-base fallback: `<img src="./assets/logo.svg" />` inside `src/components/App.tsx`
+    // resolves relative to `index.html` (app root) at runtime, not relative to `src/components/`.
+    if let Some(root_rel) = clean.strip_prefix("./") {
+        if let Some(root_clean) = clean_components(Path::new(root_rel)) {
+            let ext_lower = Path::new(&root_clean)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if BARE_ASSET_LITERAL_EXTS.contains(&ext_lower.as_str())
+                && !is_excluded_rel(&root_clean)
+                && app_dir.join(&root_clean).is_file()
+            {
+                return Some(root_clean);
+            }
+        }
+    }
+
     // Extensionless & directory index script resolution (matching `transpiler.rs`)
     if allow_script_ext_probe {
         if !candidate_rel.is_empty() {
@@ -848,6 +958,52 @@ raw_dirs = ["resources"]
         assert_eq!(report.warnings.len(), 1, "expected dynamic import warning: {:?}", report.warnings);
         assert!(report.warnings[0].contains("main.js"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn traces_root_relative_jsx_assets_and_warns_on_unpacked_template_asset_dir() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("potto-graph-v08-{nanos}"));
+        fs::create_dir_all(dir.join("src/components")).unwrap();
+        fs::create_dir_all(dir.join("assets/samples")).unwrap();
+        fs::write(
+            dir.join("app.toml"),
+            "id = \"dev.test.v08\"\nname = \"V08\"\nentry = \"index.html\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("assets/logo.svg"), "<svg/>").unwrap();
+        fs::write(dir.join("assets/samples/demo.png"), b"\x89PNG").unwrap();
+        fs::write(
+            dir.join("index.html"),
+            r#"<!doctype html><html><body><script type="module" src="./src/components/App.tsx"></script></body></html>"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/components/App.tsx"),
+            r#"export function App({ id }: { id: string }) {
+  const sample = `./assets/samples/${id}.png`;
+  return <img src="./assets/logo.svg" data-sample={sample} />;
+}
+"#,
+        )
+        .unwrap();
+
+        let manifest = AppManifest::load_from_dir(&dir).unwrap();
+        let report = collect_reachable_files_with_warnings(&dir, &manifest).unwrap();
+        assert!(
+            report.files.contains(&"assets/logo.svg".to_string()),
+            "root-relative ./assets/logo.svg from nested component must be traced: {:?}",
+            report.files
+        );
+        assert!(
+            report.warnings.iter().any(|w| w.contains("assets/samples")),
+            "expected unpacked dynamic asset dir warning, got: {:?}",
+            report.warnings
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

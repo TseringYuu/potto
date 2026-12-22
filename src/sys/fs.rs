@@ -75,6 +75,13 @@ pub fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &Value)
                 .ok_or(("IO_ERROR", "could not determine home directory".into()))?;
             Ok(Value::String(home.to_string_lossy().into_owned()))
         }
+        "fs.dataDir" => {
+            let dir = guard.policy.app_data_dir().to_path_buf();
+            if guard.policy.app_data_allowed() {
+                fs::create_dir_all(&dir).map_err(|e| ("IO_ERROR", e.to_string()))?;
+            }
+            Ok(Value::String(dir.to_string_lossy().into_owned()))
+        }
         "fs.exists" => {
             let path = required_str(params, "path")?;
             let allowed = guard

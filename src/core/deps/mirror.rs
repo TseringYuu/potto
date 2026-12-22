@@ -395,10 +395,7 @@ pub(super) async fn mirror_all(
     let global_cache = global_cache_dir();
     let _ = fs::create_dir_all(&global_cache);
     let bypass_cache = env_flag_enabled("POTTO_NO_CACHE");
-    let fallback_reg = std::env::var("POTTO_FALLBACK_REGISTRY")
-        .ok()
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty());
+    let fallback_reg = manifest.effective_fallback_registry();
 
     let mut roots = build_on_demand_roots(manifest, scan);
     let mut url_to_local: HashMap<String, String> = HashMap::new();
@@ -625,7 +622,44 @@ pub(super) async fn mirror_all(
                                     stats.pruned_barrels += 1;
                                 }
                             }
-                            BarrelAction::None => {}
+                            BarrelAction::None => {
+                                // Large monolithic ESM bundles (e.g. `lucide-react` ~888KB) can often be
+                                // pruned to ~4KB by probing `bundle=false` and running the local AST barrel
+                                // pruner on the individual-icon entry barrel.
+                                if bytes.len() >= 100 * 1024
+                                    && wanted_set.len() <= 120
+                                    && !req_url.contains("bundle=false")
+                                    && !final_url.as_str().contains(".nobundle.")
+                                {
+                                    if let Some((pruned_url, pruned_js, pruned_ct, hit_cache)) =
+                                        try_probe_nobundle_barrel(
+                                            &client,
+                                            &global_cache,
+                                            &req_url,
+                                            wanted_set,
+                                            bypass_cache,
+                                            &registry,
+                                            fallback_reg.as_deref(),
+                                        )
+                                        .await
+                                    {
+                                        if hit_cache {
+                                            stats.global_cache_hits += 1;
+                                        } else {
+                                            stats.network_fetches += 1;
+                                        }
+                                        final_url = pruned_url;
+                                        bytes = pruned_js.into_bytes();
+                                        content_type = pruned_ct;
+                                        local_name = local_filename_for(
+                                            &final_url,
+                                            &content_type,
+                                            Some(wanted_set),
+                                        );
+                                        stats.pruned_barrels += 1;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -884,6 +918,122 @@ fn append_exports_query(url: &Url, wanted: &BTreeSet<String>) -> String {
     u.to_string()
 }
 
+fn append_no_bundle_query(raw_url: &str) -> Option<String> {
+    let mut u = Url::parse(raw_url).ok()?;
+    let path = u.path().to_string();
+    if path.ends_with(".mjs") && !path.ends_with(".nobundle.mjs") {
+        let nb_path = format!("{}.nobundle.mjs", &path[..path.len() - 4]);
+        u.set_path(&nb_path);
+        return Some(u.to_string());
+    }
+    u.query_pairs_mut().append_pair("bundle", "false");
+    Some(u.to_string())
+}
+
+async fn try_probe_nobundle_barrel(
+    client: &reqwest::Client,
+    global_cache: &Path,
+    req_url: &str,
+    wanted: &BTreeSet<String>,
+    bypass_cache: bool,
+    primary_registry: &str,
+    fallback_registry: Option<&str>,
+) -> Option<(Url, String, String, bool)> {
+    let nb_url = append_no_bundle_query(req_url)?;
+    let (mut cur_url, mut cur_bytes, mut cur_ct, mut cached) = fetch_cached(
+        client,
+        global_cache,
+        &nb_url,
+        bypass_cache,
+        primary_registry,
+        fallback_registry,
+    )
+    .await
+    .ok()?;
+    for _hop in 0..2 {
+        let text = std::str::from_utf8(&cur_bytes).ok()?;
+        match analyze_and_prune_barrel(text, wanted) {
+            BarrelAction::Pruned(pruned_js) => {
+                return Some((cur_url, pruned_js, cur_ct, cached));
+            }
+            BarrelAction::Passthrough(target)
+            | BarrelAction::StripPreloadsAndPassthrough { target, .. } => {
+                let next_url = resolve_remote_spec(&cur_url, &target)?;
+                let (nu, nb, nct, nc) = fetch_cached(
+                    client,
+                    global_cache,
+                    &next_url,
+                    bypass_cache,
+                    primary_registry,
+                    fallback_registry,
+                )
+                .await
+                .ok()?;
+                cur_url = nu;
+                cur_bytes = nb;
+                cur_ct = nct;
+                cached = cached && nc;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+async fn resolve_pkg_exports_404_fallback(client: &reqwest::Client, url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    let path = parsed.path().trim_start_matches('/');
+    let (pkg_ver, subpath) = if path.starts_with('@') {
+        let mut parts = path.splitn(3, '/');
+        let scope = parts.next()?;
+        let name_ver = parts.next()?;
+        let sub = parts.next()?;
+        (format!("{scope}/{name_ver}"), sub)
+    } else {
+        let (name_ver, sub) = path.split_once('/')?;
+        (name_ver.to_string(), sub)
+    };
+    if subpath.is_empty() || subpath == "package.json" {
+        return None;
+    }
+    let origin = parsed.origin().ascii_serialization();
+    let pkg_json_url = format!("{origin}/{pkg_ver}/package.json");
+    let (_, raw_bytes, _) = fetch_with_retry(client, &pkg_json_url).await.ok()?;
+    let pkg_json: serde_json::Value = serde_json::from_slice(&raw_bytes).ok()?;
+    let resolved_rel = resolve_exports_subpath_from_pkg_json(&pkg_json, subpath)?;
+    let clean_rel = resolved_rel.trim_start_matches("./").trim_start_matches('/');
+    let mut out = format!("{origin}/{pkg_ver}/{clean_rel}");
+    if let Some(q) = parsed.query() {
+        out.push('?');
+        out.push_str(q);
+    }
+    Some(out)
+}
+
+fn resolve_exports_subpath_from_pkg_json(pkg_json: &serde_json::Value, subpath: &str) -> Option<String> {
+    let exports = pkg_json.get("exports")?.as_object()?;
+    let key_dot = format!("./{}", subpath.trim_start_matches("./"));
+    let target = exports.get(&key_dot).or_else(|| exports.get(subpath))?;
+    extract_export_target_string(target)
+}
+
+fn extract_export_target_string(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        serde_json::Value::Object(map) => {
+            for key in ["production", "style", "default", "import", "browser", "development"] {
+                if let Some(v) = map.get(key) {
+                    if let Some(found) = extract_export_target_string(v) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 async fn fetch_cached(
     client: &reqwest::Client,
     cache_dir: &Path,
@@ -923,6 +1073,13 @@ async fn fetch_cached(
                         break;
                     }
                 }
+                if recovered.is_none() {
+                    if let Some(exports_url) = resolve_pkg_exports_404_fallback(client, url).await {
+                        if let Ok(ok) = fetch_with_retry(client, &exports_url).await {
+                            recovered = Some(ok);
+                        }
+                    }
+                }
             }
             if let Some(ok) = recovered {
                 ok
@@ -953,14 +1110,19 @@ async fn fetch_cached(
 }
 
 async fn fetch_with_retry(client: &reqwest::Client, url: &str) -> Result<(Url, Vec<u8>, String)> {
-    const MAX_ATTEMPTS: usize = 3;
+    const MAX_ATTEMPTS: usize = 5;
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 0..MAX_ATTEMPTS {
         if attempt > 0 {
-            let backoff_ms = 300u64 * (1u64 << (attempt - 1));
+            let backoff_ms = 250u64 * (1u64 << (attempt - 1));
             tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
         }
-        match client.get(url).send().await {
+        let mut req = client.get(url);
+        if attempt > 0 {
+            // Force a fresh TLS handshake on retry so dead pooled sockets never cascade-fail.
+            req = req.header(reqwest::header::CONNECTION, "close");
+        }
+        match req.send().await {
             Ok(resp) => {
                 let status = resp.status();
                 if status.is_success() {
@@ -1692,6 +1854,36 @@ three = "0.160.0"
         assert!(
             drei_pins.iter().any(|(p, v)| p == "@react-three/cannon" && v == "6.6.0"),
             "expected same-scope sibling pin, got: {drei_pins:?}"
+        );
+    }
+
+    #[test]
+    fn resolves_package_json_exports_subpath_css_fallback() {
+        let pkg = serde_json::json!({
+            "name": "@excalidraw/excalidraw",
+            "exports": {
+                "./index.css": {
+                    "development": "./dist/dev/index.css",
+                    "production": "./dist/prod/index.css"
+                },
+                "./theme.css": "./dist/theme.css"
+            }
+        });
+        assert_eq!(
+            resolve_exports_subpath_from_pkg_json(&pkg, "index.css").as_deref(),
+            Some("./dist/prod/index.css")
+        );
+        assert_eq!(
+            resolve_exports_subpath_from_pkg_json(&pkg, "theme.css").as_deref(),
+            Some("./dist/theme.css")
+        );
+        assert_eq!(
+            append_no_bundle_query("https://esm.sh/lucide-react@0.468.0?target=es2022&external=react").as_deref(),
+            Some("https://esm.sh/lucide-react@0.468.0?target=es2022&external=react&bundle=false")
+        );
+        assert_eq!(
+            append_no_bundle_query("https://esm.sh/lucide-react@0.468.0/X-ZXJlYWN0/es2022/lucide-react.mjs").as_deref(),
+            Some("https://esm.sh/lucide-react@0.468.0/X-ZXJlYWN0/es2022/lucide-react.nobundle.mjs")
         );
     }
 }

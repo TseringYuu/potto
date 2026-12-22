@@ -174,7 +174,15 @@
   const procExitListeners = new Set();
   const closeRequestListeners = new Set();
   const fullscreenListeners = new Set();
+  const windowMessageListeners = new Set();
+  const menuClickListeners = new Set();
+  const trayClickListeners = new Set();
+  const shortcutListeners = new Set();
+  const activeNetStreams = new Map();
   let nextRpcId = 1;
+  let totalRpcCount = 0;
+  let lastRpcActivityAt = 0;
+  let nextNetStreamId = 1;
   let bootNotified = false;
 
   function post(msg) {
@@ -201,6 +209,11 @@
     } else if (ev.target && ev.target !== window) {
       const el = ev.target;
       const src = el.src || el.href || "";
+      if (String(el.tagName || "").toUpperCase() === "LINK") {
+        try {
+          el.setAttribute("data-potto-load-failed", "1");
+        } catch {}
+      }
       recordError({
         stage: "resource",
         kind: "ResourceLoadError",
@@ -266,6 +279,8 @@
   function rpc(method, params = {}) {
     return new Promise((resolve, reject) => {
       const id = `r_${nextRpcId++}`;
+      totalRpcCount++;
+      lastRpcActivityAt = performance.now();
       pendingRpc.set(id, { resolve, reject });
       post({ type: "sys_rpc", id, method, params });
     });
@@ -275,6 +290,7 @@
     const entry = pendingRpc.get(id);
     if (!entry) return;
     pendingRpc.delete(id);
+    lastRpcActivityAt = performance.now();
     if (ok) {
       entry.resolve(payload);
     } else {
@@ -350,21 +366,35 @@
       stat: (path) => rpc("fs.stat", { path }),
       exists: (path) => rpc("fs.exists", { path }),
       homeDir: () => rpc("fs.homeDir", {}),
+      dataDir: () => rpc("fs.dataDir", {}),
       rename: (from, to) => rpc("fs.rename", { from, to }),
       mkdir: (path) => rpc("fs.mkdir", { path }),
       trash: (path) => rpc("fs.trash", { path }),
       remove: (path) => rpc("fs.remove", { path }),
       url: (path) => rpc("fs.url", { path }),
     }),
+    app: Object.freeze({
+      paths: () => rpc("app.paths", {}),
+      checkUpdate: (url, opts = {}) => rpc("app.checkUpdate", { url, ...opts }),
+    }),
     win: Object.freeze({
-      setTitle: (title) => rpc("win.setTitle", { title }),
-      resize: (width, height) => rpc("win.resize", { width, height }),
-      setZoom: (scale) => rpc("win.setZoom", { scale }),
-      setCloseGuard: (enabled) => rpc("win.setCloseGuard", { enabled: Boolean(enabled) }),
+      get label() { return window.__pottoWindowLabel || "main"; },
+      open: (opts = {}) => rpc("win.open", opts),
+      list: () => rpc("win.list", {}),
+      focus: (label) => rpc("win.focus", label ? { label } : {}),
+      emit: (target, event, payload = null) => rpc("win.emit", { target, event, payload }),
+      onMessage: (cb) => {
+        windowMessageListeners.add(cb);
+        return () => windowMessageListeners.delete(cb);
+      },
+      setTitle: (title, label) => rpc("win.setTitle", label ? { title, label } : { title }),
+      resize: (width, height, label) => rpc("win.resize", label ? { width, height, label } : { width, height }),
+      setZoom: (scale, label) => rpc("win.setZoom", label ? { scale, label } : { scale }),
+      setCloseGuard: (enabled, label) => rpc("win.setCloseGuard", label ? { enabled: Boolean(enabled), label } : { enabled: Boolean(enabled) }),
       startDragging: () => rpc("win.startDragging", {}),
       toggleMaximize: () => rpc("win.toggleMaximize", {}),
-      close: () => rpc("win.close", {}),
-      isFullscreen: () => rpc("win.isFullscreen", {}),
+      close: (label) => rpc("win.close", label ? { label } : {}),
+      isFullscreen: (label) => rpc("win.isFullscreen", label ? { label } : {}),
       onCloseRequested: (cb) => {
         closeRequestListeners.add(cb);
         return () => closeRequestListeners.delete(cb);
@@ -373,6 +403,33 @@
         fullscreenListeners.add(cb);
         return () => fullscreenListeners.delete(cb);
       },
+    }),
+    menu: Object.freeze({
+      set: (menus) => rpc("menu.set", { menus }),
+      onClick: (cb) => {
+        menuClickListeners.add(cb);
+        return () => menuClickListeners.delete(cb);
+      },
+    }),
+    tray: Object.freeze({
+      set: (opts = {}) => rpc("tray.set", opts),
+      remove: () => rpc("tray.remove", {}),
+      onClick: (cb) => {
+        trayClickListeners.add(cb);
+        return () => trayClickListeners.delete(cb);
+      },
+    }),
+    shortcut: Object.freeze({
+      register: (accelerator) => rpc("shortcut.register", { accelerator }),
+      unregister: (accelerator) => rpc("shortcut.unregister", { accelerator }),
+      list: () => rpc("shortcut.list", {}),
+      onTrigger: (cb) => {
+        shortcutListeners.add(cb);
+        return () => shortcutListeners.delete(cb);
+      },
+    }),
+    notify: Object.freeze({
+      send: (opts = {}) => rpc("notify.send", opts),
     }),
     drop: Object.freeze({
       onFileDrop: (cb) => {
@@ -424,6 +481,94 @@
     }),
     net: Object.freeze({
       fetch: (url, opts = {}) => rpc("net.fetch", { url, ...opts }),
+      abortStream: (id) => rpc("net.abortStream", { id }),
+      fetchStream: async (url, opts = {}) => {
+        const id = `ns_${nextNetStreamId++}`;
+        const { onChunk, onEnd, onError, ...reqOpts } = opts || {};
+        const queue = [];
+        let waiting = null;
+        let finished = false;
+        let streamErr = null;
+        let resolveDone, rejectDone;
+        const done = new Promise((res, rej) => { resolveDone = res; rejectDone = rej; });
+        done.catch(() => {});
+
+        const entry = {
+          onChunk: typeof onChunk === "function" ? onChunk : null,
+          onEnd: typeof onEnd === "function" ? onEnd : null,
+          onError: typeof onError === "function" ? onError : null,
+          push: (chunk) => {
+            if (entry.onChunk) {
+              try { entry.onChunk(chunk); } catch (e) { console.error(e); }
+            }
+            if (waiting) {
+              const w = waiting;
+              waiting = null;
+              w.resolve({ value: chunk, done: false });
+            } else {
+              queue.push(chunk);
+            }
+          },
+          finish: (totalBytes) => {
+            finished = true;
+            activeNetStreams.delete(id);
+            if (entry.onEnd) {
+              try { entry.onEnd({ totalBytes }); } catch (e) { console.error(e); }
+            }
+            if (waiting) {
+              const w = waiting;
+              waiting = null;
+              w.resolve({ value: undefined, done: true });
+            }
+            resolveDone({ totalBytes });
+          },
+          fail: (code, message) => {
+            const err = new Error(message || "HTTP stream error");
+            if (code) err.code = code;
+            streamErr = err;
+            finished = true;
+            activeNetStreams.delete(id);
+            if (entry.onError) {
+              try { entry.onError(err); } catch (e) { console.error(e); }
+            }
+            if (waiting) {
+              const w = waiting;
+              waiting = null;
+              w.reject(err);
+            }
+            rejectDone(err);
+          },
+        };
+        activeNetStreams.set(id, entry);
+        let head;
+        try {
+          head = await rpc("net.fetchStream", { id, url, ...reqOpts });
+        } catch (err) {
+          activeNetStreams.delete(id);
+          throw err;
+        }
+        return {
+          id: head.id || id,
+          status: head.status,
+          ok: head.ok,
+          url: head.url,
+          headers: head.headers || {},
+          done,
+          abort: () => rpc("net.abortStream", { id: head.id || id }),
+          [Symbol.asyncIterator]() {
+            return {
+              next() {
+                if (queue.length > 0) {
+                  return Promise.resolve({ value: queue.shift(), done: false });
+                }
+                if (streamErr) return Promise.reject(streamErr);
+                if (finished) return Promise.resolve({ value: undefined, done: true });
+                return new Promise((resolve, reject) => { waiting = { resolve, reject }; });
+              },
+            };
+          },
+        };
+      },
     }),
   });
 
@@ -472,6 +617,43 @@
         }
       }
     },
+    dispatchNetStream: (evt) => {
+      if (!evt || !evt.id) return;
+      const entry = activeNetStreams.get(evt.id);
+      if (!entry) return;
+      if (evt.type === "chunk") {
+        entry.push(String(evt.data ?? ""));
+      } else if (evt.type === "end") {
+        entry.finish(Number(evt.totalBytes || 0));
+      } else if (evt.type === "error") {
+        entry.fail(evt.code, evt.message);
+      }
+    },
+    dispatchWindowMessage: (msg) => {
+      for (const cb of windowMessageListeners) {
+        try { cb(msg); } catch (e) { console.error(e); }
+      }
+    },
+    dispatchMenuClick: (id) => {
+      for (const cb of menuClickListeners) {
+        try { cb(id); } catch (e) { console.error(e); }
+      }
+    },
+    dispatchTrayClick: (id) => {
+      for (const cb of trayClickListeners) {
+        try { cb(id); } catch (e) { console.error(e); }
+      }
+    },
+    dispatchShortcut: (accelerator) => {
+      for (const cb of shortcutListeners) {
+        try { cb(accelerator); } catch (e) { console.error(e); }
+      }
+    },
+    rpcStats: () => ({
+      pending: pendingRpc.size,
+      total: totalRpcCount,
+      quietMs: totalRpcCount > 0 ? Math.max(0, Math.round(performance.now() - lastRpcActivityAt)) : 999999,
+    }),
     sysApi,
   };
 

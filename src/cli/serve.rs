@@ -27,6 +27,10 @@ pub fn run_serve(dir: PathBuf, host: String, port: u16, json_mode: bool) -> Resu
             out_dir: preview_parent,
             runtime_bin: None,
             sign_identity: None,
+            dmg: false,
+            notarize_profile: None,
+            installer: false,
+            download_runtime: false,
         })?;
         PathBuf::from(
             res["output"]

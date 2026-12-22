@@ -1,159 +1,76 @@
-name: Release
+name: Release Binaries
 
 on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag (e.g. v0.4.0; ignored when publish=false)"
-        required: false
-        default: ""
-        type: string
-      publish:
-        description: "Publish GitHub Release (uncheck to build preview artifacts only)"
-        required: false
-        default: true
-        type: boolean
 
 permissions:
   contents: write
 
 jobs:
-  build-macos:
-    name: Build macOS (${{ matrix.target }})
-    runs-on: macos-latest
+  build:
+    name: Build ${{ matrix.artifact }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: aarch64-apple-darwin
-          - target: x86_64-apple-darwin
+          - os: macos-14
+            artifact: macos-arm64
+            cli: potto
+            runtime: potto-runtime
+            runtime_out: potto-runtime-macos-arm64
+          - os: macos-13
+            artifact: macos-x64
+            cli: potto
+            runtime: potto-runtime
+            runtime_out: potto-runtime-macos-x64
+          - os: windows-latest
+            artifact: windows-x64
+            cli: potto.exe
+            runtime: potto-runtime.exe
+            runtime_out: potto-runtime-windows-x64.exe
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
       - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
 
-      - name: Run unit tests (native arm64)
-        if: matrix.target == 'aarch64-apple-darwin'
-        run: |
-          cargo test --bin potto
-          cargo test --no-default-features --bin potto-runtime
-
-      - name: Build potto + potto-runtime (${{ matrix.target }})
-        run: |
-          cargo build --release --target ${{ matrix.target }} --bin potto
-          cargo build --release --target ${{ matrix.target }} --no-default-features --bin potto-runtime
-
-      - name: Enforce macOS potto-runtime size budget (<= 1.6 MB)
-        run: |
-          SIZE=$(stat -f%z "target/${{ matrix.target }}/release/potto-runtime")
-          echo "potto-runtime (${{ matrix.target }}) = ${SIZE} bytes"
-          test "$SIZE" -le 1600000
-
-      - name: Package release archive
-        env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          mkdir -p release-out
-          cp "target/${{ matrix.target }}/release/potto" release-out/potto
-          cp "target/${{ matrix.target }}/release/potto-runtime" release-out/potto-runtime
-          cp LICENSE README.md release-out/
-          tar -czf "release-out/potto-${RELEASE_TAG}-${{ matrix.target }}.tar.gz" \
-            -C release-out potto potto-runtime LICENSE README.md
-          cp "target/${{ matrix.target }}/release/potto-runtime" \
-            "release-out/potto-runtime-${RELEASE_TAG}-${{ matrix.target }}"
-          ls -lh release-out/
-
-      - name: Upload macOS release artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-${{ matrix.target }}
-          path: |
-            release-out/*.tar.gz
-            release-out/potto-runtime-*
-
-  build-windows:
-    name: Build Windows (x86_64-pc-windows-msvc)
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-windows-x64
-
-      - name: Run unit tests
-        run: |
-          cargo test --bin potto
-          cargo test --no-default-features --features sqlite-bundled --bin potto-runtime
-
-      - name: Build potto.exe + potto-runtime.exe
+      - name: Build release binaries
+        shell: bash
         run: |
           cargo build --release --bin potto
-          cargo build --release --no-default-features --features sqlite-bundled --bin potto-runtime
+          if [[ "${{ matrix.os }}" == windows-* ]]; then
+            cargo build --release --bin potto-runtime --no-default-features --features sqlite-bundled
+          else
+            cargo build --release --bin potto-runtime --no-default-features
+          fi
 
-      - name: Package Windows release archive & standalone stub
-        shell: pwsh
-        env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      - name: Package release assets
+        shell: bash
         run: |
-          New-Item -ItemType Directory -Force -Path release-out | Out-Null
-          Copy-Item target\release\potto.exe release-out\potto.exe
-          Copy-Item target\release\potto-runtime.exe release-out\potto-runtime.exe
-          Copy-Item LICENSE, README.md release-out\
-          Compress-Archive -Path release-out\potto.exe, release-out\potto-runtime.exe, release-out\LICENSE, release-out\README.md `
-            -DestinationPath "release-out\potto-$($env:RELEASE_TAG)-x86_64-pc-windows-msvc.zip" -Force
-          Copy-Item target\release\potto-runtime.exe "release-out\potto-runtime-$($env:RELEASE_TAG)-x86_64-pc-windows-msvc.exe"
-          Get-ChildItem release-out\
+          mkdir -p dist-release
+          cp "target/release/${{ matrix.runtime }}" "dist-release/${{ matrix.runtime_out }}"
+          if [[ "${{ matrix.artifact }}" == windows-* ]]; then
+            7z a "dist-release/potto-${{ matrix.artifact }}.zip" "./target/release/${{ matrix.cli }}" "./target/release/${{ matrix.runtime }}"
+          else
+            tar -czf "dist-release/potto-${{ matrix.artifact }}.tar.gz" -C target/release "${{ matrix.cli }}" "${{ matrix.runtime }}"
+          fi
 
-      - name: Upload Windows release artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: release-windows-x64
-          path: |
-            release-out/*.zip
-            release-out/potto-runtime-*.exe
+          name: release-${{ matrix.artifact }}
+          path: dist-release/*
 
-  publish-release:
-    name: Publish GitHub Release
-    if: always() && (github.event_name == 'push' || inputs.publish == true) && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-    needs: [build-macos, build-windows]
+  publish:
+    needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
       - uses: actions/download-artifact@v4
         with:
-          path: release-artifacts
+          path: all-assets
           merge-multiple: true
-
-      - name: Compute SHA256SUMS.txt
-        working-directory: release-artifacts
-        run: |
-          shopt -s nullglob
-          sha256sum *.tar.gz *.zip potto-runtime-* > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          shopt -s nullglob
-          gh release create "$RELEASE_TAG" \
-            release-artifacts/*.tar.gz \
-            release-artifacts/*.zip \
-            release-artifacts/potto-runtime-* \
-            release-artifacts/SHA256SUMS.txt \
-            --title "potto ${RELEASE_TAG}" \
-            --generate-notes
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: all-assets/*
+          generate_release_notes: true

@@ -567,6 +567,10 @@ mod tests {
             out_dir: out.clone(),
             runtime_bin: None,
             sign_identity: None,
+            dmg: false,
+            notarize_profile: None,
+            installer: false,
+            download_runtime: false,
         }).unwrap();
         assert_eq!(res["ok"], true);
         assert_eq!(res["css_shims"], 1);

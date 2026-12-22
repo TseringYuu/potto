@@ -43,6 +43,7 @@ export interface PottoFsApi {
   stat(path: string): Promise<PottoFsStat>;
   exists(path: string): Promise<PottoFsExists>;
   homeDir(): Promise<string>;
+  dataDir(): Promise<string>;
   rename(from: string, to: string): Promise<{ ok: true; path: string }>;
   mkdir(path: string): Promise<{ ok: true; path: string }>;
   trash(path: string): Promise<{ ok: true; trashed: boolean; path: string }>;
@@ -149,21 +150,133 @@ export interface PottoNetFetchResponse {
   body: string;
 }
 
+export interface PottoNetStreamOptions extends PottoNetFetchOptions {
+  onChunk?: (chunk: string) => void;
+  onEnd?: (info: { totalBytes: number }) => void;
+  onError?: (error: Error) => void;
+}
+
+export interface PottoNetStreamHandle extends AsyncIterable<string> {
+  readonly id: string;
+  readonly status: number;
+  readonly ok: boolean;
+  readonly url: string;
+  readonly headers: Record<string, string>;
+  readonly done: Promise<{ totalBytes: number }>;
+  abort(): Promise<{ ok: true; aborted: boolean }>;
+}
+
 export interface PottoNetApi {
   fetch(url: string, opts?: PottoNetFetchOptions): Promise<PottoNetFetchResponse>;
+  fetchStream(url: string, opts?: PottoNetStreamOptions): Promise<PottoNetStreamHandle>;
+  abortStream(id: string): Promise<{ ok: true; aborted: boolean }>;
+}
+
+export interface PottoAppPaths {
+  appId: string;
+  name: string;
+  version: string;
+  dataDir: string;
+  cacheDir: string;
+  appDir: string;
+}
+
+export interface PottoUpdateCheckResult {
+  updateAvailable: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  platform: string;
+  url: string | null;
+  sha256: string | null;
+  notes: string | null;
+  pubDate: string | null;
+}
+
+export interface PottoAppApi {
+  paths(): Promise<PottoAppPaths>;
+  checkUpdate(manifestUrl: string, opts?: { timeoutMs?: number }): Promise<PottoUpdateCheckResult>;
+}
+
+export interface PottoOpenWindowOptions {
+  label?: string;
+  url?: string;
+  title?: string;
+  width?: number;
+  height?: number;
+  minWidth?: number;
+  minHeight?: number;
+  resizable?: boolean;
+  titlebar?: "native" | "overlay";
+}
+
+export interface PottoWindowMessage {
+  from: string;
+  event: string;
+  payload: unknown;
 }
 
 export interface PottoWinApi {
-  setTitle(title: string): Promise<{ ok: true }>;
-  resize(width: number, height: number): Promise<{ ok: true }>;
-  setZoom(scale: number): Promise<{ ok: true }>;
-  setCloseGuard(enabled: boolean): Promise<{ ok: true; enabled: boolean }>;
+  readonly label: string;
+  open(opts?: PottoOpenWindowOptions): Promise<{ ok: boolean; label: string; url?: string; alreadyOpen: boolean }>;
+  list(): Promise<string[]>;
+  focus(label?: string): Promise<{ ok: boolean; focused: boolean }>;
+  emit(target: string, event: string, payload?: unknown): Promise<{ ok: true }>;
+  onMessage(cb: (msg: PottoWindowMessage) => void): () => void;
+  setTitle(title: string, label?: string): Promise<{ ok: true }>;
+  resize(width: number, height: number, label?: string): Promise<{ ok: true }>;
+  setZoom(scale: number, label?: string): Promise<{ ok: true }>;
+  setCloseGuard(enabled: boolean, label?: string): Promise<{ ok: true; enabled: boolean }>;
   startDragging(): Promise<{ ok: true }>;
   toggleMaximize(): Promise<{ ok: true }>;
-  close(): Promise<{ ok: true }>;
-  isFullscreen(): Promise<boolean>;
+  close(label?: string): Promise<{ ok: true }>;
+  isFullscreen(label?: string): Promise<boolean>;
   onCloseRequested(cb: () => void): () => void;
   onFullscreenChanged(cb: (fullscreen: boolean) => void): () => void;
+}
+
+export interface PottoMenuItem {
+  id?: string;
+  label?: string;
+  accelerator?: string;
+  enabled?: boolean;
+  checked?: boolean;
+  separator?: boolean;
+  role?: "undo" | "redo" | "cut" | "copy" | "paste" | "selectAll" | "minimize" | "close" | "quit" | "hide";
+  items?: PottoMenuItem[];
+}
+
+export interface PottoMenuSection {
+  title: string;
+  items: PottoMenuItem[];
+}
+
+export interface PottoMenuApi {
+  set(menus: PottoMenuSection[]): Promise<{ ok: boolean; applied: boolean }>;
+  onClick(cb: (id: string) => void): () => void;
+}
+
+export interface PottoTrayOptions {
+  title?: string;
+  tooltip?: string;
+  icon?: string;
+  items?: PottoMenuItem[];
+}
+
+export interface PottoTrayApi {
+  set(opts: PottoTrayOptions): Promise<{ ok: boolean; applied: boolean }>;
+  remove(): Promise<{ ok: true; removed: boolean }>;
+  onClick(cb: (id: string) => void): () => void;
+}
+
+export interface PottoShortcutApi {
+  register(accelerator: string): Promise<{ ok: boolean; accelerator: string }>;
+  unregister(accelerator: string): Promise<{ ok: true; removed: boolean }>;
+  list(): Promise<string[]>;
+  onTrigger(cb: (accelerator: string) => void): () => void;
+}
+
+export interface PottoNotifyApi {
+  send(opts: { title: string; body?: string; subtitle?: string }): Promise<{ ok: boolean; delivered: boolean }>;
 }
 
 export interface PottoDragEvent {
@@ -185,6 +298,7 @@ export interface PottoEventsApi {
 
 export interface PottoSys {
   readonly env: "desktop" | "web";
+  readonly app: PottoAppApi;
   readonly fs: PottoFsApi;
   readonly db: PottoDbApi;
   readonly exec: PottoExecApi;
@@ -192,12 +306,17 @@ export interface PottoSys {
   readonly clipboard: PottoClipboardApi;
   readonly net: PottoNetApi;
   readonly win: PottoWinApi;
+  readonly menu: PottoMenuApi;
+  readonly tray: PottoTrayApi;
+  readonly shortcut: PottoShortcutApi;
+  readonly notify: PottoNotifyApi;
   readonly drop: PottoDropApi;
   readonly events: PottoEventsApi;
 }
 
 declare module "potto:sys" {
   export const env: "desktop" | "web";
+  export const app: PottoAppApi;
   export const fs: PottoFsApi;
   export const db: PottoDbApi;
   export const exec: PottoExecApi;
@@ -205,6 +324,10 @@ declare module "potto:sys" {
   export const clipboard: PottoClipboardApi;
   export const net: PottoNetApi;
   export const win: PottoWinApi;
+  export const menu: PottoMenuApi;
+  export const tray: PottoTrayApi;
+  export const shortcut: PottoShortcutApi;
+  export const notify: PottoNotifyApi;
   export const drop: PottoDropApi;
   export const events: PottoEventsApi;
   const sys: PottoSys;

@@ -106,6 +106,8 @@ pub struct BuildConfig {
     pub jsx_import_source: Option<String>,
     #[serde(default)]
     pub registry: Option<String>,
+    #[serde(default)]
+    pub fallback_registry: Option<String>,
     /// Directories served/packed verbatim (excluded from OXC transpiling & browser ESM scan),
     /// e.g. `raw_dirs = ["resources"]` for external CLI/Node helper scripts.
     #[serde(default)]
@@ -149,6 +151,10 @@ pub struct PermissionsConfig {
     pub fs_read: Vec<String>,
     #[serde(default)]
     pub fs_write: Vec<String>,
+    /// Grants read & write access to the OS-standard per-app data directory (`$DATA`, e.g.
+    /// `~/Library/Application Support/potto/<id>` on macOS or `%LOCALAPPDATA%\potto\<id>` on Windows).
+    #[serde(default)]
+    pub app_data: bool,
     #[serde(default)]
     pub db: bool,
     #[serde(default)]
@@ -413,6 +419,20 @@ impl AppManifest {
             }
         }
         "https://esm.sh".to_string()
+    }
+
+    #[cfg(feature = "dev-cli")]
+    pub fn effective_fallback_registry(&self) -> Option<String> {
+        if let Some(ref reg) = self.build.fallback_registry {
+            let trimmed = reg.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        std::env::var("POTTO_FALLBACK_REGISTRY")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
     }
 }
 

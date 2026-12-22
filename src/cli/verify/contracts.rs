@@ -36,17 +36,32 @@ impl CmpOp {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParsedPredicate {
     Exists(String),
+    NotExists(String),
     Visible(String),
+    NotVisible(String),
+    Clickable(String),
+    HasClass(String, String, bool),       // (sel, class, expected)
+    ImgLoaded(String),
+    Moved(String),
     TextContains(String, String),
-    TextCmp(String, bool, String), // (sel, is_eq, expected)
+    TextCmp(String, bool, String),        // (sel, is_eq, expected)
+    TextCmpPrev(String, bool, String),    // text(sel) == / != prev_text(prev_sel)
     ValueCmp(String, bool, String),
+    AttrContains(String, String, String), // attr(sel, name) contains '...'
+    AttrCmp(String, String, bool, String), // attr(sel, name) == / != '...'
+    AttrCmpPrev(String, String, bool, String, String), // attr(sel, name) == / != prev_attr(psel, pname)
+    StyleContains(String, String, String),
+    StyleCmp(String, String, bool, String),
+    StyleCmpPrev(String, String, bool, String, String),
     NumberCmpConst(String, CmpOp, f64),
     NumberCmpPrev(String, CmpOp, String, f64), // number(sel) op prev_number(prev_sel) + delta
     CountCmp(String, CmpOp, usize),
+    CountCmpPrev(String, CmpOp, String, i64), // count(sel) op prev_count(prev_sel) + delta
     NoOverlap(String, String),
     CanvasNonBlank(String),
     RuntimeErrorsZero,
     ConsoleErrorsZero,
+    FailedRequestsZero,
     NoOverflow,
     JsExpr(String),
 }
@@ -57,17 +72,41 @@ pub fn parse_predicate(raw: &str) -> Result<ParsedPredicate> {
         bail!("empty predicate");
     }
 
-    if s == "no_overflow" || s == "layout_overflow == 0" {
+    let compact = s.replace(' ', "");
+    if s == "no_overflow" || compact == "layout_overflow==0" {
         return Ok(ParsedPredicate::NoOverflow);
     }
-    if s.replace(' ', "") == "runtime_errors==0" {
+    if compact == "runtime_errors==0" {
         return Ok(ParsedPredicate::RuntimeErrorsZero);
     }
-    if s.replace(' ', "") == "console_errors==0" {
+    if compact == "console_errors==0" || s == "no_console_errors" {
         return Ok(ParsedPredicate::ConsoleErrorsZero);
     }
+    if compact == "failed_requests==0" || s == "no_failed_requests" {
+        return Ok(ParsedPredicate::FailedRequestsZero);
+    }
 
-    // `exists('#sel')` or `#sel exists`
+    // `!exists('#sel')`, `!visible('#sel')`, `!has_class('#sel', 'cls')`
+    if let Some(neg) = s.strip_prefix('!') {
+        let inner = neg.trim();
+        if let Some(arg) = strip_call(inner, "exists") {
+            return Ok(ParsedPredicate::NotExists(unquote(arg)));
+        }
+        if let Some(arg) = strip_call(inner, "visible") {
+            return Ok(ParsedPredicate::NotVisible(unquote(arg)));
+        }
+        if let Some(args) = strip_call(inner, "has_class") {
+            let (sel, cls) = split_two_args(args)
+                .ok_or_else(|| anyhow!("has_class expects 2 args (selector, class): {s}"))?;
+            return Ok(ParsedPredicate::HasClass(unquote(sel), unquote(cls), false));
+        }
+    }
+    if let Some(arg) = strip_call(s, "not_exists") {
+        return Ok(ParsedPredicate::NotExists(unquote(arg)));
+    }
+    if let Some(arg) = strip_call(s, "not_visible") {
+        return Ok(ParsedPredicate::NotVisible(unquote(arg)));
+    }
     if let Some(arg) = strip_call(s, "exists") {
         return Ok(ParsedPredicate::Exists(unquote(arg)));
     }
@@ -77,8 +116,28 @@ pub fn parse_predicate(raw: &str) -> Result<ParsedPredicate> {
     if let Some(arg) = strip_call(s, "visible") {
         return Ok(ParsedPredicate::Visible(unquote(arg)));
     }
+    if let Some(arg) = strip_call(s, "clickable") {
+        return Ok(ParsedPredicate::Clickable(unquote(arg)));
+    }
+    if let Some(args) = strip_call(s, "has_class") {
+        let (sel, cls) = split_two_args(args)
+            .ok_or_else(|| anyhow!("has_class expects 2 args (selector, class): {s}"))?;
+        return Ok(ParsedPredicate::HasClass(unquote(sel), unquote(cls), true));
+    }
+    if let Some(arg) = strip_call(s, "img_loaded") {
+        return Ok(ParsedPredicate::ImgLoaded(unquote(arg)));
+    }
+    if let Some(arg) = strip_call(s, "moved") {
+        return Ok(ParsedPredicate::Moved(unquote(arg)));
+    }
+    if s == "canvas_non_blank" {
+        bail!("canvas_non_blank requires a selector argument, e.g. \"canvas_non_blank('#canvas')\"");
+    }
     if let Some(arg) = strip_call(s, "canvas_non_blank") {
         return Ok(ParsedPredicate::CanvasNonBlank(unquote(arg)));
+    }
+    if strip_call(s, "contains").is_some() {
+        bail!("unrecognized predicate '{s}'; use \"text('#selector') contains 'substring'\" instead");
     }
     if let Some(arg) = strip_call(s, "js") {
         return Ok(ParsedPredicate::JsExpr(arg.trim().to_string()));
@@ -89,7 +148,69 @@ pub fn parse_predicate(raw: &str) -> Result<ParsedPredicate> {
         return Ok(ParsedPredicate::NoOverlap(unquote(a), unquote(b)));
     }
 
-    // `text('#sel') contains 'foo'` / `== 'foo'` / `!= 'foo'`
+    // `attr('#sel', 'data-x') == '10' | != '10' | contains 'x' | != prev_attr('#sel', 'data-x')`
+    if let Some((args, rest)) = strip_call_prefix(s, "attr") {
+        let (sel_raw, attr_raw) = split_two_args(args)
+            .ok_or_else(|| anyhow!("attr expects 2 args (selector, attr_name): {s}"))?;
+        let sel = unquote(sel_raw);
+        let attr = unquote(attr_raw);
+        let rest = rest.trim();
+        if let Some(rhs) = rest.strip_prefix("contains") {
+            return Ok(ParsedPredicate::AttrContains(sel, attr, unquote(rhs.trim())));
+        }
+        if let Some(rhs) = rest.strip_prefix("==") {
+            let rhs_t = rhs.trim();
+            if let Some(prev_args) = strip_call(rhs_t, "prev_attr") {
+                let (ps, pa) = split_two_args(prev_args)
+                    .ok_or_else(|| anyhow!("prev_attr expects 2 args (selector, attr_name): {s}"))?;
+                return Ok(ParsedPredicate::AttrCmpPrev(sel, attr, true, unquote(ps), unquote(pa)));
+            }
+            return Ok(ParsedPredicate::AttrCmp(sel, attr, true, unquote(rhs_t)));
+        }
+        if let Some(rhs) = rest.strip_prefix("!=") {
+            let rhs_t = rhs.trim();
+            if let Some(prev_args) = strip_call(rhs_t, "prev_attr") {
+                let (ps, pa) = split_two_args(prev_args)
+                    .ok_or_else(|| anyhow!("prev_attr expects 2 args (selector, attr_name): {s}"))?;
+                return Ok(ParsedPredicate::AttrCmpPrev(sel, attr, false, unquote(ps), unquote(pa)));
+            }
+            return Ok(ParsedPredicate::AttrCmp(sel, attr, false, unquote(rhs_t)));
+        }
+        bail!("unsupported operator after attr(...): '{rest}'");
+    }
+
+    // `style('#sel', 'background-color') == '...' | != prev_style('#sel', 'background-color') | contains '...'`
+    if let Some((args, rest)) = strip_call_prefix(s, "style") {
+        let (sel_raw, prop_raw) = split_two_args(args)
+            .ok_or_else(|| anyhow!("style expects 2 args (selector, css_prop): {s}"))?;
+        let sel = unquote(sel_raw);
+        let prop = unquote(prop_raw);
+        let rest = rest.trim();
+        if let Some(rhs) = rest.strip_prefix("contains") {
+            return Ok(ParsedPredicate::StyleContains(sel, prop, unquote(rhs.trim())));
+        }
+        if let Some(rhs) = rest.strip_prefix("==") {
+            let rhs_t = rhs.trim();
+            if let Some(prev_args) = strip_call(rhs_t, "prev_style") {
+                let (ps, pp) = split_two_args(prev_args)
+                    .ok_or_else(|| anyhow!("prev_style expects 2 args (selector, css_prop): {s}"))?;
+                return Ok(ParsedPredicate::StyleCmpPrev(sel, prop, true, unquote(ps), unquote(pp)));
+            }
+            return Ok(ParsedPredicate::StyleCmp(sel, prop, true, unquote(rhs_t)));
+        }
+        if let Some(rhs) = rest.strip_prefix("!=") {
+            let rhs_t = rhs.trim();
+            if let Some(prev_args) = strip_call(rhs_t, "prev_style") {
+                let (ps, pp) = split_two_args(prev_args)
+                    .ok_or_else(|| anyhow!("prev_style expects 2 args (selector, css_prop): {s}"))?;
+                return Ok(ParsedPredicate::StyleCmpPrev(sel, prop, false, unquote(ps), unquote(pp)));
+            }
+            return Ok(ParsedPredicate::StyleCmp(sel, prop, false, unquote(rhs_t)));
+        }
+        bail!("unsupported operator after style(...): '{rest}'");
+    }
+
+    // `text('#sel') contains 'foo'` / `== 'foo'` / `!= 'foo'` / `!= prev_text('#sel')`
     if let Some((arg, rest)) = strip_call_prefix(s, "text") {
         let sel = unquote(arg);
         let rest = rest.trim();
@@ -97,10 +218,18 @@ pub fn parse_predicate(raw: &str) -> Result<ParsedPredicate> {
             return Ok(ParsedPredicate::TextContains(sel, unquote(rhs.trim())));
         }
         if let Some(rhs) = rest.strip_prefix("==") {
-            return Ok(ParsedPredicate::TextCmp(sel, true, unquote(rhs.trim())));
+            let rhs_t = rhs.trim();
+            if let Some(prev_arg) = strip_call(rhs_t, "prev_text") {
+                return Ok(ParsedPredicate::TextCmpPrev(sel, true, unquote(prev_arg)));
+            }
+            return Ok(ParsedPredicate::TextCmp(sel, true, unquote(rhs_t)));
         }
         if let Some(rhs) = rest.strip_prefix("!=") {
-            return Ok(ParsedPredicate::TextCmp(sel, false, unquote(rhs.trim())));
+            let rhs_t = rhs.trim();
+            if let Some(prev_arg) = strip_call(rhs_t, "prev_text") {
+                return Ok(ParsedPredicate::TextCmpPrev(sel, false, unquote(prev_arg)));
+            }
+            return Ok(ParsedPredicate::TextCmp(sel, false, unquote(rhs_t)));
         }
         bail!("unsupported operator after text(...): '{rest}'");
     }
@@ -118,15 +247,33 @@ pub fn parse_predicate(raw: &str) -> Result<ParsedPredicate> {
         bail!("unsupported operator after value(...): '{rest}'");
     }
 
-    // `count('.row') >= 5`
+    // `count('.row') >= 5` or `count('.row') == prev_count('.row') + 1`
     if let Some((arg, rest)) = strip_call_prefix(s, "count") {
         let sel = unquote(arg);
         let (op, rhs) = parse_cmp_op(rest.trim())
             .ok_or_else(|| anyhow!("expected comparison operator after count(...): {s}"))?;
+        let rhs = rhs.trim();
+        if let Some((prev_arg, tail)) = strip_call_prefix(rhs, "prev_count") {
+            let prev_sel = unquote(prev_arg);
+            let tail = tail.trim();
+            let delta = if tail.is_empty() {
+                0i64
+            } else if let Some(add) = tail.strip_prefix('+') {
+                add.trim()
+                    .parse::<i64>()
+                    .map_err(|_| anyhow!("invalid integer delta after '+': {s}"))?
+            } else if let Some(sub) = tail.strip_prefix('-') {
+                -sub.trim()
+                    .parse::<i64>()
+                    .map_err(|_| anyhow!("invalid integer delta after '-': {s}"))?
+            } else {
+                bail!("unexpected trailing tokens after prev_count(...): '{tail}'");
+            };
+            return Ok(ParsedPredicate::CountCmpPrev(sel, op, prev_sel, delta));
+        }
         let n: usize = rhs
-            .trim()
             .parse()
-            .map_err(|_| anyhow!("expected integer in count comparison: {s}"))?;
+            .map_err(|_| anyhow!("expected integer or prev_count(...) in count comparison: {s}"))?;
         return Ok(ParsedPredicate::CountCmp(sel, op, n));
     }
 
@@ -163,13 +310,55 @@ pub fn parse_predicate(raw: &str) -> Result<ParsedPredicate> {
     bail!("unrecognized contract predicate: '{s}'")
 }
 
-pub fn run_contract(app_dir: &Path, spec: &ContractSpec) -> Result<ContractOutcome> {
+#[derive(Default)]
+struct PrevSnapshot {
+    numbers: BTreeMap<String, f64>,
+    counts: BTreeMap<String, usize>,
+    texts: BTreeMap<String, String>,
+    attrs: BTreeMap<(String, String), String>,
+    styles: BTreeMap<(String, String), String>,
+    rects: BTreeMap<String, (f64, f64)>,
+}
+
+pub fn validate_action(act: &ContractAction) -> Result<()> {
+    match act.op.as_str() {
+        "wait_for" | "wait-for" => {
+            if act.target.is_none() && act.value.is_none() {
+                bail!("wait_for action missing target selector");
+            }
+            Ok(())
+        }
+        "assert" => {
+            let pred = act
+                .predicate
+                .as_deref()
+                .or(act.value.as_deref())
+                .ok_or_else(|| anyhow!("assert action missing predicate"))?;
+            parse_predicate(pred)?;
+            Ok(())
+        }
+        _ => {
+            let _ = build_action_json(act)?;
+            Ok(())
+        }
+    }
+}
+
+pub fn run_contract(
+    app_dir: &Path,
+    spec: &ContractSpec,
+    default_ensure_timeout_ms: u64,
+) -> Result<ContractOutcome> {
     let started = Instant::now();
     let mut requires_out = Vec::new();
     let mut ensures_out = Vec::new();
     let mut actions_executed = 0usize;
+    let ensure_poll_ms = spec
+        .ensure_timeout_ms
+        .unwrap_or(default_ensure_timeout_ms)
+        .min(10_000);
 
-    // Parse all predicates upfront so syntax errors in spec fail loudly.
+    // Parse all predicates & validate actions upfront so syntax errors in spec fail loudly.
     let mut parsed_req = Vec::with_capacity(spec.requires.len());
     for raw in &spec.requires {
         parsed_req.push((raw.clone(), parse_predicate(raw)?));
@@ -178,11 +367,53 @@ pub fn run_contract(app_dir: &Path, spec: &ContractSpec) -> Result<ContractOutco
     for raw in &spec.ensures {
         parsed_ens.push((raw.clone(), parse_predicate(raw)?));
     }
+    for act in &spec.actions {
+        validate_action(act)?;
+    }
 
-    // 1. Evaluate requires
-    let empty_prev = BTreeMap::new();
+    // 0. Optional `wait_for` selector polling before evaluating `requires` (for async startup/IPC)
+    if let Some(ref wait_sel) = spec.wait_for {
+        let max_ms = spec.wait_for_ms.unwrap_or(3000).min(15_000);
+        let deadline = Instant::now() + std::time::Duration::from_millis(max_ms);
+        let sel_js = serde_json::to_string(wait_sel)?;
+        let mut found = false;
+        while Instant::now() < deadline {
+            let val = eval_in_page(
+                app_dir,
+                &format!("return Boolean(window.__pottoInspect?.resolveTarget({sel_js}));"),
+            )?;
+            if val.as_bool() == Some(true) {
+                found = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        if !found {
+            return Ok(ContractOutcome {
+                name: spec.name.clone(),
+                ok: false,
+                stage: "requires".into(),
+                duration_ms: started.elapsed().as_millis(),
+                requires: requires_out,
+                actions_executed: 0,
+                ensures: ensures_out,
+                error: Some(format!(
+                    "wait_for selector '{wait_sel}' did not appear within {max_ms}ms"
+                )),
+            });
+        }
+    }
+
+    // 1. Evaluate requires (auto-poll briefly up to 300ms if async hydration hasn't painted yet;
+    //    0ms extra overhead when immediate!)
+    let empty_prev = PrevSnapshot::default();
+    let req_deadline = Instant::now() + std::time::Duration::from_millis(300);
     for (raw, pred) in &parsed_req {
-        let outcome = eval_predicate(app_dir, raw, pred, &empty_prev)?;
+        let mut outcome = eval_predicate(app_dir, raw, pred, &empty_prev)?;
+        while !outcome.ok && Instant::now() < req_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            outcome = eval_predicate(app_dir, raw, pred, &empty_prev)?;
+        }
         let passed = outcome.ok;
         requires_out.push(outcome);
         if !passed {
@@ -199,23 +430,156 @@ pub fn run_contract(app_dir: &Path, spec: &ContractSpec) -> Result<ContractOutco
         }
     }
 
-    // 2. Snapshot any `prev_number(...)` targets BEFORE running actions (Rattle `old(x)`).
-    let mut prev_selectors = BTreeSet::new();
-    for (_, pred) in &parsed_ens {
-        if let ParsedPredicate::NumberCmpPrev(_, _, prev_sel, _) = pred {
-            prev_selectors.insert(prev_sel.clone());
+    // 2. Snapshot any `prev_*` / `moved(...)` targets BEFORE actions (from ensures AND inline asserts).
+    let mut prev_num_sels = BTreeSet::new();
+    let mut prev_cnt_sels = BTreeSet::new();
+    let mut prev_txt_sels = BTreeSet::new();
+    let mut prev_attr_keys = BTreeSet::new();
+    let mut prev_style_keys = BTreeSet::new();
+    let mut prev_rect_sels = BTreeSet::new();
+
+    let mut collect_prev = |pred: &ParsedPredicate| match pred {
+        ParsedPredicate::NumberCmpPrev(_, _, prev_sel, _) => {
+            prev_num_sels.insert(prev_sel.clone());
         }
+        ParsedPredicate::CountCmpPrev(_, _, prev_sel, _) => {
+            prev_cnt_sels.insert(prev_sel.clone());
+        }
+        ParsedPredicate::TextCmpPrev(_, _, prev_sel) => {
+            prev_txt_sels.insert(prev_sel.clone());
+        }
+        ParsedPredicate::AttrCmpPrev(_, _, _, ps, pa) => {
+            prev_attr_keys.insert((ps.clone(), pa.clone()));
+        }
+        ParsedPredicate::StyleCmpPrev(_, _, _, ps, pp) => {
+            prev_style_keys.insert((ps.clone(), pp.clone()));
+        }
+        ParsedPredicate::Moved(sel) => {
+            prev_rect_sels.insert(sel.clone());
+        }
+        _ => {}
+    };
+    for (_, pred) in &parsed_ens {
+        collect_prev(pred);
     }
-    let mut prev_numbers = BTreeMap::new();
-    for sel in prev_selectors {
-        let val = read_selector_number(app_dir, &sel)?;
-        if let Some(n) = val {
-            prev_numbers.insert(sel, n);
+    for act in &spec.actions {
+        if act.op == "assert" {
+            if let Some(raw) = act.predicate.as_deref().or(act.value.as_deref()) {
+                if let Ok(p) = parse_predicate(raw) {
+                    collect_prev(&p);
+                }
+            }
         }
     }
 
-    // 3. Execute action sequence
+    let mut prev = PrevSnapshot::default();
+    for sel in prev_num_sels {
+        if let Some(n) = read_selector_number(app_dir, &sel)? {
+            prev.numbers.insert(sel, n);
+        }
+    }
+    for sel in prev_cnt_sels {
+        let n = read_selector_count(app_dir, &sel)?;
+        prev.counts.insert(sel, n);
+    }
+    for sel in prev_txt_sels {
+        if let Some(t) = read_selector_text(app_dir, &sel)? {
+            prev.texts.insert(sel, t);
+        }
+    }
+    for (sel, attr) in prev_attr_keys {
+        if let Some(v) = read_selector_attr(app_dir, &sel, &attr)? {
+            prev.attrs.insert((sel, attr), v);
+        }
+    }
+    for (sel, prop) in prev_style_keys {
+        if let Some(v) = read_selector_style(app_dir, &sel, &prop)? {
+            prev.styles.insert((sel, prop), v);
+        }
+    }
+    for sel in prev_rect_sels {
+        if let Some(xy) = read_selector_rect_xy(app_dir, &sel)? {
+            prev.rects.insert(sel, xy);
+        }
+    }
+
+    // 3. Execute action sequence (including `wait_for` and inline `assert`)
     for act in &spec.actions {
+        if act.op == "wait_for" || act.op == "wait-for" {
+            let wait_sel = act
+                .target
+                .as_deref()
+                .or(act.value.as_deref())
+                .ok_or_else(|| anyhow!("wait_for action missing target selector"))?;
+            let max_ms = act.timeout_ms.or(act.ms).unwrap_or(3000).min(15_000);
+            let deadline = Instant::now() + std::time::Duration::from_millis(max_ms);
+            let sel_js = serde_json::to_string(wait_sel)?;
+            let mut found = false;
+            while Instant::now() < deadline {
+                let val = eval_in_page(
+                    app_dir,
+                    &format!("return Boolean(window.__pottoInspect?.resolveTarget({sel_js}));"),
+                )?;
+                if val.as_bool() == Some(true) {
+                    found = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            if !found {
+                return Ok(ContractOutcome {
+                    name: spec.name.clone(),
+                    ok: false,
+                    stage: "actions".into(),
+                    duration_ms: started.elapsed().as_millis(),
+                    requires: requires_out,
+                    actions_executed,
+                    ensures: ensures_out,
+                    error: Some(format!(
+                        "action #{} (wait_for) timed out waiting for '{wait_sel}' after {max_ms}ms",
+                        actions_executed + 1
+                    )),
+                });
+            }
+            actions_executed += 1;
+            continue;
+        }
+        if act.op == "assert" {
+            let raw = act
+                .predicate
+                .as_deref()
+                .or(act.value.as_deref())
+                .ok_or_else(|| anyhow!("assert action missing predicate"))?;
+            let pred = parse_predicate(raw)?;
+            let poll_deadline = Instant::now() + std::time::Duration::from_millis(ensure_poll_ms);
+            let mut outcome = eval_predicate(app_dir, raw, &pred, &prev)?;
+            while !outcome.ok && Instant::now() < poll_deadline {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                outcome = eval_predicate(app_dir, raw, &pred, &prev)?;
+            }
+            if !outcome.ok {
+                return Ok(ContractOutcome {
+                    name: spec.name.clone(),
+                    ok: false,
+                    stage: "actions".into(),
+                    duration_ms: started.elapsed().as_millis(),
+                    requires: requires_out,
+                    actions_executed,
+                    ensures: ensures_out,
+                    error: Some(format!(
+                        "action #{} (assert) failed: {raw} (actual: {})",
+                        actions_executed + 1,
+                        outcome
+                            .actual
+                            .as_ref()
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "null".into())
+                    )),
+                });
+            }
+            actions_executed += 1;
+            continue;
+        }
         let payload = build_action_json(act)?;
         let (reply, _) =
             client::ensure_session_and_send(app_dir, true, SessionCommand::Act { action: payload })?;
@@ -238,11 +602,17 @@ pub fn run_contract(app_dir: &Path, spec: &ContractSpec) -> Result<ContractOutco
         actions_executed += 1;
     }
 
-    // 4. Evaluate ensures
+    // 4. Evaluate ensures (auto-poll up to `ensure_poll_ms` if async React/SQLite update is still settling;
+    //    0ms extra cost when all predicates pass immediately!)
+    let ens_deadline = Instant::now() + std::time::Duration::from_millis(ensure_poll_ms);
     let mut all_ens_ok = true;
     let mut first_err = None;
     for (raw, pred) in &parsed_ens {
-        let outcome = eval_predicate(app_dir, raw, pred, &prev_numbers)?;
+        let mut outcome = eval_predicate(app_dir, raw, pred, &prev)?;
+        while !outcome.ok && Instant::now() < ens_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            outcome = eval_predicate(app_dir, raw, pred, &prev)?;
+        }
         if !outcome.ok {
             all_ens_ok = false;
             if first_err.is_none() {
@@ -286,6 +656,7 @@ pub fn run_fuzz(
     let (base_rep, _) =
         client::ensure_session_and_send(app_dir, true, SessionCommand::Inspect { screenshot: None })?;
     let known_runtime_errors = count_runtime_errors(&base_rep.data);
+    let known_failed_reqs = count_failed_requests(&base_rep.data);
 
     for step in 1..=steps {
         let (insp, _) = client::ensure_session_and_send(
@@ -398,6 +769,39 @@ pub fn run_fuzz(
                     viewport: None,
                     message: format!("Fuzz step #{step} ({op} {ref_id}) triggered runtime error: {latest_msg}"),
                     hint: Some(format!("Replay deterministically with `potto verify --fuzz {step} --seed {seed}`.")),
+                }),
+            });
+        }
+
+        // Check newly introduced failed local/package requests (e.g., lazy route 404 or broken asset)
+        let cur_failed_reqs = count_failed_requests(&post.data);
+        if cur_failed_reqs > known_failed_reqs {
+            let latest_path = post
+                .data
+                .get("failed_requests")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.last())
+                .and_then(|r| r.get("path").and_then(Value::as_str))
+                .unwrap_or("unknown")
+                .to_string();
+            return Ok(FuzzOutcome {
+                ok: false,
+                seed,
+                steps_requested: steps,
+                steps_executed: step,
+                duration_ms: started.elapsed().as_millis(),
+                trace,
+                counterexample: Some(Finding {
+                    rule: "fuzz.missing_resource".into(),
+                    severity: Severity::Blocker,
+                    layer: "fuzz".into(),
+                    file: Some(latest_path.clone()),
+                    line: None,
+                    col: None,
+                    selector: Some(ref_id.clone()),
+                    viewport: None,
+                    message: format!("Fuzz step #{step} ({op} {ref_id}) triggered failed resource request: {latest_path}"),
+                    hint: Some(format!("Replay with `potto verify --fuzz {step} --seed {seed}`.")),
                 }),
             });
         }
@@ -533,10 +937,33 @@ fn build_action_json(act: &ContractAction) -> Result<Value> {
             } else {
                 Ok(json!({
                     "op": "click",
-                    "target": act.target.as_deref().ok_or_else(|| anyhow!("click action missing target or x/y"))?
+                    "target": act.target.as_deref().ok_or_else(|| anyhow!("click action missing target or x/y"))?,
+                    "pointer": act.pointer.unwrap_or(false),
                 }))
             }
         }
+        "pointer_click" | "pointer-click" => {
+            if let (Some(x), Some(y)) = (act.x, act.y) {
+                Ok(json!({ "op": "pointer_click", "x": x, "y": y }))
+            } else if let Some(ref at) = act.at {
+                Ok(json!({ "op": "pointer_click", "at": at }))
+            } else {
+                Ok(json!({
+                    "op": "pointer_click",
+                    "target": act.target.as_deref().ok_or_else(|| anyhow!("pointer_click action missing target or x/y"))?,
+                }))
+            }
+        }
+        "drag" => Ok(json!({
+            "op": "drag",
+            "from": act.from.as_deref().or(act.target.as_deref()),
+            "to": act.to.as_deref(),
+            "from_x": act.from_x,
+            "from_y": act.from_y,
+            "to_x": act.to_x,
+            "to_y": act.to_y,
+            "steps": act.steps.unwrap_or(8),
+        })),
         "type" | "fill" => Ok(json!({
             "op": "type",
             "target": act.target.as_deref().ok_or_else(|| anyhow!("type/fill action missing target"))?,
@@ -610,11 +1037,84 @@ return m ? Number(m[0]) : null;"#
     Ok(val.as_f64())
 }
 
+fn count_failed_requests(data: &Value) -> usize {
+    data.get("failed_requests")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0)
+}
+
+fn read_selector_count(app_dir: &Path, sel: &str) -> Result<usize> {
+    let sel_js = serde_json::to_string(sel)?;
+    let val = eval_in_page(
+        app_dir,
+        &format!(
+            "return window.__pottoInspect?.queryAllDeep ? window.__pottoInspect.queryAllDeep({sel_js}).length : document.querySelectorAll({sel_js}).length;"
+        ),
+    )?;
+    Ok(val.as_u64().unwrap_or(0) as usize)
+}
+
+fn read_selector_attr(app_dir: &Path, sel: &str, attr: &str) -> Result<Option<String>> {
+    let sel_js = serde_json::to_string(sel)?;
+    let attr_js = serde_json::to_string(attr)?;
+    let val = eval_in_page(
+        app_dir,
+        &format!(
+            "const el = window.__pottoInspect?.resolveTarget({sel_js}); return el ? el.getAttribute({attr_js}) : null;"
+        ),
+    )?;
+    Ok(val.as_str().map(String::from))
+}
+
+fn read_selector_style(app_dir: &Path, sel: &str, prop: &str) -> Result<Option<String>> {
+    let sel_js = serde_json::to_string(sel)?;
+    let prop_js = serde_json::to_string(prop)?;
+    let val = eval_in_page(
+        app_dir,
+        &format!(
+            "const el = window.__pottoInspect?.resolveTarget({sel_js}); return el ? window.getComputedStyle(el).getPropertyValue({prop_js}).trim() : null;"
+        ),
+    )?;
+    Ok(val.as_str().map(String::from))
+}
+
+fn read_selector_rect_xy(app_dir: &Path, sel: &str) -> Result<Option<(f64, f64)>> {
+    let sel_js = serde_json::to_string(sel)?;
+    let val = eval_in_page(
+        app_dir,
+        &format!(
+            "const el = window.__pottoInspect?.resolveTarget({sel_js}); if (!el) return null; const r = el.getBoundingClientRect(); return [r.left, r.top];"
+        ),
+    )?;
+    let Some(arr) = val.as_array() else {
+        return Ok(None);
+    };
+    if arr.len() == 2 {
+        if let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) {
+            return Ok(Some((x, y)));
+        }
+    }
+    Ok(None)
+}
+
+fn read_selector_text(app_dir: &Path, sel: &str) -> Result<Option<String>> {
+    let sel_js = serde_json::to_string(sel)?;
+    let val = eval_in_page(
+        app_dir,
+        &format!(
+            r#"const el = window.__pottoInspect?.resolveTarget({sel_js});
+return el ? String(el.innerText ?? el.textContent ?? "").replace(/\s+/g, " ").trim() : null;"#
+        ),
+    )?;
+    Ok(val.as_str().map(String::from))
+}
+
 fn eval_predicate(
     app_dir: &Path,
     raw: &str,
     pred: &ParsedPredicate,
-    prev_numbers: &BTreeMap<String, f64>,
+    prev: &PrevSnapshot,
 ) -> Result<PredicateOutcome> {
     match pred {
         ParsedPredicate::Exists(sel) => {
@@ -626,20 +1126,165 @@ fn eval_predicate(
             let ok = val.as_bool().unwrap_or(false);
             Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(val), error: None })
         }
+        ParsedPredicate::NotExists(sel) => {
+            let sel_js = serde_json::to_string(sel)?;
+            let val = eval_in_page(
+                app_dir,
+                &format!("return Boolean(window.__pottoInspect?.resolveTarget({sel_js}));"),
+            )?;
+            let exists = val.as_bool().unwrap_or(false);
+            Ok(PredicateOutcome { predicate: raw.into(), ok: !exists, actual: Some(val), error: None })
+        }
         ParsedPredicate::Visible(sel) => {
             let sel_js = serde_json::to_string(sel)?;
             let val = eval_in_page(
                 app_dir,
                 &format!(
                     r#"const el = window.__pottoInspect?.resolveTarget({sel_js});
-if (!el) return false;
-const st = window.getComputedStyle(el);
-const r = el.getBoundingClientRect();
-return st.display !== "none" && st.visibility !== "hidden" && parseFloat(st.opacity || "1") > 0 && r.width > 0 && r.height > 0;"#
+return Boolean(el && window.__pottoInspect?.isElementVisible(el));"#
                 ),
             )?;
             let ok = val.as_bool().unwrap_or(false);
             Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(val), error: None })
+        }
+        ParsedPredicate::NotVisible(sel) => {
+            let sel_js = serde_json::to_string(sel)?;
+            let val = eval_in_page(
+                app_dir,
+                &format!(
+                    r#"const el = window.__pottoInspect?.resolveTarget({sel_js});
+return Boolean(el && window.__pottoInspect?.isElementVisible(el));"#
+                ),
+            )?;
+            let vis = val.as_bool().unwrap_or(false);
+            Ok(PredicateOutcome { predicate: raw.into(), ok: !vis, actual: Some(val), error: None })
+        }
+        ParsedPredicate::Clickable(sel) => {
+            let sel_js = serde_json::to_string(sel)?;
+            let val = eval_in_page(
+                app_dir,
+                &format!(
+                    r#"const el = window.__pottoInspect?.resolveTarget({sel_js});
+if (!el) return {{ ok: false, reason: "not_found" }};
+return window.__pottoInspect?.isElementClickable(el) ?? {{ ok: false, reason: "no_inspector" }};"#
+                ),
+            )?;
+            let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(val), error: None })
+        }
+        ParsedPredicate::HasClass(sel, cls, expected) => {
+            let sel_js = serde_json::to_string(sel)?;
+            let cls_js = serde_json::to_string(cls)?;
+            let val = eval_in_page(
+                app_dir,
+                &format!(
+                    "const el = window.__pottoInspect?.resolveTarget({sel_js}); return Boolean(el && el.classList?.contains({cls_js}));"
+                ),
+            )?;
+            let has = val.as_bool().unwrap_or(false);
+            let ok = if *expected { has } else { !has };
+            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(val), error: None })
+        }
+        ParsedPredicate::ImgLoaded(sel) => {
+            let sel_js = serde_json::to_string(sel)?;
+            let val = eval_in_page(
+                app_dir,
+                &format!(
+                    r#"const el = window.__pottoInspect?.resolveTarget({sel_js});
+if (!el || el.tagName?.toLowerCase() !== "img") return {{ ok: false, reason: "not_img" }};
+return {{ ok: Boolean(el.complete && el.naturalWidth > 0), complete: Boolean(el.complete), naturalWidth: el.naturalWidth || 0, naturalHeight: el.naturalHeight || 0 }};"#
+                ),
+            )?;
+            let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(val), error: None })
+        }
+        ParsedPredicate::Moved(sel) => {
+            let cur = read_selector_rect_xy(app_dir, sel)?;
+            let old = prev.rects.get(sel).copied();
+            match (cur, old) {
+                (Some((cx, cy)), Some((ox, oy))) => {
+                    let dist = ((cx - ox).powi(2) + (cy - oy).powi(2)).sqrt();
+                    let ok = dist >= 2.0;
+                    Ok(PredicateOutcome {
+                        predicate: raw.into(),
+                        ok,
+                        actual: Some(json!({ "prev": [ox, oy], "current": [cx, cy], "distance_px": (dist * 10.0).round() / 10.0 })),
+                        error: None,
+                    })
+                }
+                (c, p) => Ok(PredicateOutcome {
+                    predicate: raw.into(),
+                    ok: false,
+                    actual: Some(json!({ "prev": p, "current": c })),
+                    error: Some(format!("missing bounding rect for moved({sel})")),
+                }),
+            }
+        }
+        ParsedPredicate::AttrContains(sel, attr, needle) => {
+            let cur = read_selector_attr(app_dir, sel, attr)?;
+            let ok = cur.as_deref().map(|v| v.contains(needle.as_str())).unwrap_or(false);
+            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(json!(cur)), error: None })
+        }
+        ParsedPredicate::AttrCmp(sel, attr, is_eq, expected) => {
+            let cur = read_selector_attr(app_dir, sel, attr)?;
+            let eq = cur.as_deref().map(|v| v == expected.as_str()).unwrap_or(false);
+            let ok = if *is_eq { eq } else { !eq };
+            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(json!(cur)), error: None })
+        }
+        ParsedPredicate::AttrCmpPrev(sel, attr, is_eq, psel, pattr) => {
+            let cur = read_selector_attr(app_dir, sel, attr)?;
+            let old = prev.attrs.get(&(psel.clone(), pattr.clone())).cloned();
+            match (cur, old) {
+                (Some(c), Some(p)) => {
+                    let eq = c == p;
+                    let ok = if *is_eq { eq } else { !eq };
+                    Ok(PredicateOutcome {
+                        predicate: raw.into(),
+                        ok,
+                        actual: Some(json!({ "current": c, "prev": p })),
+                        error: None,
+                    })
+                }
+                (c, p) => Ok(PredicateOutcome {
+                    predicate: raw.into(),
+                    ok: false,
+                    actual: Some(json!({ "current": c, "prev": p })),
+                    error: Some(format!("missing attr for {sel}[{attr}] or prev_attr({psel}, {pattr})")),
+                }),
+            }
+        }
+        ParsedPredicate::StyleContains(sel, prop, needle) => {
+            let cur = read_selector_style(app_dir, sel, prop)?;
+            let ok = cur.as_deref().map(|v| v.contains(needle.as_str())).unwrap_or(false);
+            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(json!(cur)), error: None })
+        }
+        ParsedPredicate::StyleCmp(sel, prop, is_eq, expected) => {
+            let cur = read_selector_style(app_dir, sel, prop)?;
+            let eq = cur.as_deref().map(|v| v == expected.as_str()).unwrap_or(false);
+            let ok = if *is_eq { eq } else { !eq };
+            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(json!(cur)), error: None })
+        }
+        ParsedPredicate::StyleCmpPrev(sel, prop, is_eq, psel, pprop) => {
+            let cur = read_selector_style(app_dir, sel, prop)?;
+            let old = prev.styles.get(&(psel.clone(), pprop.clone())).cloned();
+            match (cur, old) {
+                (Some(c), Some(p)) => {
+                    let eq = c == p;
+                    let ok = if *is_eq { eq } else { !eq };
+                    Ok(PredicateOutcome {
+                        predicate: raw.into(),
+                        ok,
+                        actual: Some(json!({ "current": c, "prev": p })),
+                        error: None,
+                    })
+                }
+                (c, p) => Ok(PredicateOutcome {
+                    predicate: raw.into(),
+                    ok: false,
+                    actual: Some(json!({ "current": c, "prev": p })),
+                    error: Some(format!("missing style for {sel}({prop}) or prev_style({psel}, {pprop})")),
+                }),
+            }
         }
         ParsedPredicate::TextContains(sel, needle) => {
             let sel_js = serde_json::to_string(sel)?;
@@ -665,6 +1310,28 @@ return el ? String(el.innerText ?? el.textContent ?? "").replace(/\s+/g, " ").tr
             let eq = val.as_str().map(|t| t == expected.as_str()).unwrap_or(false);
             let ok = if *is_eq { eq } else { !eq };
             Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(val), error: None })
+        }
+        ParsedPredicate::TextCmpPrev(sel, is_eq, prev_sel) => {
+            let cur = read_selector_text(app_dir, sel)?;
+            let old = prev.texts.get(prev_sel);
+            match (cur, old) {
+                (Some(c), Some(p)) => {
+                    let eq = c == *p;
+                    let ok = if *is_eq { eq } else { !eq };
+                    Ok(PredicateOutcome {
+                        predicate: raw.into(),
+                        ok,
+                        actual: Some(json!({ "current": c, "prev": p })),
+                        error: None,
+                    })
+                }
+                (c, p) => Ok(PredicateOutcome {
+                    predicate: raw.into(),
+                    ok: false,
+                    actual: Some(json!({ "current": c, "prev": p })),
+                    error: Some(format!("missing text for {sel} or prev_text({prev_sel})")),
+                }),
+            }
         }
         ParsedPredicate::ValueCmp(sel, is_eq, expected) => {
             let sel_js = serde_json::to_string(sel)?;
@@ -695,8 +1362,8 @@ return (el && "value" in el) ? String(el.value ?? "") : null;"#
         }
         ParsedPredicate::NumberCmpPrev(sel, op, prev_sel, delta) => {
             let cur = read_selector_number(app_dir, sel)?;
-            let prev = prev_numbers.get(prev_sel).copied();
-            match (cur, prev) {
+            let old = prev.numbers.get(prev_sel).copied();
+            match (cur, old) {
                 (Some(c), Some(p)) => {
                     let expected = p + delta;
                     let ok = op.eval_f64(c, expected);
@@ -710,20 +1377,36 @@ return (el && "value" in el) ? String(el.value ?? "") : null;"#
                 _ => Ok(PredicateOutcome {
                     predicate: raw.into(),
                     ok: false,
-                    actual: Some(json!({ "current": cur, "prev": prev })),
+                    actual: Some(json!({ "current": cur, "prev": old })),
                     error: Some(format!("missing numeric value for {sel} or prev_number({prev_sel})")),
                 }),
             }
         }
         ParsedPredicate::CountCmp(sel, op, rhs) => {
-            let sel_js = serde_json::to_string(sel)?;
-            let val = eval_in_page(
-                app_dir,
-                &format!("return document.querySelectorAll({sel_js}).length;"),
-            )?;
-            let n = val.as_u64().unwrap_or(0) as usize;
+            let n = read_selector_count(app_dir, sel)?;
             let ok = op.eval_f64(n as f64, *rhs as f64);
             Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(json!(n)), error: None })
+        }
+        ParsedPredicate::CountCmpPrev(sel, op, prev_sel, delta) => {
+            let cur = read_selector_count(app_dir, sel)?;
+            match prev.counts.get(prev_sel).copied() {
+                Some(p) => {
+                    let expected = (p as i64) + delta;
+                    let ok = op.eval_f64(cur as f64, expected as f64);
+                    Ok(PredicateOutcome {
+                        predicate: raw.into(),
+                        ok,
+                        actual: Some(json!({ "current": cur, "prev": p, "expected": expected })),
+                        error: None,
+                    })
+                }
+                None => Ok(PredicateOutcome {
+                    predicate: raw.into(),
+                    ok: false,
+                    actual: Some(json!({ "current": cur, "prev": null })),
+                    error: Some(format!("missing snapshot for prev_count({prev_sel})")),
+                }),
+            }
         }
         ParsedPredicate::NoOverlap(sel_a, sel_b) => {
             let a_js = serde_json::to_string(sel_a)?;
@@ -772,6 +1455,15 @@ return res === true;"#
                 r#"return (window.__pottoInternal?.getErrors() || []).filter((e) => e.stage === "console").length;"#,
             )?;
             let n = val.as_u64().unwrap_or(0);
+            Ok(PredicateOutcome { predicate: raw.into(), ok: n == 0, actual: Some(json!(n)), error: None })
+        }
+        ParsedPredicate::FailedRequestsZero => {
+            let (insp, _) = client::ensure_session_and_send(
+                app_dir,
+                true,
+                SessionCommand::Inspect { screenshot: None },
+            )?;
+            let n = count_failed_requests(&insp.data) as u64;
             Ok(PredicateOutcome { predicate: raw.into(), ok: n == 0, actual: Some(json!(n)), error: None })
         }
         ParsedPredicate::NoOverflow => {
@@ -898,5 +1590,171 @@ mod tests {
         );
         assert_eq!(parse_predicate("runtime_errors == 0").unwrap(), ParsedPredicate::RuntimeErrorsZero);
         assert_eq!(parse_predicate("no_overflow").unwrap(), ParsedPredicate::NoOverflow);
+        assert_eq!(parse_predicate("!exists('#modal')").unwrap(), ParsedPredicate::NotExists("#modal".into()));
+        assert_eq!(parse_predicate("not_exists('#modal')").unwrap(), ParsedPredicate::NotExists("#modal".into()));
+        assert_eq!(parse_predicate("!visible('#drawer')").unwrap(), ParsedPredicate::NotVisible("#drawer".into()));
+        assert_eq!(parse_predicate("not_visible('#drawer')").unwrap(), ParsedPredicate::NotVisible("#drawer".into()));
+        assert_eq!(
+            parse_predicate("count('.row') == prev_count('.row') + 2").unwrap(),
+            ParsedPredicate::CountCmpPrev(".row".into(), CmpOp::Eq, ".row".into(), 2)
+        );
+        assert_eq!(
+            parse_predicate("count('.row') == prev_count('.row') - 1").unwrap(),
+            ParsedPredicate::CountCmpPrev(".row".into(), CmpOp::Eq, ".row".into(), -1)
+        );
+        assert_eq!(
+            parse_predicate("text('#status') != prev_text('#status')").unwrap(),
+            ParsedPredicate::TextCmpPrev("#status".into(), false, "#status".into())
+        );
+        let hint_err = parse_predicate("contains('#msg', 'ok')").unwrap_err().to_string();
+        assert!(hint_err.contains("text('#selector') contains"), "got: {hint_err}");
+        let canvas_err = parse_predicate("canvas_non_blank").unwrap_err().to_string();
+        assert!(canvas_err.contains("canvas_non_blank('#canvas')"), "got: {canvas_err}");
+    }
+
+    #[test]
+    fn parses_all_extended_v08_predicates_and_operators() {
+        assert_eq!(parse_predicate("clickable('#submit')").unwrap(), ParsedPredicate::Clickable("#submit".into()));
+        assert_eq!(
+            parse_predicate("has_class('#root', 'dark')").unwrap(),
+            ParsedPredicate::HasClass("#root".into(), "dark".into(), true)
+        );
+        assert_eq!(
+            parse_predicate("!has_class('#modal', 'open')").unwrap(),
+            ParsedPredicate::HasClass("#modal".into(), "open".into(), false)
+        );
+        assert_eq!(parse_predicate("img_loaded('#hero-img')").unwrap(), ParsedPredicate::ImgLoaded("#hero-img".into()));
+        assert_eq!(parse_predicate("moved('#node-1')").unwrap(), ParsedPredicate::Moved("#node-1".into()));
+        assert_eq!(parse_predicate("failed_requests == 0").unwrap(), ParsedPredicate::FailedRequestsZero);
+        assert_eq!(parse_predicate("no_failed_requests").unwrap(), ParsedPredicate::FailedRequestsZero);
+        assert_eq!(parse_predicate("no_console_errors").unwrap(), ParsedPredicate::ConsoleErrorsZero);
+        assert_eq!(parse_predicate("console_errors == 0").unwrap(), ParsedPredicate::ConsoleErrorsZero);
+        assert_eq!(parse_predicate("layout_overflow == 0").unwrap(), ParsedPredicate::NoOverflow);
+        assert_eq!(parse_predicate("js(window.__ready === true)").unwrap(), ParsedPredicate::JsExpr("window.__ready === true".into()));
+
+        assert_eq!(
+            parse_predicate("attr('#node', 'data-x') == '120'").unwrap(),
+            ParsedPredicate::AttrCmp("#node".into(), "data-x".into(), true, "120".into())
+        );
+        assert_eq!(
+            parse_predicate("attr('#node', 'data-state') != 'idle'").unwrap(),
+            ParsedPredicate::AttrCmp("#node".into(), "data-state".into(), false, "idle".into())
+        );
+        assert_eq!(
+            parse_predicate("attr('#link', 'href') contains 'docs'").unwrap(),
+            ParsedPredicate::AttrContains("#link".into(), "href".into(), "docs".into())
+        );
+        assert_eq!(
+            parse_predicate("attr('#node', 'data-x') != prev_attr('#node', 'data-x')").unwrap(),
+            ParsedPredicate::AttrCmpPrev("#node".into(), "data-x".into(), false, "#node".into(), "data-x".into())
+        );
+        assert_eq!(
+            parse_predicate("style('#box', 'display') == 'grid'").unwrap(),
+            ParsedPredicate::StyleCmp("#box".into(), "display".into(), true, "grid".into())
+        );
+        assert_eq!(
+            parse_predicate("style('#box', 'color') contains 'rgb'").unwrap(),
+            ParsedPredicate::StyleContains("#box".into(), "color".into(), "rgb".into())
+        );
+        assert_eq!(
+            parse_predicate("style('#box', 'background-color') != prev_style('#box', 'background-color')").unwrap(),
+            ParsedPredicate::StyleCmpPrev("#box".into(), "background-color".into(), false, "#box".into(), "background-color".into())
+        );
+        assert_eq!(
+            parse_predicate("value('#qty') == '5'").unwrap(),
+            ParsedPredicate::ValueCmp("#qty".into(), true, "5".into())
+        );
+        assert_eq!(
+            parse_predicate("value('#qty') != '0'").unwrap(),
+            ParsedPredicate::ValueCmp("#qty".into(), false, "0".into())
+        );
+        assert_eq!(
+            parse_predicate("count('.item') >= 3").unwrap(),
+            ParsedPredicate::CountCmp(".item".into(), CmpOp::Ge, 3)
+        );
+        assert_eq!(
+            parse_predicate("count('.item') < prev_count('.item')").unwrap(),
+            ParsedPredicate::CountCmpPrev(".item".into(), CmpOp::Lt, ".item".into(), 0)
+        );
+        assert_eq!(
+            parse_predicate("number('#bal') <= prev_number('#bal') - 12.5").unwrap(),
+            ParsedPredicate::NumberCmpPrev("#bal".into(), CmpOp::Le, "#bal".into(), -12.5)
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_predicates_with_clear_errors() {
+        for bad in [
+            "",
+            "   ",
+            "unknown_fn('#a')",
+            "has_class('#only_one_arg')",
+            "!has_class('#only_one')",
+            "no_overlap('#only_one')",
+            "attr('#only_one') == 'x'",
+            "attr('#a', 'k') ~= 'x'",
+            "style('#only_one') == 'x'",
+            "style('#a', 'color') >= 'x'",
+            "text('#a') > 'x'",
+            "value('#a') contains 'x'",
+            "count('#a') == nope",
+            "count('#a') == prev_count('#a') + nope",
+            "count('#a') == prev_count('#a') * 2",
+            "number('#a') == nope",
+            "number('#a') == prev_number('#a') * 2",
+        ] {
+            assert!(parse_predicate(bad).is_err(), "expected error for predicate: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn cmp_op_handles_floating_point_tolerance() {
+        assert!(CmpOp::Eq.eval_f64(10.0000001, 10.0));
+        assert!(!CmpOp::Eq.eval_f64(10.01, 10.0));
+        assert!(CmpOp::Ne.eval_f64(10.01, 10.0));
+        assert!(CmpOp::Gt.eval_f64(5.0, 4.9));
+        assert!(CmpOp::Ge.eval_f64(5.0, 5.0));
+        assert!(CmpOp::Lt.eval_f64(4.9, 5.0));
+        assert!(CmpOp::Le.eval_f64(5.0, 5.0));
+    }
+
+    #[test]
+    fn validates_and_builds_all_contract_actions() {
+        #[derive(serde::Deserialize)]
+        struct Wrap {
+            a: ContractAction,
+        }
+        let mk = |inline: &str| -> ContractAction {
+            toml::from_str::<Wrap>(&format!("a = {{ {inline} }}")).unwrap().a
+        };
+
+        assert!(validate_action(&mk(r##"op = "click", target = "#btn""##)).is_ok());
+        assert!(validate_action(&mk(r##"op = "click", x = 10.0, y = 20.0"##)).is_ok());
+        assert!(validate_action(&mk(r##"op = "click", at = "10,20""##)).is_ok());
+        assert!(validate_action(&mk(r##"op = "click""##)).is_err());
+
+        assert!(validate_action(&mk(r##"op = "pointer_click", target = "#canvas""##)).is_ok());
+        assert!(validate_action(&mk(r##"op = "pointer-click", x = 5.0, y = 5.0"##)).is_ok());
+        assert!(validate_action(&mk(r##"op = "pointer_click""##)).is_err());
+
+        assert!(validate_action(&mk(r##"op = "drag", target = "#a", to = "#b", steps = 10"##)).is_ok());
+        assert!(validate_action(&mk(r##"op = "type", target = "#in", text = "hi""##)).is_ok());
+        assert!(validate_action(&mk(r##"op = "fill", target = "#in", value = "hi""##)).is_ok());
+        assert!(validate_action(&mk(r##"op = "set", target = "#in", value = "42""##)).is_ok());
+        assert!(validate_action(&mk(r##"op = "key", key = "Enter", hold_ms = 50"##)).is_ok());
+        assert!(validate_action(&mk(r##"op = "key""##)).is_err());
+        assert!(validate_action(&mk(r##"op = "scroll", dy = 200"##)).is_ok());
+        assert!(validate_action(&mk(r##"op = "resize", width = 800, height = 600"##)).is_ok());
+        assert!(validate_action(&mk(r##"op = "resize", width = 800"##)).is_err());
+        assert!(validate_action(&mk(r##"op = "wait_ms", ms = 50"##)).is_ok());
+        assert!(validate_action(&mk(r##"op = "wait_for", target = "#ready", timeout_ms = 1000"##)).is_ok());
+        assert!(validate_action(&mk(r##"op = "wait_for""##)).is_err());
+        assert!(validate_action(&mk(r##"op = "assert", predicate = "exists('#ok')""##)).is_ok());
+        assert!(validate_action(&mk(r##"op = "assert", predicate = "bad_pred""##)).is_err());
+        assert!(validate_action(&mk(r##"op = "assert""##)).is_err());
+        assert!(validate_action(&mk(r##"op = "eval_js", code = "return 1;""##)).is_ok());
+        assert!(validate_action(&mk(r##"op = "eval_js", script = "return 1;""##)).is_ok());
+        assert!(validate_action(&mk(r##"op = "eval_js""##)).is_err());
+        assert!(validate_action(&mk(r##"op = "nonexistent""##)).is_err());
     }
 }

@@ -1,25 +1,90 @@
 use crate::host::{socket_path_for_dir, SessionCommand, SessionReply};
 use anyhow::{anyhow, Context, Result};
-use std::path::Path;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+
+thread_local! {
+    static ACTIVE_SOCKET_OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// RAII guard for a hermetic, ephemeral `potto verify` host session with isolated
+/// incognito WebView storage (`WKWebsiteDataStore.nonPersistentDataStore()` / WebView2 InPrivate)
+/// and an isolated temporary `$DATA` / SQLite directory. Automatically stops the host and
+/// deletes all temporary state on drop.
+pub struct EphemeralVerifySession {
+    socket_path: PathBuf,
+    temp_root: PathBuf,
+    prev_override: Option<PathBuf>,
+}
+
+impl EphemeralVerifySession {
+    pub fn spawn(app_dir: &Path) -> Result<Self> {
+        // Keep Unix domain socket path well under macOS's 104-byte `sockaddr_un.sun_path` limit.
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..10];
+        let temp_root = std::env::temp_dir().join(format!("pv-{short_id}"));
+        let data_dir = temp_root.join("d");
+        let mut socket_path = temp_root.join("s.sock");
+        #[cfg(unix)]
+        if socket_path.to_string_lossy().len() >= 96 {
+            socket_path = PathBuf::from(format!("/tmp/pv-{short_id}.sock"));
+        }
+        std::fs::create_dir_all(&data_dir)?;
+
+        spawn_host_daemon(app_dir, &socket_path, true, true, Some(&data_dir))?;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        if let Err(err) = rt.block_on(wait_for_socket(&socket_path, Duration::from_secs(10))) {
+            let _ = std::fs::remove_dir_all(&temp_root);
+            return Err(err);
+        }
+
+        let prev_override = ACTIVE_SOCKET_OVERRIDE.with(|cell| cell.borrow_mut().replace(socket_path.clone()));
+        Ok(Self {
+            socket_path,
+            temp_root,
+            prev_override,
+        })
+    }
+}
+
+impl Drop for EphemeralVerifySession {
+    fn drop(&mut self) {
+        ACTIVE_SOCKET_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = self.prev_override.take();
+        });
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            let _ = rt.block_on(send_raw(&self.socket_path, &SessionCommand::Stop));
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+        let _ = std::fs::remove_dir_all(&self.temp_root);
+    }
+}
 
 pub fn ensure_session_and_send(
     app_dir: &Path,
     headless: bool,
     command: SessionCommand,
 ) -> Result<(SessionReply, bool)> {
+    let override_sock = ACTIVE_SOCKET_OVERRIDE.with(|cell| cell.borrow().clone());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     rt.block_on(async {
+        if let Some(ref custom_sock) = override_sock {
+            let reply = send_raw(custom_sock, &command).await?;
+            return Ok((reply, false));
+        }
         let sock = socket_path_for_dir(app_dir);
         let mut cold_start = false;
 
         if send_raw(&sock, &SessionCommand::Ping).await.is_err() {
             cold_start = true;
-            spawn_host_daemon(app_dir, &sock, headless)?;
+            spawn_host_daemon(app_dir, &sock, headless, false, None)?;
             wait_for_socket(&sock, Duration::from_secs(10)).await?;
         }
 
@@ -47,7 +112,13 @@ pub fn send_if_running(app_dir: &Path, command: SessionCommand) -> Result<Option
     })
 }
 
-fn spawn_host_daemon(app_dir: &Path, sock: &Path, headless: bool) -> Result<()> {
+fn spawn_host_daemon(
+    app_dir: &Path,
+    sock: &Path,
+    headless: bool,
+    incognito: bool,
+    data_dir: Option<&Path>,
+) -> Result<()> {
     let exe = std::env::current_exe().context("failed to resolve current potto executable")?;
     let mut cmd = Command::new(exe);
     cmd.arg("__host")
@@ -57,6 +128,12 @@ fn spawn_host_daemon(app_dir: &Path, sock: &Path, headless: bool) -> Result<()> 
         .arg(sock);
     if headless {
         cmd.arg("--headless");
+    }
+    if incognito {
+        cmd.arg("--incognito");
+    }
+    if let Some(dd) = data_dir {
+        cmd.arg("--data-dir").arg(dd);
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())

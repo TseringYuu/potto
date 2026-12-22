@@ -4,14 +4,14 @@ use base64::Engine;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{params_from_iter, Connection, OpenFlags};
 use serde_json::{json, Map, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 const MAX_ROWS: usize = 10_000;
 
 pub fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &Value) -> SysResult {
-    let (db_path, read_only) = {
+    let (db_path, read_only, db_conn) = {
         let guard = state
             .read()
             .map_err(|_| ("INTERNAL", "state lock poisoned".into()))?;
@@ -25,9 +25,13 @@ pub fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &Value)
                 .policy
                 .check_fs_read(Path::new(ext_path))
                 .map_err(|e| ("PERMISSION_DENIED", e.to_string()))?;
-            (canon, true)
+            (canon, true, None)
         } else {
-            (app_db_path(&guard.manifest.id)?, false)
+            (
+                guard.policy.app_data_dir().join("state.db"),
+                false,
+                Some(guard.db_conn.clone()),
+            )
         }
     };
 
@@ -43,6 +47,36 @@ pub fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &Value)
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+
+    if let Some(pool) = db_conn {
+        let mut guard = pool
+            .lock()
+            .map_err(|_| ("INTERNAL", "db connection lock poisoned".into()))?;
+        let needs_open = guard
+            .as_ref()
+            .map(|(cached_path, _)| cached_path != &db_path)
+            .unwrap_or(true);
+        if needs_open {
+            let conn = open_conn(&db_path, false).map_err(|e| ("DB_ERROR", e))?;
+            *guard = Some((db_path.clone(), conn));
+        }
+        let conn = &guard.as_ref().unwrap().1;
+        return match method {
+            "db.exec" => {
+                let changes = exec_on_conn(conn, sql, &bind_params).map_err(|e| ("DB_ERROR", e))?;
+                Ok(json!({ "ok": true, "changes": changes }))
+            }
+            "db.query" | "db.queryExternal" => {
+                let rows = query_on_conn(conn, sql, &bind_params).map_err(|e| ("DB_ERROR", e))?;
+                Ok(Value::Array(rows))
+            }
+            "db.queryOne" => {
+                let rows = query_on_conn(conn, sql, &bind_params).map_err(|e| ("DB_ERROR", e))?;
+                Ok(rows.into_iter().next().unwrap_or(Value::Null))
+            }
+            _ => Err(("UNKNOWN_METHOD", format!("unknown db method '{method}'"))),
+        };
+    }
 
     match method {
         "db.exec" => {
@@ -64,13 +98,6 @@ pub fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &Value)
         }
         _ => Err(("UNKNOWN_METHOD", format!("unknown db method '{method}'"))),
     }
-}
-
-fn app_db_path(app_id: &str) -> Result<PathBuf, (&'static str, String)> {
-    let base = dirs::data_local_dir()
-        .or_else(|| Some(std::env::temp_dir()))
-        .ok_or(("IO_ERROR", "cannot resolve local data dir".into()))?;
-    Ok(base.join("potto").join(app_id).join("state.db"))
 }
 
 fn open_conn(path: &Path, read_only: bool) -> Result<Connection, String> {
@@ -110,8 +137,7 @@ fn to_sql_params(params: &[Value]) -> Vec<SqlValue> {
         .collect()
 }
 
-pub fn exec_sql(path: &Path, sql: &str, params: &[Value]) -> Result<usize, String> {
-    let conn = open_conn(path, false)?;
+fn exec_on_conn(conn: &Connection, sql: &str, params: &[Value]) -> Result<usize, String> {
     if params.is_empty() {
         conn.execute_batch(sql).map_err(|e| e.to_string())?;
         Ok(conn.changes() as usize)
@@ -122,13 +148,7 @@ pub fn exec_sql(path: &Path, sql: &str, params: &[Value]) -> Result<usize, Strin
     }
 }
 
-pub fn query_sql(
-    path: &Path,
-    read_only: bool,
-    sql: &str,
-    params: &[Value],
-) -> Result<Vec<Value>, String> {
-    let conn = open_conn(path, read_only)?;
+fn query_on_conn(conn: &Connection, sql: &str, params: &[Value]) -> Result<Vec<Value>, String> {
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
     let col_names: Vec<String> = stmt.column_names().map(str::to_string).collect();
     let bound = to_sql_params(params);
@@ -157,6 +177,21 @@ pub fn query_sql(
         }
     }
     Ok(out)
+}
+
+pub fn exec_sql(path: &Path, sql: &str, params: &[Value]) -> Result<usize, String> {
+    let conn = open_conn(path, false)?;
+    exec_on_conn(&conn, sql, params)
+}
+
+pub fn query_sql(
+    path: &Path,
+    read_only: bool,
+    sql: &str,
+    params: &[Value],
+) -> Result<Vec<Value>, String> {
+    let conn = open_conn(path, read_only)?;
+    query_on_conn(&conn, sql, params)
 }
 
 #[cfg(test)]
@@ -188,13 +223,16 @@ mod tests {
         let rows = query_sql(
             &db,
             true,
-            "SELECT id, name, score FROM items WHERE name = ?;",
+            "SELECT score, name, id FROM items WHERE name = ?;",
             &[json!("potto")],
         )
         .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["name"], "potto");
         assert_eq!(rows[0]["score"], 9.5);
+        // Verify exact SQL SELECT column order is preserved (not sorted alphabetically)
+        let keys: Vec<&str> = rows[0].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["score", "name", "id"]);
         let _ = std::fs::remove_file(db);
     }
 }
