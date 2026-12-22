@@ -39,7 +39,7 @@ impl EphemeralVerifySession {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        if let Err(err) = rt.block_on(wait_for_socket(&socket_path, Duration::from_secs(10))) {
+        if let Err(err) = rt.block_on(wait_for_socket(&socket_path, Duration::from_secs(30))) {
             let _ = std::fs::remove_dir_all(&temp_root);
             return Err(err);
         }
@@ -90,7 +90,7 @@ pub fn ensure_session_and_send(
         if send_raw(&sock, &SessionCommand::Ping).await.is_err() {
             cold_start = true;
             spawn_host_daemon(app_dir, &sock, headless, false, None)?;
-            wait_for_socket(&sock, Duration::from_secs(10)).await?;
+            wait_for_socket(&sock, Duration::from_secs(30)).await?;
         }
 
         let reply = send_raw(&sock, &command).await?;

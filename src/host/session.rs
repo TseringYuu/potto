@@ -5,7 +5,7 @@ use tao::event_loop::EventLoopProxy;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::oneshot;
 
-const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+const CALL_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[cfg(unix)]
 pub fn spawn_socket_server(
@@ -96,7 +96,7 @@ async fn handle_stream<R, W>(
                     match tokio::time::timeout(CALL_TIMEOUT, rx).await {
                         Ok(Ok(rep)) => rep,
                         Ok(Err(_)) => SessionReply::err("host dropped reply channel"),
-                        Err(_) => SessionReply::err("host command timed out after 15s"),
+                        Err(_) => SessionReply::err("host command timed out after 45s"),
                     }
                 }
             }

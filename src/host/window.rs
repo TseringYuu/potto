@@ -886,9 +886,6 @@ fn run_event_loop(
     }
 
     let proxy = event_loop.create_proxy();
-    if let Some(ref sock) = socket_path {
-        spawn_socket_server(&rt, sock.clone(), proxy.clone())?;
-    }
     if watch_dev && pak.is_none() {
         spawn_dev_watcher(&rt, app_dir.clone(), proxy.clone());
     }
@@ -935,6 +932,12 @@ fn run_event_loop(
 
     let mut wm = WindowManager::default();
     wm.insert("main".into(), window, webview);
+
+    // Bind the IPC socket only after the native WebView has finished initializing so
+    // cold-start WebView2 setup never burns client `Ping` / `Eval` call timeouts.
+    if let Some(ref sock) = socket_path {
+        spawn_socket_server(&rt, sock.clone(), proxy.clone())?;
+    }
 
     let mut boot_ready = false;
     let mut pending_until_boot: Vec<(SessionCommand, oneshot::Sender<SessionReply>)> = Vec::new();
@@ -1411,7 +1414,11 @@ fn schedule_boot_timeout(
 ) {
     let p = proxy.clone();
     rt.spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        #[cfg(target_os = "windows")]
+        const BOOT_TIMEOUT_MS: u64 = 6000;
+        #[cfg(not(target_os = "windows"))]
+        const BOOT_TIMEOUT_MS: u64 = 2500;
+        tokio::time::sleep(std::time::Duration::from_millis(BOOT_TIMEOUT_MS)).await;
         let _ = p.send_event(HostEvent::BootTimeout { epoch });
     });
 }
