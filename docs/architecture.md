@@ -1,43 +1,44 @@
 # `potto` Architecture Overview
 
-`potto` uses a **dual-binary, zero-Node, content-agnostic** architecture designed to give developers and AI coding agents deterministic tooling during development while shipping ultra-lean native applications (~1.25 MB runtime stub) and zero-404 static Web bundles.
+`potto` uses a **dual-binary, zero-Node, content-agnostic** architecture designed to give developers and AI coding agents deterministic tooling during development while shipping ultra-lean native applications (~1.3 MB runtime stub) and zero-404 static Web bundles.
 
 ## Layered Architecture
 
 ```mermaid
 flowchart TD
     subgraph L1["1. Entry & Agent Interfaces"]
-        CLI["CLI (src/cli/mod.rs)\nadd / sync / check / verify / eval / inspect / act / patch / pack / serve / migrate"]
-        MCP["MCP stdio Server (src/cli/mcp.rs)\n12 JSON-RPC 2.0 tools"]
+        CLI["CLI (src/cli/mod.rs)\ninit / add / sync / check / verify / eval / inspect / act / patch / rollback / events / pack / serve / migrate / plugin"]
+        MCP["MCP stdio Server (src/cli/mcp.rs)\n14 JSON-RPC 2.0 tools"]
         SKILLS["Agent Skills (skills/)\npotto + potto-migrate"]
     end
 
-    subgraph L2["2. Zero-Node Compiler, Verifier, Dependency & Migration Engine (dev-cli feature only)"]
+    subgraph L2["2. Zero-Node Compiler, Verifier, Dependency & Plugin Engine (dev-cli feature only)"]
         MANIFEST["AppManifest (src/core/manifest.rs)"]
-        OXC["Embedded OXC Transpiler (src/core/transpiler.rs)\nTS/TSX/JSX + CSS imports + extensionless relative resolution"]
-        VERIFY["Contract-First Verifier (src/cli/verify/)\nstatic AST/CSP/perms / overlay-aware UI / [[contract]] / seeded fuzz / .potto/verdict.json"]
+        OXC["Embedded OXC Transpiler (src/core/transpiler.rs)\nTS/TSX/JSX + CSS imports + Module Workers + static assets"]
+        VERIFY["Contract-First Verifier (src/cli/verify/)\nstatic AST/spec/imports/perms / 4000-node DOM & media / blank-screenshot / [[contract]] / masked visual diff / seeded fuzz"]
         DEPS["5-Layer On-Demand Mirror (src/core/import_scan/ + src/core/deps/)\nesm.sh mirror / barrel pruning / CJS export bridge / WOFF2 fonts"]
-        MIG["Vite Migrator (src/cli/migrate/)\naliases / .env / JSON / asset URLs / migrated verify profile / todos"]
+        PLUGINS["External Plugin Host (src/core/plugin_host.rs)\nopt-in [plugins] stdin/stdout JSON hook protocol"]
+        MIG["Vite Migrator (src/cli/migrate/)\nmonorepo detect / aliases / .env / JSON / asset URLs / migrated profile"]
         SNAP["Content-Addressed Snapshots (src/core/snapshot.rs + src/cli/patch.rs)"]
     end
 
-    subgraph L3["3. Dual-Mode Host & Custom Protocol (src/host/ + src/platform/ + runtime-js/)"]
+    subgraph L3["3. Dual-Mode Host & Per-App Origin Protocol (src/host/ + src/platform/ + runtime-js/)"]
         SESSION["Persistent IPC Host (session.rs)\nUnix 0600 Socket / Windows TCP+Token"]
-        WIN["tao + wry Window Host (window.rs)"]
-        PROTO["potto://localhost Protocol (protocol.rs)\n/__potto__/ + /__pkg__/ + /__fs__/"]
-        RJS["Runtime JS (bridge.js + inspect.js)\nZero body injection; headless 60fps rAF & motion bridge"]
+        WIN["Multi-Window tao + wry Host (window.rs)\nNative Menu / Tray / Global Hotkeys"]
+        PROTO["Per-App Origin Protocol (protocol.rs)\npotto://<app-id>/ (macOS) · https://potto.<app-id>.localhost/ (Windows)"]
+        RJS["Runtime JS (bridge.js + inspect.js)\nZero body injection; shadow-piercing audit & hit-test probes"]
         GPU["Native GPU Offscreen Snapshot\nsnapshot_macos.rs / snapshot_windows.rs"]
     end
 
     subgraph L4["4. Deny-by-Default Capability Sandbox (src/core/policy.rs + src/sys/)"]
-        POLICY["PermissionPolicy\ncanonical fs roots / $DIALOG / $DROPPED / shell denylist / SSRF redirect allowlist"]
-        SYS["potto:sys Implementations\nfs / db (SQLite WAL) / dialog / clipboard / net / exec / win / drop / events"]
+        POLICY["PermissionPolicy\n$DATA / canonical fs roots / ephemeral --fresh-storage sandbox / $DIALOG / $DROPPED / shell denylist / SSRF allowlist"]
+        SYS["potto:sys Implementations\napp / fs / db (SQLite WAL) / dialog / clipboard / net (+fetchStream) / exec / win / menu / tray / shortcut / notify / drop / events"]
     end
 
     subgraph L5["5. Zero-Compiler Packaging (src/pack/ + potto-runtime)"]
-        PAK["app.pak Archive (src/core/pak.rs)"]
-        MAC["macOS .app (~1.25 MB stub + .icns + codesign)"]
-        WINEXE["Windows .exe (PE Overlay + 32B POTTOPAK trailer)"]
+        PAK["app.pak Archive (src/core/pak.rs + pack_graph.rs)"]
+        MAC["macOS .app / .dmg (~1.3 MB stub + .icns + codesign/notarize)"]
+        WINEXE["Windows .exe / .zip / NSIS Installer (PE Overlay + 32B POTTOPAK trailer)"]
         WEB["Static Web (pack/web.rs + web_bridge.js + potto serve)"]
     end
 
@@ -48,10 +49,12 @@ flowchart TD
     MCP --> VERIFY
     VERIFY --> OXC
     VERIFY --> SESSION
+    CLI --> PLUGINS
     CLI --> MIG
     CLI --> SNAP
     MANIFEST --> OXC
     MANIFEST --> DEPS
+    MANIFEST --> PLUGINS
     OXC --> PROTO
     DEPS --> PROTO
     CLI --> SESSION
@@ -75,8 +78,8 @@ flowchart TD
 
 | Binary | Cargo Features | Typical Size | Role |
 | :--- | :--- | :---: | :--- |
-| `potto` | `default` (`dev-cli`, `net-reqwest`, `sqlite-bundled`) | ~4.6 MB | Full developer & Agent CLI, 12-tool MCP server, `oxc` transpiler, `potto verify` contract verifier, `esm.sh` mirror, migrator, packager, preview server |
-| `potto-runtime` | `--no-default-features` (macOS) / `--features sqlite-bundled` (Windows) | ~1.2 MB | Standalone user app stub embedded into `.app` / `.exe`: WebView host + `app.pak` protocol + `PermissionPolicy` + `potto:sys` (zero verifier overhead) |
+| `potto` | `default` (`dev-cli`, `net-reqwest`, `sqlite-bundled`) | ~4.8 MB | Full developer & Agent CLI, 14-tool MCP server, `oxc` transpiler, `potto verify` contract verifier, `esm.sh` mirror, external plugin runner, migrator, packager, preview server |
+| `potto-runtime` | `--no-default-features` (macOS) / `--features sqlite-bundled` (Windows) | ~1.3 MB | Standalone user app stub embedded into `.app` / `.exe`: multi-window WebView host + `app.pak` per-app origin protocol + `PermissionPolicy` + `potto:sys` (zero verifier/compiler overhead) |
 
 ## Headless Verification & Dialog Mock Loop
 
@@ -87,17 +90,17 @@ sequenceDiagram
     participant WV as WKWebView / WebView2
     participant Sys as PermissionPolicy + potto:sys
 
-    Agent->>Host: potto eval --headless
-    Host->>WV: Load potto://localhost (alpha=0, non-focusable)
-    WV-->>Host: boot_ready (runtime_error_count)
+    Agent->>Host: potto verify --fresh-storage
+    Host->>WV: Load per-app origin (potto://<id>/ or https://potto.<id>.localhost/)
+    WV-->>Host: boot_ready + bootstrap IPC quiescence
     Agent->>Host: potto act mock-dialog /tmp/out.json
     Agent->>Host: potto act click "#btn-export"
     WV->>Host: sys_rpc dialog.saveFile
     Host->>Sys: Pop mock path & grant $DIALOG write
     Sys-->>WV: { path: "/tmp/out.json" }
     WV->>Host: sys_rpc fs.writeText
-    Host->>Sys: Verify policy & write disk (spawn_blocking)
+    Host->>Sys: Verify policy & write isolated sandbox
     Agent->>Host: potto inspect --screenshot out.png
-    Host->>WV: Shadow-piercing DOM audit + native GPU snapshot
-    Host-->>Agent: Layout JSON + PNG path
+    Host->>WV: 4000-node DOM/media audit + native GPU snapshot + blank-screen check
+    Host-->>Agent: Verdict JSON + PNG path
 ```

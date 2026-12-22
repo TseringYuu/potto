@@ -8,8 +8,8 @@ use crate::core::transpiler::{self, TranspileConfig};
 use anyhow::{bail, Context, Result};
 use config::{
     classify_package_deps, discover_aliases, extract_html_title, humanize_name,
-    read_package_lock_versions, read_pnpm_workspace_catalog, read_vite_env_files,
-    rescue_used_deps, sanitize_id_segment, write_potto_env_module,
+    read_package_lock_versions, read_pnpm_workspace_catalog, read_vite_env_files, rescue_used_deps,
+    sanitize_id_segment, write_potto_env_module,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -163,9 +163,14 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
     let mut monorepo_subdir: Option<String> = None;
     let mut pkg_path = src_dir.join("package.json");
     let mut has_pkg_json = pkg_path.is_file();
-    let mut has_static_html = ["index.html", "src/index.html", "public/index.html", "src/renderer/index.html"]
-        .iter()
-        .any(|p| src_dir.join(p).is_file());
+    let mut has_static_html = [
+        "index.html",
+        "src/index.html",
+        "public/index.html",
+        "src/renderer/index.html",
+    ]
+    .iter()
+    .any(|p| src_dir.join(p).is_file());
     if !has_pkg_json && !has_static_html {
         for sub in [
             "apps/web",
@@ -329,7 +334,13 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
     let public_dir = src_dir.join("public");
     if public_dir.is_dir() {
         let mut hoisted = 0usize;
-        hoist_public_files(&public_dir, &public_dir, &dst_dir, opts.dry_run, &mut hoisted)?;
+        hoist_public_files(
+            &public_dir,
+            &public_dir,
+            &dst_dir,
+            opts.dry_run,
+            &mut hoisted,
+        )?;
         stats.public_files_hoisted = hoisted;
         if !opts.dry_run && !in_place {
             let dst_public = dst_dir.join("public");
@@ -353,7 +364,13 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
         let tauri_res = src_dir.join("src-tauri/resources");
         if tauri_res.is_dir() {
             let mut copied_res = 0usize;
-            hoist_public_files(&tauri_res, &tauri_res, &dst_dir.join("resources"), opts.dry_run, &mut copied_res)?;
+            hoist_public_files(
+                &tauri_res,
+                &tauri_res,
+                &dst_dir.join("resources"),
+                opts.dry_run,
+                &mut copied_res,
+            )?;
             if copied_res > 0 {
                 raw_dirs.push("resources".into());
             }
@@ -365,7 +382,13 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
     let mut script_files = Vec::new();
     let mut css_files = Vec::new();
     let mut vue_files = Vec::new();
-    collect_source_files(scan_root, scan_root, &mut script_files, &mut css_files, &mut vue_files)?;
+    collect_source_files(
+        scan_root,
+        scan_root,
+        &mut script_files,
+        &mut css_files,
+        &mut vue_files,
+    )?;
     script_files.sort();
     css_files.sort();
     vue_files.sort();
@@ -421,11 +444,12 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
 
     // Rescue runtime-imported `devDependencies` (e.g. `@faker-js/faker`, Electron-Vite UI deps)
     // and transitive lockfile packages (e.g. `@douyinfe/semi-icons`, `@lexical/*`).
-    let rescued_deps = if let Ok(scan) = import_scan::scan_app_imports_excluding(scan_root, &raw_dirs) {
-        rescue_used_deps(&pkg, &lock_versions, &scan, &mut deps_map, &mut dropped_dev)
-    } else {
-        0
-    };
+    let rescued_deps =
+        if let Ok(scan) = import_scan::scan_app_imports_excluding(scan_root, &raw_dirs) {
+            rescue_used_deps(&pkg, &lock_versions, &scan, &mut deps_map, &mut dropped_dev)
+        } else {
+            0
+        };
 
     // Determine JSX import source AFTER rescuing runtime-imported devDependencies (Electron-Vite!).
     let jsx_source = if deps_map.contains_key("preact") {
@@ -477,8 +501,12 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
                     kind: "HTML_EJS_TEMPLATE",
                     file: entry_file.clone(),
                     line: 1,
-                    message: "Detected `<% ... %>` template tags (e.g. vite-plugin-ejs) in HTML entry.".into(),
-                    hint: "Replace EJS template tags with static HTML markup before running in potto.".into(),
+                    message:
+                        "Detected `<% ... %>` template tags (e.g. vite-plugin-ejs) in HTML entry."
+                            .into(),
+                    hint:
+                        "Replace EJS template tags with static HTML markup before running in potto."
+                            .into(),
                 });
             }
             if !opts.dry_run {
@@ -497,7 +525,13 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
         detect_icon_file(scan_root, &mut todos)
     };
     let (win_w, win_h, min_w, min_h, titlebar) = match &tauri_meta {
-        Some(tm) => (tm.width, tm.height, tm.min_width, tm.min_height, tm.titlebar.as_str()),
+        Some(tm) => (
+            tm.width,
+            tm.height,
+            tm.min_width,
+            tm.min_height,
+            tm.titlebar.as_str(),
+        ),
         None => (1280, 800, 640, 480, "native"),
     };
     let app_toml_str = render_app_toml(
@@ -684,7 +718,13 @@ fn html_references_root_dir(src_dir: &Path, dir_name: &str) -> bool {
         || lower.contains(&needle3)
 }
 
-fn should_skip_dir(root: &Path, parent_dir: &Path, name_str: &str, keep_root_dist: bool, keep_root_build: bool) -> bool {
+fn should_skip_dir(
+    root: &Path,
+    parent_dir: &Path,
+    name_str: &str,
+    keep_root_dist: bool,
+    keep_root_build: bool,
+) -> bool {
     if COPY_SKIP_ANYWHERE_DIRS.contains(&name_str) {
         return true;
     }
@@ -799,7 +839,10 @@ fn collect_source_files(
             }
             collect_source_files(root, &path, scripts, css, vue)?;
         } else if path.is_file() {
-            let rel = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+            let rel = path
+                .strip_prefix(root)?
+                .to_string_lossy()
+                .replace('\\', "/");
             if rel.ends_with(".d.ts")
                 || name_str.contains(".test.")
                 || name_str.contains(".spec.")
@@ -864,7 +907,9 @@ fn detect_entry_script_rel(root: &Path, entry_file: &str) -> Option<String> {
     }
     let html_path = root.join(entry_file);
     let html = fs::read_to_string(&html_path).ok()?;
-    let html_dir = Path::new(entry_file).parent().unwrap_or_else(|| Path::new(""));
+    let html_dir = Path::new(entry_file)
+        .parent()
+        .unwrap_or_else(|| Path::new(""));
     let lower = html.to_ascii_lowercase();
     let mut pos = 0usize;
     while let Some(rel_idx) = lower[pos..].find("<script") {
@@ -1015,17 +1060,38 @@ fn read_tauri_conf(src_dir: &Path) -> Option<TauriConfMeta> {
     let win0 = val
         .pointer("/app/windows/0")
         .or_else(|| val.pointer("/tauri/windows/0"));
-    let width = win0.and_then(|w| w.get("width")).and_then(Value::as_u64).unwrap_or(1280) as u32;
-    let height = win0.and_then(|w| w.get("height")).and_then(Value::as_u64).unwrap_or(800) as u32;
-    let min_width = win0.and_then(|w| w.get("minWidth")).and_then(Value::as_u64).unwrap_or(640) as u32;
-    let min_height = win0.and_then(|w| w.get("minHeight")).and_then(Value::as_u64).unwrap_or(480) as u32;
-    let titlebar = match win0.and_then(|w| w.get("titleBarStyle")).and_then(Value::as_str) {
+    let width = win0
+        .and_then(|w| w.get("width"))
+        .and_then(Value::as_u64)
+        .unwrap_or(1280) as u32;
+    let height = win0
+        .and_then(|w| w.get("height"))
+        .and_then(Value::as_u64)
+        .unwrap_or(800) as u32;
+    let min_width = win0
+        .and_then(|w| w.get("minWidth"))
+        .and_then(Value::as_u64)
+        .unwrap_or(640) as u32;
+    let min_height = win0
+        .and_then(|w| w.get("minHeight"))
+        .and_then(Value::as_u64)
+        .unwrap_or(480) as u32;
+    let titlebar = match win0
+        .and_then(|w| w.get("titleBarStyle"))
+        .and_then(Value::as_str)
+    {
         Some(s) if s.eq_ignore_ascii_case("overlay") => "overlay".to_string(),
         _ => "native".to_string(),
     };
     Some(TauriConfMeta {
-        product_name: val.get("productName").and_then(Value::as_str).map(String::from),
-        identifier: val.get("identifier").and_then(Value::as_str).map(String::from),
+        product_name: val
+            .get("productName")
+            .and_then(Value::as_str)
+            .map(String::from),
+        identifier: val
+            .get("identifier")
+            .and_then(Value::as_str)
+            .map(String::from),
         version: val.get("version").and_then(Value::as_str).map(String::from),
         width,
         height,
@@ -1081,7 +1147,10 @@ fn render_app_toml(
     }
     out.push_str("\n[deps]\n");
     for (k, v) in deps {
-        let key = if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        let key = if k
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
             k.clone()
         } else {
             toml_str(k)
@@ -1111,7 +1180,10 @@ mod tests {
 
     #[test]
     fn migrates_vite_react_project_aliases_env_json_assets_and_reports_css_modules() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let root = std::env::temp_dir().join(format!("potto-mig-test-{nanos}"));
         let src = root.join("vite-src");
         let out = root.join("potto-out");
@@ -1151,12 +1223,20 @@ mod tests {
             }"#,
         )
         .unwrap();
-        fs::write(src.join(".env"), "VITE_APP_TAG=\"Pulse Pro\"\nSECRET_KEY=ignored\n").unwrap();
+        fs::write(
+            src.join(".env"),
+            "VITE_APP_TAG=\"Pulse Pro\"\nSECRET_KEY=ignored\n",
+        )
+        .unwrap();
         fs::write(src.join("public/favicon.png"), b"\x89PNG\r\n\x1a\n").unwrap();
         fs::write(src.join("index.html"), "<!doctype html><html><body><div id=\"root\"></div><script type=\"module\" src=\"/src/main.tsx\"></script></body></html>").unwrap();
         fs::write(src.join("src/data.json"), "{\"items\":[1,2,3]}\n").unwrap();
         fs::write(src.join("src/assets/logo.svg"), "<svg></svg>").unwrap();
-        fs::write(src.join("src/components/Card.module.css"), ".box { color: red; }\n").unwrap();
+        fs::write(
+            src.join("src/components/Card.module.css"),
+            ".box { color: red; }\n",
+        )
+        .unwrap();
         fs::write(
             src.join("src/components/Card.tsx"),
             r#"
@@ -1199,14 +1279,23 @@ export function Card() {
         assert!(out.join("src/__potto_env__.ts").is_file());
         assert!(out.join("src/data.json.ts").is_file());
         let data_ts = fs::read_to_string(out.join("src/data.json.ts")).unwrap();
-        assert!(data_ts.contains("} as const;"), "trailing newline must be trimmed: {data_ts}");
-        assert!(!out.join("src/data.json").exists(), "replaced json should be cleaned up");
+        assert!(
+            data_ts.contains("} as const;"),
+            "trailing newline must be trimmed: {data_ts}"
+        );
+        assert!(
+            !out.join("src/data.json").exists(),
+            "replaced json should be cleaned up"
+        );
         assert!(out.join("favicon.png").is_file());
         assert!(!out.join("package.json").exists());
 
         let card = fs::read_to_string(out.join("src/components/Card.tsx")).unwrap();
         assert!(card.contains("\"../data.json.ts\""), "got: {card}");
-        assert!(card.contains("new URL(\"../assets/logo.svg\", import.meta.url).href"), "got: {card}");
+        assert!(
+            card.contains("new URL(\"../assets/logo.svg\", import.meta.url).href"),
+            "got: {card}"
+        );
         assert!(card.contains("__POTTO_ENV__.VITE_APP_TAG"), "got: {card}");
 
         let main_ts = fs::read_to_string(out.join("src/main.tsx")).unwrap();
@@ -1232,7 +1321,10 @@ export function Card() {
 
     #[test]
     fn rescues_dev_deps_handles_multi_json_classic_script_yarn_patch_and_vue() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let root = std::env::temp_dir().join(format!("potto-mig-v05-{nanos}"));
         let src = root.join("src-repo");
         let out = root.join("potto-out");
@@ -1262,8 +1354,16 @@ export function Card() {
         )
         .unwrap();
         fs::write(src.join("config.js"), "window.__CFG__ = { ok: true };\n").unwrap();
-        fs::write(src.join("src/shared.json"), "{\"items\":[1,2],\"title\":\"Hi\"}\n").unwrap();
-        fs::write(src.join("scripts/build-only.ts"), "import fs from 'node:fs';\nconsole.log(fs);\n").unwrap();
+        fs::write(
+            src.join("src/shared.json"),
+            "{\"items\":[1,2],\"title\":\"Hi\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("scripts/build-only.ts"),
+            "import fs from 'node:fs';\nconsole.log(fs);\n",
+        )
+        .unwrap();
         fs::write(
             src.join("src/a.ts"),
             "import { items } from './shared.json';\nimport { version } from '../package.json';\nimport type { ParsedPath } from 'node:path';\nexport const x: ParsedPath | null = null;\nexport { items, version };\n",
@@ -1293,17 +1393,32 @@ export function Card() {
 
         // Classic `<script src="/config.js">` must NOT be polluted with ESM `import`
         let cfg = fs::read_to_string(out.join("config.js")).unwrap();
-        assert!(!cfg.contains("__potto_env__"), "config.js must stay classic script: {cfg}");
+        assert!(
+            !cfg.contains("__potto_env__"),
+            "config.js must stay classic script: {cfg}"
+        );
         let main = fs::read_to_string(out.join("src/main.tsx")).unwrap();
-        assert!(main.starts_with("import \"./__potto_env__.ts\";"), "main.tsx must get env shim: {main}");
-        assert!(main.contains("./shared.json.ts"), "second importer must rewrite .json: {main}");
+        assert!(
+            main.starts_with("import \"./__potto_env__.ts\";"),
+            "main.tsx must get env shim: {main}"
+        );
+        assert!(
+            main.contains("./shared.json.ts"),
+            "second importer must rewrite .json: {main}"
+        );
 
         // Named JSON export + root package.json wrapper
         let shared_ts = fs::read_to_string(out.join("src/shared.json.ts")).unwrap();
-        assert!(shared_ts.contains("export const items = __data[\"items\"];"), "got: {shared_ts}");
+        assert!(
+            shared_ts.contains("export const items = __data[\"items\"];"),
+            "got: {shared_ts}"
+        );
         let pkg_ts = fs::read_to_string(out.join("package.json.ts")).unwrap();
         assert!(pkg_ts.contains("\"version\": \"2.3.4\""), "got: {pkg_ts}");
-        assert!(pkg_ts.contains("export const version = __data[\"version\"];"), "got: {pkg_ts}");
+        assert!(
+            pkg_ts.contains("export const version = __data[\"version\"];"),
+            "got: {pkg_ts}"
+        );
 
         // `import type` from `node:path` must NOT emit NODE_BUILTIN error
         let todo_kinds: Vec<&str> = report["todos"]
@@ -1313,14 +1428,20 @@ export function Card() {
             .filter_map(|t| t["kind"].as_str())
             .collect();
         assert!(todo_kinds.contains(&"NON_NPM_DEP"));
-        assert!(!todo_kinds.contains(&"NODE_BUILTIN"), "import type node:path must not flag NODE_BUILTIN");
+        assert!(
+            !todo_kinds.contains(&"NODE_BUILTIN"),
+            "import type node:path must not flag NODE_BUILTIN"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn supports_static_html_nested_docs_lockfiles_with_json_entities_and_electron_vite_aliases() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let root = std::env::temp_dir().join(format!("potto-mig-v07-{nanos}"));
 
         // 1. Static HTML project without package.json (e.g. game-2048 / audiomass)
@@ -1342,7 +1463,10 @@ export function Card() {
         .unwrap();
         assert_eq!(static_rep["ok"], true);
         assert_eq!(static_rep["app"]["name"], "Audio & Visuals");
-        assert!(static_out.join("dist/engine.js").is_file(), "referenced root dist/ must be kept");
+        assert!(
+            static_out.join("dist/engine.js").is_file(),
+            "referenced root dist/ must be kept"
+        );
 
         // 2. Nested `dev/src/docs/`, devDeps-only Node pkg, yarn.lock exact ver, `with { type: "json" }`, tsconfig references & electron.vite.config
         let repo_src = root.join("complex-src");
@@ -1351,9 +1475,21 @@ export function Card() {
         fs::create_dir_all(repo_src.join("dev/src/docs")).unwrap();
         fs::create_dir_all(repo_src.join("src/renderer/src/utils")).unwrap();
         fs::write(repo_src.join("docs/README.md"), "# root docs skipped").unwrap();
-        fs::write(repo_src.join("dev/src/docs/reference.ts"), "export const DOCS = ['regex'];\n").unwrap();
-        fs::write(repo_src.join("src/renderer/src/utils/fmt.ts"), "export const fmt = (s: string) => s;\n").unwrap();
-        fs::write(repo_src.join("src/renderer/src/cfg.json"), "{\"ok\":true}\n").unwrap();
+        fs::write(
+            repo_src.join("dev/src/docs/reference.ts"),
+            "export const DOCS = ['regex'];\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_src.join("src/renderer/src/utils/fmt.ts"),
+            "export const fmt = (s: string) => s;\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_src.join("src/renderer/src/cfg.json"),
+            "{\"ok\":true}\n",
+        )
+        .unwrap();
         fs::write(
             repo_src.join("package.json"),
             r#"{
@@ -1404,15 +1540,33 @@ export function Card() {
         .unwrap();
 
         assert_eq!(rep["app"]["name"], "RegExr & More");
-        assert_eq!(rep["migrated_deps"]["react"], "18.3.1", "expected exact yarn.lock version");
-        assert_eq!(rep["migrated_deps"]["react-window-v2"], "npm:react-window@^2.5.3");
-        assert!(!repo_out.join("docs").exists(), "root docs/ should be skipped");
-        assert!(repo_out.join("dev/src/docs/reference.ts").is_file(), "nested dev/src/docs/ must be kept");
+        assert_eq!(
+            rep["migrated_deps"]["react"], "18.3.1",
+            "expected exact yarn.lock version"
+        );
+        assert_eq!(
+            rep["migrated_deps"]["react-window-v2"],
+            "npm:react-window@^2.5.3"
+        );
+        assert!(
+            !repo_out.join("docs").exists(),
+            "root docs/ should be skipped"
+        );
+        assert!(
+            repo_out.join("dev/src/docs/reference.ts").is_file(),
+            "nested dev/src/docs/ must be kept"
+        );
 
         let main_ts = fs::read_to_string(repo_out.join("src/renderer/src/main.ts")).unwrap();
         assert!(main_ts.contains("\"./cfg.json.ts\""), "got: {main_ts}");
-        assert!(!main_ts.contains("with {"), "ES2025 with clause must be stripped: {main_ts}");
-        assert!(main_ts.contains("'./utils/fmt'"), "tsconfig reference alias must rewrite: {main_ts}");
+        assert!(
+            !main_ts.contains("with {"),
+            "ES2025 with clause must be stripped: {main_ts}"
+        );
+        assert!(
+            main_ts.contains("'./utils/fmt'"),
+            "tsconfig reference alias must rewrite: {main_ts}"
+        );
 
         // Also verify pnpm-lock.yaml + electron.vite.config.ts alias extraction directly
         let ev_src = root.join("ev-src");
@@ -1429,11 +1583,16 @@ export function Card() {
         .unwrap();
         let pnpm_vers = read_package_lock_versions(&ev_src);
         assert_eq!(pnpm_vers.get("zustand").map(String::as_str), Some("4.5.5"));
-        assert_eq!(pnpm_vers.get("@mantine/core").map(String::as_str), Some("7.15.1"));
+        assert_eq!(
+            pnpm_vers.get("@mantine/core").map(String::as_str),
+            Some("7.15.1")
+        );
         let mut ev_todos = Vec::new();
         let ev_aliases = discover_aliases(&ev_src, &mut ev_todos);
         assert!(
-            ev_aliases.iter().any(|(k, v)| k == "@shared/" && v == "src/shared/"),
+            ev_aliases
+                .iter()
+                .any(|(k, v)| k == "@shared/" && v == "src/shared/"),
             "expected electron.vite.config.ts alias: {ev_aliases:?}"
         );
 

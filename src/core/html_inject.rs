@@ -40,7 +40,8 @@ pub fn inject_runtime_head_with_entry(
     let bridge = "<script src=\"/__potto__/bridge.js\"></script>";
 
     let html_no_old_csp = strip_existing_csp_metas(raw_html);
-    let (html_after_map, had_importmap) = merge_existing_importmap(&html_no_old_csp, &resolved_imports);
+    let (html_after_map, had_importmap) =
+        merge_existing_importmap(&html_no_old_csp, &resolved_imports);
     let mut head_snippet = String::new();
     // For nested desktop HTML entries (e.g. `src/renderer/index.html`) served at `/`,
     // inject `<base href="/src/renderer/">` so relative `./index.tsx` and `./favicon.ico` resolve cleanly.
@@ -99,7 +100,9 @@ pub fn synthesize_js_entry_html(
     extra_imports: &BTreeMap<String, String>,
 ) -> String {
     let escaped_title = escape_html(title);
-    let clean_entry = entry_rel_path.trim_start_matches("./").trim_start_matches('/');
+    let clean_entry = entry_rel_path
+        .trim_start_matches("./")
+        .trim_start_matches('/');
     let raw = format!(
         "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>{escaped_title}</title>\n</head>\n<body>\n<div id=\"root\"></div>\n<script type=\"module\" src=\"/{clean_entry}\"></script>\n</body>\n</html>"
     );
@@ -182,7 +185,8 @@ fn merge_existing_importmap(html: &str, additions: &BTreeMap<String, String>) ->
                         .or_insert_with(|| Value::Object(Map::new()));
                     if let Some(map) = imports.as_object_mut() {
                         for (k, v) in additions {
-                            map.entry(k.clone()).or_insert_with(|| Value::String(v.clone()));
+                            map.entry(k.clone())
+                                .or_insert_with(|| Value::String(v.clone()));
                         }
                         if let Ok(serialized) = serde_json::to_string(&parsed) {
                             let mut out = String::with_capacity(html.len() + 128);
@@ -207,7 +211,10 @@ fn find_tag_end_case_insensitive(html: &str, tag_prefix: &str) -> Option<usize> 
         let start = offset + idx;
         let after = start + tag_prefix.len();
         let next = lower.as_bytes().get(after).copied();
-        if matches!(next, Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')) {
+        if matches!(
+            next,
+            Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')
+        ) {
             if let Some(end_rel) = lower[after..].find('>') {
                 return Some(after + end_rel + 1);
             }
@@ -253,7 +260,12 @@ mod tests {
 
     #[test]
     fn synthesizes_minimal_shell_for_js_entry() {
-        let out = synthesize_js_entry_html("My <App>", "./app.tsx", "potto://localhost", &BTreeMap::new());
+        let out = synthesize_js_entry_html(
+            "My <App>",
+            "./app.tsx",
+            "potto://localhost",
+            &BTreeMap::new(),
+        );
         assert!(out.contains("<title>My &lt;App&gt;</title>"));
         assert!(out.contains("<script type=\"module\" src=\"/app.tsx\"></script>"));
         assert!(out.contains("potto:sys"));
@@ -284,8 +296,18 @@ mod tests {
     fn strips_existing_csp_meta_and_allows_data_blob_styles() {
         let raw = "<!doctype html><html><head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'\"><title>X</title></head><body></body></html>";
         let out = inject_runtime_head(raw, "potto://dev.test.app", &BTreeMap::new());
-        assert_eq!(out.matches("Content-Security-Policy").count(), 1, "expected single CSP, got: {out}");
-        assert!(!out.contains("default-src 'none'"), "stale CSP must be stripped: {out}");
-        assert!(out.contains("style-src 'self' 'unsafe-inline' data: blob:"), "got: {out}");
+        assert_eq!(
+            out.matches("Content-Security-Policy").count(),
+            1,
+            "expected single CSP, got: {out}"
+        );
+        assert!(
+            !out.contains("default-src 'none'"),
+            "stale CSP must be stripped: {out}"
+        );
+        assert!(
+            out.contains("style-src 'self' 'unsafe-inline' data: blob:"),
+            "got: {out}"
+        );
     }
 }

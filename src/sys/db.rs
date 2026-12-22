@@ -81,7 +81,10 @@ pub fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &Value)
     match method {
         "db.exec" => {
             if read_only {
-                return Err(("PERMISSION_DENIED", "external SQLite files are read-only".into()));
+                return Err((
+                    "PERMISSION_DENIED",
+                    "external SQLite files are read-only".into(),
+                ));
             }
             let changes = exec_sql(&db_path, sql, &bind_params).map_err(|e| ("DB_ERROR", e))?;
             Ok(json!({ "ok": true, "changes": changes }))
@@ -231,7 +234,12 @@ mod tests {
         assert_eq!(rows[0]["name"], "potto");
         assert_eq!(rows[0]["score"], 9.5);
         // Verify exact SQL SELECT column order is preserved (not sorted alphabetically)
-        let keys: Vec<&str> = rows[0].as_object().unwrap().keys().map(String::as_str).collect();
+        let keys: Vec<&str> = rows[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         assert_eq!(keys, vec!["score", "name", "id"]);
         let _ = std::fs::remove_file(db);
     }

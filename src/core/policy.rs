@@ -4,7 +4,15 @@ use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
 const SHELL_DENYLIST: &[&str] = &[
-    "sh", "bash", "zsh", "dash", "fish", "cmd", "cmd.exe", "powershell", "pwsh",
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "fish",
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "pwsh",
 ];
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -93,8 +101,10 @@ impl PermissionPolicy {
         let mut ephemeral_local_roots: Vec<(PathBuf, PathBuf)> = Vec::new();
         if isolate_local_write_dirs {
             for entry in &cfg.fs_write {
-                if matches!(entry.as_str(), "$DIALOG" | "$DATA" | "$DROPPED" | "$HOME" | "~")
-                    || entry.starts_with("$DATA/")
+                if matches!(
+                    entry.as_str(),
+                    "$DIALOG" | "$DATA" | "$DROPPED" | "$HOME" | "~"
+                ) || entry.starts_with("$DATA/")
                     || entry.starts_with("$DATA\\")
                     || entry.starts_with("$HOME/")
                     || entry.starts_with("$HOME\\")
@@ -232,7 +242,8 @@ impl PermissionPolicy {
         if self.allow_dialog_write {
             if let Ok(canon) = path.canonicalize() {
                 self.dynamic_write_dirs.insert(canon);
-            } else if let Ok(norm) = normalize_target_path(&self.app_root, &self.app_data_dir, path) {
+            } else if let Ok(norm) = normalize_target_path(&self.app_root, &self.app_data_dir, path)
+            {
                 self.dynamic_write_dirs.insert(norm);
             }
         }
@@ -261,11 +272,18 @@ impl PermissionPolicy {
     pub fn check_fs_read_path_allowed(&self, raw_path: &Path) -> Result<PathBuf, PolicyError> {
         let mapped = remap_ephemeral(
             &self.ephemeral_local_roots,
-            lexical_clean(&join_relative(&self.app_root, &self.app_data_dir, raw_path)?),
+            lexical_clean(&join_relative(
+                &self.app_root,
+                &self.app_data_dir,
+                raw_path,
+            )?),
         );
         let target = normalize_target_path(&self.app_root, &self.app_data_dir, &mapped)?;
         if self.fs_read_roots.iter().any(|r| target.starts_with(r))
-            || self.dynamic_read_paths.iter().any(|g| target.starts_with(g))
+            || self
+                .dynamic_read_paths
+                .iter()
+                .any(|g| target.starts_with(g))
         {
             Ok(target)
         } else {
@@ -279,12 +297,19 @@ impl PermissionPolicy {
     pub fn check_fs_write(&self, raw_path: &Path) -> Result<PathBuf, PolicyError> {
         let mapped = remap_ephemeral(
             &self.ephemeral_local_roots,
-            lexical_clean(&join_relative(&self.app_root, &self.app_data_dir, raw_path)?),
+            lexical_clean(&join_relative(
+                &self.app_root,
+                &self.app_data_dir,
+                raw_path,
+            )?),
         );
         let target = normalize_target_path(&self.app_root, &self.app_data_dir, &mapped)?;
         if self.fs_write_roots.iter().any(|r| target.starts_with(r))
             || self.dynamic_write_paths.iter().any(|g| target == *g)
-            || self.dynamic_write_dirs.iter().any(|g| target.starts_with(g))
+            || self
+                .dynamic_write_dirs
+                .iter()
+                .any(|g| target.starts_with(g))
         {
             Ok(target)
         } else {
@@ -382,7 +407,10 @@ fn expand_special_prefix(raw: &str, app_data_dir: &Path) -> Result<Option<PathBu
     if raw == "$DATA" {
         return Ok(Some(app_data_dir.to_path_buf()));
     }
-    if let Some(rest) = raw.strip_prefix("$DATA/").or_else(|| raw.strip_prefix("$DATA\\")) {
+    if let Some(rest) = raw
+        .strip_prefix("$DATA/")
+        .or_else(|| raw.strip_prefix("$DATA\\"))
+    {
         return Ok(Some(app_data_dir.join(rest)));
     }
     if raw == "$HOME" {
@@ -403,7 +431,11 @@ fn expand_special_prefix(raw: &str, app_data_dir: &Path) -> Result<Option<PathBu
     Ok(None)
 }
 
-fn join_relative(app_root: &Path, app_data_dir: &Path, path: &Path) -> Result<PathBuf, PolicyError> {
+fn join_relative(
+    app_root: &Path,
+    app_data_dir: &Path,
+    path: &Path,
+) -> Result<PathBuf, PolicyError> {
     if let Some(s) = path.to_str() {
         if let Some(expanded) = expand_special_prefix(s, app_data_dir)? {
             return Ok(expanded);
@@ -441,9 +473,9 @@ fn normalize_target_path(
     let mut existing = joined.as_path();
     let mut tail = Vec::new();
     while !existing.exists() {
-        let name = existing
-            .file_name()
-            .ok_or_else(|| PolicyError::InvalidPath(format!("no existing ancestor for {}", raw.display())))?;
+        let name = existing.file_name().ok_or_else(|| {
+            PolicyError::InvalidPath(format!("no existing ancestor for {}", raw.display()))
+        })?;
         tail.push(name.to_os_string());
         existing = existing
             .parent()
@@ -515,9 +547,13 @@ mod tests {
         let mut policy = PermissionPolicy::from_config(&root, &cfg).unwrap();
 
         assert!(policy.check_fs_read(Path::new("./data/ok.txt")).is_ok());
-        assert!(policy.check_fs_read(Path::new("./data/../secret.txt")).is_err());
+        assert!(policy
+            .check_fs_read(Path::new("./data/../secret.txt"))
+            .is_err());
         assert!(policy.check_fs_write(Path::new("./out/report.csv")).is_ok());
-        assert!(policy.check_fs_write(Path::new("./out/../pwn.txt")).is_err());
+        assert!(policy
+            .check_fs_write(Path::new("./out/../pwn.txt"))
+            .is_err());
 
         // Dynamic dropped file grant
         let secret = root.join("secret.txt");
@@ -545,7 +581,9 @@ mod tests {
         assert!(policy.check_net_host("api.github.com").is_ok());
         assert!(policy.check_net_host("sub.example.com").is_ok());
         assert!(policy.check_net_host("example.com").is_err());
-        assert!(policy.check_net_host("evil.example.com.attacker.io").is_err());
+        assert!(policy
+            .check_net_host("evil.example.com.attacker.io")
+            .is_err());
 
         let _ = fs::remove_dir_all(root);
     }
@@ -579,9 +617,13 @@ mod tests {
         // Directory grant allows writing nested files inside picked dir, but not sibling paths
         let picked = root.join("picked_proj");
         fs::create_dir_all(&picked).unwrap();
-        assert!(policy.check_fs_write(&picked.join(".pi/settings.json")).is_err());
+        assert!(policy
+            .check_fs_write(&picked.join(".pi/settings.json"))
+            .is_err());
         policy.grant_dialog_write_dir(&picked);
-        assert!(policy.check_fs_write(&picked.join(".pi/settings.json")).is_ok());
+        assert!(policy
+            .check_fs_write(&picked.join(".pi/settings.json"))
+            .is_ok());
         assert!(policy.check_fs_write(&root.join("outside.txt")).is_err());
 
         let _ = fs::remove_dir_all(root);
@@ -595,12 +637,21 @@ mod tests {
             app_data: true,
             ..Default::default()
         };
-        let policy = PermissionPolicy::from_config_with_data_dir(&root, &cfg, data_dir.clone()).unwrap();
+        let policy =
+            PermissionPolicy::from_config_with_data_dir(&root, &cfg, data_dir.clone()).unwrap();
         assert!(policy.app_data_allowed());
-        assert!(policy.check_fs_write(Path::new("$DATA/settings.json")).is_ok());
-        assert!(policy.check_fs_read_path_allowed(Path::new("$DATA/settings.json")).is_ok());
-        assert!(policy.check_fs_write(Path::new("$DATA/../secret.txt")).is_err());
-        assert!(policy.check_fs_read_path_allowed(Path::new("$DATA/../secret.txt")).is_err());
+        assert!(policy
+            .check_fs_write(Path::new("$DATA/settings.json"))
+            .is_ok());
+        assert!(policy
+            .check_fs_read_path_allowed(Path::new("$DATA/settings.json"))
+            .is_ok());
+        assert!(policy
+            .check_fs_write(Path::new("$DATA/../secret.txt"))
+            .is_err());
+        assert!(policy
+            .check_fs_read_path_allowed(Path::new("$DATA/../secret.txt"))
+            .is_err());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -614,13 +665,9 @@ mod tests {
             fs_write: vec!["./data".into()],
             ..Default::default()
         };
-        let policy = PermissionPolicy::from_config_with_options(
-            &root,
-            &cfg,
-            data_dir.clone(),
-            true,
-        )
-        .unwrap();
+        let policy =
+            PermissionPolicy::from_config_with_options(&root, &cfg, data_dir.clone(), true)
+                .unwrap();
 
         // Pre-existing `./data/ok.txt` inside app_root is hidden during hermetic verify
         assert!(policy.check_fs_read(Path::new("./data/ok.txt")).is_err());
@@ -629,10 +676,14 @@ mod tests {
         let write_target = policy
             .check_fs_write(Path::new("./data/state.json"))
             .unwrap();
-        assert!(write_target.starts_with(data_dir.canonicalize().unwrap().join("__ephemeral_fs/data")));
+        assert!(
+            write_target.starts_with(data_dir.canonicalize().unwrap().join("__ephemeral_fs/data"))
+        );
 
         // Traversal out of `./data` is still blocked
-        assert!(policy.check_fs_write(Path::new("./data/../secret.txt")).is_err());
+        assert!(policy
+            .check_fs_write(Path::new("./data/../secret.txt"))
+            .is_err());
         let _ = fs::remove_dir_all(root);
     }
 }

@@ -12,8 +12,9 @@ use std::time::Instant;
 
 pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> Result<Value> {
     let started = Instant::now();
-    let (runtime_src, runtime_flavor) = resolve_runtime_bin(opts.runtime_bin.as_ref(), "potto-runtime")
-        .context("failed to locate potto runtime binary")?;
+    let (runtime_src, runtime_flavor) =
+        resolve_runtime_bin(opts.runtime_bin.as_ref(), "potto-runtime")
+            .context("failed to locate potto runtime binary")?;
     if !runtime_src.is_file() {
         bail!("runtime binary not found at {}", runtime_src.display());
     }
@@ -107,13 +108,12 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
             bail!("--notarize is only supported on macOS");
         }
         if sign_identity == "-" {
-            bail!("Apple notarization requires a real Developer ID certificate via --sign <identity>");
+            bail!(
+                "Apple notarization requires a real Developer ID certificate via --sign <identity>"
+            );
         }
-        let (ok_not, note) = notarize_and_staple(
-            &bundle_dir,
-            dmg_path_out.as_deref().map(Path::new),
-            profile,
-        )?;
+        let (ok_not, note) =
+            notarize_and_staple(&bundle_dir, dmg_path_out.as_deref().map(Path::new), profile)?;
         notarized = ok_not;
         if !note.is_empty() {
             notarize_note = Some(note);
@@ -145,7 +145,11 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
     }))
 }
 
-fn build_macos_dmg(out_dir: &Path, bundle_dir: &Path, app_name: &str) -> Result<std::path::PathBuf> {
+fn build_macos_dmg(
+    out_dir: &Path,
+    bundle_dir: &Path,
+    app_name: &str,
+) -> Result<std::path::PathBuf> {
     let dmg_path = out_dir.join(format!("{app_name}.dmg"));
     if dmg_path.exists() {
         let _ = fs::remove_file(&dmg_path);
@@ -288,8 +292,11 @@ fn embed_macos_icon(app_dir: &Path, manifest: &AppManifest, res_dir: &Path) -> R
             .ok()
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .and_then(|s| {
-                s.lines()
-                    .find_map(|l| l.trim().strip_prefix("pixelWidth:").and_then(|v| v.trim().parse::<u32>().ok()))
+                s.lines().find_map(|l| {
+                    l.trim()
+                        .strip_prefix("pixelWidth:")
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                })
             })
             .unwrap_or(512);
         let mut sizes: Vec<(&str, u32)> = vec![
@@ -309,7 +316,14 @@ fn embed_macos_icon(app_dir: &Path, manifest: &AppManifest, res_dir: &Path) -> R
         let mut sips_ok = true;
         for (fname, px) in sizes {
             let out = Command::new("/usr/bin/sips")
-                .args(["-s", "format", "png", "-z", &px.to_string(), &px.to_string()])
+                .args([
+                    "-s",
+                    "format",
+                    "png",
+                    "-z",
+                    &px.to_string(),
+                    &px.to_string(),
+                ])
                 .arg(&src)
                 .arg("--out")
                 .arg(iconset.join(fname))

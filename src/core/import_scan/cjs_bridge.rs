@@ -85,7 +85,9 @@ pub fn patch_missing_cjs_named_exports(
                 Statement::ExportAllDeclaration(decl) => {
                     if let Some(exported) = &decl.exported {
                         me.named.insert(export_name_str(exported));
-                    } else if let Some(target) = decl.source.value.as_str().strip_prefix("/__pkg__/") {
+                    } else if let Some(target) =
+                        decl.source.value.as_str().strip_prefix("/__pkg__/")
+                    {
                         me.star_targets.push(target.to_string());
                     }
                 }
@@ -223,13 +225,17 @@ pub fn patch_missing_cjs_named_exports(
     let mut patched_inner_exports: HashMap<String, HashSet<String>> = HashMap::new();
 
     for (target, names) in demanded {
-        let Some(me) = info.get(&target) else { continue };
+        let Some(me) = info.get(&target) else {
+            continue;
+        };
         if !me.has_default {
             continue;
         }
         let missing: Vec<String> = names
             .into_iter()
-            .filter(|n| is_valid_js_ident(n) && !has_named_export(&target, n, &info, &mut HashSet::new()))
+            .filter(|n| {
+                is_valid_js_ident(n) && !has_named_export(&target, n, &info, &mut HashSet::new())
+            })
             .collect();
         if missing.is_empty() {
             continue;
@@ -253,7 +259,8 @@ pub fn patch_missing_cjs_named_exports(
                     .collect();
                 if !to_add.is_empty() {
                     if let Some(code) = js_modules.get_mut(inner) {
-                        let mut bridge = String::from("\n/* potto CJS named-export bridge (ns) */\n");
+                        let mut bridge =
+                            String::from("\n/* potto CJS named-export bridge (ns) */\n");
                         for name in &to_add {
                             if let Some(ref ld) = local_def {
                                 bridge.push_str(&format!(
@@ -329,10 +336,9 @@ where
             if target_has_default(target, info, &mut HashSet::new()) {
                 continue;
             }
-            let has_default_spec = decl
-                .specifiers
-                .iter()
-                .any(|s| export_name_str(&s.exported) == "default" || export_name_str(&s.local) == "default");
+            let has_default_spec = decl.specifiers.iter().any(|s| {
+                export_name_str(&s.exported) == "default" || export_name_str(&s.local) == "default"
+            });
             if !has_default_spec {
                 continue;
             }
@@ -340,7 +346,8 @@ where
                 .specifiers
                 .iter()
                 .filter(|s| {
-                    export_name_str(&s.exported) != "default" && export_name_str(&s.local) != "default"
+                    export_name_str(&s.exported) != "default"
+                        && export_name_str(&s.local) != "default"
                 })
                 .map(|s| {
                     let loc = export_name_str(&s.local);
@@ -428,10 +435,14 @@ impl<'a, 'b> Visit<'b> for NsMemberCollector<'a> {
 fn extract_cjs_default_ns(init: Option<&Expression<'_>>) -> Option<String> {
     let expr = init?.without_parentheses();
     if let Expression::LogicalExpression(log) = expr {
-        if matches!(log.operator, LogicalOperator::Coalesce | LogicalOperator::Or) {
-            if let (Expression::StaticMemberExpression(mem), Expression::Identifier(rhs)) =
-                (log.left.without_parentheses(), log.right.without_parentheses())
-            {
+        if matches!(
+            log.operator,
+            LogicalOperator::Coalesce | LogicalOperator::Or
+        ) {
+            if let (Expression::StaticMemberExpression(mem), Expression::Identifier(rhs)) = (
+                log.left.without_parentheses(),
+                log.right.without_parentheses(),
+            ) {
                 if mem.property.name == "default" {
                     if let Expression::Identifier(lhs) = mem.object.without_parentheses() {
                         if lhs.name == rhs.name {
@@ -470,7 +481,9 @@ fn collect_decl_names(decl: &Declaration<'_>, out: &mut HashSet<String>) {
 
 fn is_valid_js_ident(s: &str) -> bool {
     let mut chars = s.chars();
-    let Some(first) = chars.next() else { return false };
+    let Some(first) = chars.next() else {
+        return false;
+    };
     (first.is_ascii_alphabetic() || first == '_' || first == '$')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
@@ -553,7 +566,8 @@ mod tests {
         );
         mods.insert(
             "zod-v4.mjs".into(),
-            "const Z = { lazy: () => {}, union: () => {}, string: () => {} };\nexport default Z;\n".into(),
+            "const Z = { lazy: () => {}, union: () => {}, string: () => {} };\nexport default Z;\n"
+                .into(),
         );
         let patched = patch_missing_cjs_named_exports(&mut mods, &HashMap::new());
         assert_eq!(patched, 3);
@@ -576,6 +590,8 @@ mod tests {
         let patched = patch_missing_cjs_named_exports(&mut mods, &HashMap::new());
         assert_eq!(patched, 1);
         assert!(!mods["recharts-stub.mjs"].contains("export { default }"));
-        assert!(mods["recharts-stub.mjs"].contains("export * from \"/__pkg__/recharts-inner.mjs\";"));
+        assert!(
+            mods["recharts-stub.mjs"].contains("export * from \"/__pkg__/recharts-inner.mjs\";")
+        );
     }
 }

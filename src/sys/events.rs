@@ -75,7 +75,10 @@ impl EventBus {
 
 pub fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &Value) -> SysResult {
     if method != "events.emit" {
-        return Err(("UNKNOWN_METHOD", format!("unknown events method '{method}'")));
+        return Err((
+            "UNKNOWN_METHOD",
+            format!("unknown events method '{method}'"),
+        ));
     }
     let action = required_str(params, "action")?.to_string();
     let payload = params.get("payload").cloned().unwrap_or(Value::Null);

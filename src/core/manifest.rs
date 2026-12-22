@@ -88,7 +88,9 @@ impl PluginEntry {
 
     pub fn config_json(&self) -> serde_json::Value {
         match self {
-            PluginEntry::Detailed(d) => serde_json::to_value(&d.config).unwrap_or_else(|_| serde_json::json!({})),
+            PluginEntry::Detailed(d) => {
+                serde_json::to_value(&d.config).unwrap_or_else(|_| serde_json::json!({}))
+            }
             _ => serde_json::json!({}),
         }
     }
@@ -264,8 +266,7 @@ impl AppManifest {
                 .trim_start_matches("./")
                 .trim_start_matches('/')
                 .trim_end_matches('/');
-            !prefix.is_empty()
-                && (norm == prefix || norm.starts_with(&format!("{prefix}/")))
+            !prefix.is_empty() && (norm == prefix || norm.starts_with(&format!("{prefix}/")))
         })
     }
 
@@ -285,14 +286,17 @@ impl AppManifest {
             )));
         }
         if self.name.trim().is_empty() {
-            return Err(ManifestError::Validation("app name must not be empty".into()));
+            return Err(ManifestError::Validation(
+                "app name must not be empty".into(),
+            ));
         }
         if self.window.width < 120 || self.window.height < 120 {
             return Err(ManifestError::Validation(
                 "window width and height must be >= 120".into(),
             ));
         }
-        if self.window.min_width > self.window.width || self.window.min_height > self.window.height {
+        if self.window.min_width > self.window.width || self.window.min_height > self.window.height
+        {
             return Err(ManifestError::Validation(
                 "window min_width/min_height cannot exceed initial width/height".into(),
             ));
@@ -331,7 +335,8 @@ impl AppManifest {
             }
         }
         for bin in &self.permissions.exec {
-            if bin.trim().is_empty() || bin.contains('/') || bin.contains('\\') || bin.contains(' ') {
+            if bin.trim().is_empty() || bin.contains('/') || bin.contains('\\') || bin.contains(' ')
+            {
                 return Err(ManifestError::Validation(format!(
                     "exec permission '{}' must be a bare program name without paths or arguments",
                     bin
@@ -376,10 +381,7 @@ impl AppManifest {
     }
 
     pub fn window_background_rgba(&self) -> Option<(u8, u8, u8, u8)> {
-        self.window
-            .background
-            .as_deref()
-            .and_then(parse_hex_rgba)
+        self.window.background.as_deref().and_then(parse_hex_rgba)
     }
 
     pub fn is_js_entry(&self) -> bool {
@@ -444,7 +446,11 @@ pub fn parse_hex_rgba(raw: &str) -> Option<(u8, u8, u8, u8)> {
             let r = hex_nibble(bytes[0])?;
             let g = hex_nibble(bytes[1])?;
             let b = hex_nibble(bytes[2])?;
-            let a = if bytes.len() == 4 { hex_nibble(bytes[3])? } else { 0xF };
+            let a = if bytes.len() == 4 {
+                hex_nibble(bytes[3])?
+            } else {
+                0xF
+            };
             Some((r * 17, g * 17, b * 17, a * 17))
         }
         6 | 8 => {
@@ -489,11 +495,13 @@ mod standalone_manifest_tests {
 
     #[test]
     fn standalone_validation_rejects_id_traversal_and_unsafe_fields() {
-        let bad_id: AppManifest = toml::from_str("id = \"../../Desktop\"\nname = \"Evil\"\n").unwrap();
+        let bad_id: AppManifest =
+            toml::from_str("id = \"../../Desktop\"\nname = \"Evil\"\n").unwrap();
         assert!(bad_id.validate_fields().is_err());
 
         let bad_entry: AppManifest =
-            toml::from_str("id = \"dev.potto.ok\"\nname = \"Ok\"\nentry = \"../pwn.html\"\n").unwrap();
+            toml::from_str("id = \"dev.potto.ok\"\nname = \"Ok\"\nentry = \"../pwn.html\"\n")
+                .unwrap();
         assert!(bad_entry.validate_fields().is_err());
 
         let good: AppManifest = toml::from_str("id = \"dev.potto.ok\"\nname = \"Ok\"\n").unwrap();
@@ -504,7 +512,10 @@ mod standalone_manifest_tests {
         )
         .unwrap();
         assert!(with_bg.validate_fields().is_ok());
-        assert_eq!(with_bg.window_background_rgba(), Some((0x0b, 0x0c, 0x0e, 0xff)));
+        assert_eq!(
+            with_bg.window_background_rgba(),
+            Some((0x0b, 0x0c, 0x0e, 0xff))
+        );
         assert_eq!(parse_hex_rgba("#abc"), Some((0xaa, 0xbb, 0xcc, 0xff)));
         assert_eq!(parse_hex_rgba("#12345680"), Some((0x12, 0x34, 0x56, 0x80)));
 
@@ -594,7 +605,11 @@ exec = ["sh -c"]
     #[test]
     fn load_for_deps_allows_missing_entry_before_scaffolding() {
         let dir = make_temp_dir("deps-only");
-        fs::write(dir.join("app.toml"), "id = \"dev.potto.new\"\nname = \"新应用\"\n").unwrap();
+        fs::write(
+            dir.join("app.toml"),
+            "id = \"dev.potto.new\"\nname = \"新应用\"\n",
+        )
+        .unwrap();
         assert!(AppManifest::load_from_dir(&dir).is_err());
         let m = AppManifest::load_for_deps(&dir).unwrap();
         assert_eq!(m.name, "新应用");

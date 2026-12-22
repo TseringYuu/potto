@@ -107,7 +107,10 @@ impl SnapshotStore {
             digest,
             files: rel_files,
         };
-        fs::write(snap_dir.join("meta.json"), serde_json::to_vec_pretty(&meta)?)?;
+        fs::write(
+            snap_dir.join("meta.json"),
+            serde_json::to_vec_pretty(&meta)?,
+        )?;
         self.prune()?;
         Ok(meta)
     }
@@ -136,7 +139,9 @@ impl SnapshotStore {
             || id.contains('/')
             || id.contains('\\')
             || id.contains("..")
-            || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         {
             return Err(SnapshotError::NotFound(id.to_string()));
         }
@@ -243,7 +248,10 @@ mod tests {
         assert_ne!(s1.id, s2.id);
 
         store.restore(&s1.id).unwrap();
-        assert_eq!(fs::read_to_string(dir.join("index.html")).unwrap(), "<h1>v1</h1>");
+        assert_eq!(
+            fs::read_to_string(dir.join("index.html")).unwrap(),
+            "<h1>v1</h1>"
+        );
         assert!(!dir.join("extra.js").exists());
         assert!(store.restore("../escape").is_err());
 

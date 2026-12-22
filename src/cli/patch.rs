@@ -27,7 +27,10 @@ pub fn apply_patch(req: PatchRequest) -> Result<Value> {
         || rel.is_absolute()
         || rel.components().any(|c| matches!(c, Component::ParentDir))
     {
-        bail!("patch --file '{}' must be a safe relative path inside app dir", req.file);
+        bail!(
+            "patch --file '{}' must be a safe relative path inside app dir",
+            req.file
+        );
     }
 
     let store = SnapshotStore::new(&app_dir);
@@ -112,10 +115,11 @@ pub fn apply_patch(req: PatchRequest) -> Result<Value> {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     if !eval_rep.ok || runtime_errs > 0 {
-        let diag_inspect = client::send_if_running(&app_dir, SessionCommand::Inspect { screenshot: None })
-            .ok()
-            .flatten()
-            .map(|r| r.data);
+        let diag_inspect =
+            client::send_if_running(&app_dir, SessionCommand::Inspect { screenshot: None })
+                .ok()
+                .flatten()
+                .map(|r| r.data);
         if req.atomic {
             let _ = store.restore(&pre_snap.id);
             let _ = client::send_if_running(&app_dir, SessionCommand::Eval);

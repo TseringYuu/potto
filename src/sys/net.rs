@@ -90,22 +90,30 @@ async fn handle_check_update(state: &Arc<RwLock<SharedAppState>>, params: &Value
     .await?;
     if !resp.get("ok").and_then(Value::as_bool).unwrap_or(false) {
         let status = resp.get("status").and_then(Value::as_u64).unwrap_or(0);
-        return Err(("NET_ERROR", format!("update manifest request failed with HTTP {status}")));
+        return Err((
+            "NET_ERROR",
+            format!("update manifest request failed with HTTP {status}"),
+        ));
     }
     let body = resp.get("body").and_then(Value::as_str).unwrap_or("");
-    let manifest: Value = serde_json::from_str(body)
-        .map_err(|e| ("INVALID_RESPONSE", format!("update manifest is not valid JSON: {e}")))?;
+    let manifest: Value = serde_json::from_str(body).map_err(|e| {
+        (
+            "INVALID_RESPONSE",
+            format!("update manifest is not valid JSON: {e}"),
+        )
+    })?;
     let latest_version = manifest
         .get("version")
         .and_then(Value::as_str)
-        .ok_or(("INVALID_RESPONSE", "update manifest missing string 'version'".into()))?
+        .ok_or((
+            "INVALID_RESPONSE",
+            "update manifest missing string 'version'".into(),
+        ))?
         .trim()
         .to_string();
 
     let platform_key = current_platform_key();
-    let plat_entry = manifest
-        .get("platforms")
-        .and_then(|p| p.get(platform_key));
+    let plat_entry = manifest.get("platforms").and_then(|p| p.get(platform_key));
     let download_url = plat_entry
         .and_then(|p| p.get("url"))
         .and_then(Value::as_str)
@@ -116,8 +124,15 @@ async fn handle_check_update(state: &Arc<RwLock<SharedAppState>>, params: &Value
         .and_then(Value::as_str)
         .or_else(|| manifest.get("sha256").and_then(Value::as_str))
         .map(String::from);
-    let notes = manifest.get("notes").and_then(Value::as_str).map(String::from);
-    let pub_date = manifest.get("pub_date").or_else(|| manifest.get("pubDate")).and_then(Value::as_str).map(String::from);
+    let notes = manifest
+        .get("notes")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let pub_date = manifest
+        .get("pub_date")
+        .or_else(|| manifest.get("pubDate"))
+        .and_then(Value::as_str)
+        .map(String::from);
     let update_available = is_newer_semver(&latest_version, &current_version);
 
     Ok(json!({
@@ -243,7 +258,10 @@ fn build_reqwest_client_and_request(
     let parsed = Url::parse(raw_url)
         .map_err(|e| ("INVALID_PARAMS", format!("invalid URL '{raw_url}': {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(("PERMISSION_DENIED", "only http/https schemes are allowed".into()));
+        return Err((
+            "PERMISSION_DENIED",
+            "only http/https schemes are allowed".into(),
+        ));
     }
     let host = parsed
         .host_str()
@@ -315,10 +333,7 @@ fn build_reqwest_client_and_request(
 #[cfg(feature = "net-reqwest")]
 async fn handle_fetch(state: &Arc<RwLock<SharedAppState>>, params: &Value) -> SysResult {
     let req = build_reqwest_client_and_request(state, params, DEFAULT_TIMEOUT_MS, 60_000)?;
-    let mut resp = req
-        .send()
-        .await
-        .map_err(|e| ("NET_ERROR", e.to_string()))?;
+    let mut resp = req.send().await.map_err(|e| ("NET_ERROR", e.to_string()))?;
     let status = resp.status().as_u16();
     let final_url = resp.url().to_string();
     let mut resp_headers = serde_json::Map::new();
@@ -333,7 +348,11 @@ async fn handle_fetch(state: &Arc<RwLock<SharedAppState>>, params: &Value) -> Sy
         }
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| ("NET_ERROR", e.to_string()))? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| ("NET_ERROR", e.to_string()))?
+    {
         if bytes.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
             return Err(("TOO_LARGE", "response body exceeds 8MB limit".into()));
         }
@@ -368,10 +387,7 @@ async fn handle_fetch_stream(
     }
 
     let req = build_reqwest_client_and_request(state, params, DEFAULT_STREAM_TIMEOUT_MS, 600_000)?;
-    let mut resp = req
-        .send()
-        .await
-        .map_err(|e| ("NET_ERROR", e.to_string()))?;
+    let mut resp = req.send().await.map_err(|e| ("NET_ERROR", e.to_string()))?;
     let status = resp.status().as_u16();
     let ok = (200..300).contains(&status);
     let final_url = resp.url().to_string();
@@ -477,7 +493,11 @@ async fn handle_fetch(state: &Arc<RwLock<SharedAppState>>, params: &Value) -> Sy
     let (mut current_url, policy, method_init, timeout_secs, header_args, body_init) =
         parse_curl_params(state, params, DEFAULT_TIMEOUT_MS, 60_000)?;
 
-    let curl_bin = if cfg!(target_os = "macos") { "/usr/bin/curl" } else { "curl" };
+    let curl_bin = if cfg!(target_os = "macos") {
+        "/usr/bin/curl"
+    } else {
+        "curl"
+    };
     let mut method_now = method_init;
     let mut body_now = body_init;
 
@@ -525,7 +545,14 @@ async fn handle_fetch(state: &Arc<RwLock<SharedAppState>>, params: &Value) -> Sy
             .map_err(|e| ("NET_ERROR", format!("curl wait error: {e}")))?;
         if !exit_status.success() {
             let err = String::from_utf8_lossy(&stderr_buf).trim().to_string();
-            return Err(("NET_ERROR", if err.is_empty() { "HTTP request failed".into() } else { err }));
+            return Err((
+                "NET_ERROR",
+                if err.is_empty() {
+                    "HTTP request failed".into()
+                } else {
+                    err
+                },
+            ));
         }
 
         let (status, resp_headers, body_bytes) = parse_http_response(&stdout_buf)?;
@@ -577,7 +604,11 @@ async fn handle_fetch_stream(
 
     let (mut current_url, policy, method_init, timeout_secs, header_args, body_init) =
         parse_curl_params(state, params, DEFAULT_STREAM_TIMEOUT_MS, 600_000)?;
-    let curl_bin = if cfg!(target_os = "macos") { "/usr/bin/curl" } else { "curl" };
+    let curl_bin = if cfg!(target_os = "macos") {
+        "/usr/bin/curl"
+    } else {
+        "curl"
+    };
     let mut method_now = method_init;
     let mut body_now = body_init;
 
@@ -621,7 +652,14 @@ async fn handle_fetch_stream(
                 }
                 let _ = child.wait().await;
                 let msg = String::from_utf8_lossy(&err_bytes).trim().to_string();
-                return Err(("NET_ERROR", if msg.is_empty() { "HTTP stream closed before headers".into() } else { msg }));
+                return Err((
+                    "NET_ERROR",
+                    if msg.is_empty() {
+                        "HTTP stream closed before headers".into()
+                    } else {
+                        msg
+                    },
+                ));
             }
             head_buf.extend_from_slice(&tmp[..n]);
         }?;
@@ -782,7 +820,10 @@ fn parse_curl_params(
         .unwrap_or("GET")
         .to_ascii_uppercase();
     if !http_method.chars().all(|c| c.is_ascii_uppercase()) || http_method.is_empty() {
-        return Err(("INVALID_PARAMS", format!("invalid HTTP method '{http_method}'")));
+        return Err((
+            "INVALID_PARAMS",
+            format!("invalid HTTP method '{http_method}'"),
+        ));
     }
 
     let timeout_secs = (params
@@ -796,7 +837,11 @@ fn parse_curl_params(
     if let Some(obj) = params.get("headers").and_then(Value::as_object) {
         for (k, v) in obj {
             if let Some(val_str) = v.as_str() {
-                if k.contains('\r') || k.contains('\n') || val_str.contains('\r') || val_str.contains('\n') {
+                if k.contains('\r')
+                    || k.contains('\n')
+                    || val_str.contains('\r')
+                    || val_str.contains('\n')
+                {
                     return Err(("INVALID_PARAMS", "header contains CRLF".into()));
                 }
                 header_args.push(format!("{k}: {val_str}"));
@@ -804,7 +849,14 @@ fn parse_curl_params(
         }
     }
     let req_body = params.get("body").and_then(Value::as_str).map(String::from);
-    Ok((current_url, policy, http_method, timeout_secs, header_args, req_body))
+    Ok((
+        current_url,
+        policy,
+        http_method,
+        timeout_secs,
+        header_args,
+        req_body,
+    ))
 }
 
 #[cfg(not(feature = "net-reqwest"))]
@@ -813,7 +865,10 @@ fn validate_url_host(
     policy: &crate::core::policy::PermissionPolicy,
 ) -> Result<(), (&'static str, String)> {
     if !matches!(url.scheme(), "http" | "https") {
-        return Err(("PERMISSION_DENIED", "only http/https schemes are allowed".into()));
+        return Err((
+            "PERMISSION_DENIED",
+            "only http/https schemes are allowed".into(),
+        ));
     }
     let host = url
         .host_str()
@@ -834,13 +889,7 @@ fn spawn_curl_request(
     no_buffer: bool,
 ) -> Result<tokio::process::Child, (&'static str, String)> {
     let mut cmd = tokio::process::Command::new(curl_bin);
-    cmd.args([
-        "--silent",
-        "--show-error",
-        "--include",
-        "--max-redirs",
-        "0",
-    ]);
+    cmd.args(["--silent", "--show-error", "--include", "--max-redirs", "0"]);
     if no_buffer {
         cmd.arg("--no-buffer");
     } else {
@@ -901,14 +950,21 @@ fn try_parse_http_head(raw: &[u8]) -> Option<(u16, serde_json::Map<String, Value
             .nth(1)
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        if status == 100 || status_line.to_ascii_uppercase().contains("CONNECTION ESTABLISHED") {
+        if status == 100
+            || status_line
+                .to_ascii_uppercase()
+                .contains("CONNECTION ESTABLISHED")
+        {
             offset = next_offset;
             continue;
         }
         let mut headers = serde_json::Map::new();
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
-                headers.insert(k.trim().to_ascii_lowercase(), Value::String(v.trim().to_string()));
+                headers.insert(
+                    k.trim().to_ascii_lowercase(),
+                    Value::String(v.trim().to_string()),
+                );
             }
         }
         return Some((status, headers, next_offset));

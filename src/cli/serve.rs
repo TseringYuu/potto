@@ -124,7 +124,11 @@ fn resolve_static(root: &Path, req_path: &str) -> (&'static str, &'static str, V
         PathBuf::from(trimmed)
     };
     if rel.is_absolute() || rel.components().any(|c| matches!(c, Component::ParentDir)) {
-        return ("403 Forbidden", "text/plain; charset=utf-8", b"forbidden".to_vec());
+        return (
+            "403 Forbidden",
+            "text/plain; charset=utf-8",
+            b"forbidden".to_vec(),
+        );
     }
     let candidate = root.join(&rel);
     let target = if candidate.is_file() {
@@ -135,23 +139,43 @@ fn resolve_static(root: &Path, req_path: &str) -> (&'static str, &'static str, V
         // SPA history fallback for extensionless client routes
         root.join("index.html")
     } else {
-        return ("404 Not Found", "text/plain; charset=utf-8", b"not found".to_vec());
+        return (
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            b"not found".to_vec(),
+        );
     };
 
     // Canonicalize both root and target to defeat symlink escapes outside the static root.
     let Ok(canon_root) = root.canonicalize() else {
-        return ("500 Internal Server Error", "text/plain; charset=utf-8", b"root error".to_vec());
+        return (
+            "500 Internal Server Error",
+            "text/plain; charset=utf-8",
+            b"root error".to_vec(),
+        );
     };
     let Ok(canon_target) = target.canonicalize() else {
-        return ("404 Not Found", "text/plain; charset=utf-8", b"not found".to_vec());
+        return (
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            b"not found".to_vec(),
+        );
     };
     if !canon_target.starts_with(&canon_root) {
-        return ("403 Forbidden", "text/plain; charset=utf-8", b"forbidden".to_vec());
+        return (
+            "403 Forbidden",
+            "text/plain; charset=utf-8",
+            b"forbidden".to_vec(),
+        );
     }
 
     match fs::read(&canon_target) {
         Ok(bytes) => ("200 OK", mime_for(&canon_target), bytes),
-        Err(_) => ("500 Internal Server Error", "text/plain; charset=utf-8", b"read error".to_vec()),
+        Err(_) => (
+            "500 Internal Server Error",
+            "text/plain; charset=utf-8",
+            b"read error".to_vec(),
+        ),
     }
 }
 
@@ -203,7 +227,10 @@ mod tests {
 
     #[test]
     fn resolve_static_blocks_symlink_escape_and_supports_spa_fallback() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let base = std::env::temp_dir().join(format!("potto-serve-test-{nanos}"));
         let root = base.join("public");
         fs::create_dir_all(&root).unwrap();

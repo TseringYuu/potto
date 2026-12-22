@@ -265,10 +265,7 @@ pub fn run_precompile_plugins(
             bail!("invalid plugin name '{name}' in app.toml [plugins]");
         };
         let cfg_val = entry.config_json();
-        let order = cfg_val
-            .get("order")
-            .and_then(Value::as_i64)
-            .unwrap_or(100);
+        let order = cfg_val.get("order").and_then(Value::as_i64).unwrap_or(100);
         active.push((order, clean, cfg_val));
     }
 
@@ -314,7 +311,13 @@ pub fn invoke_plugin_hook(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("failed to launch plugin '{}' ({})", plugin_name, bin.display()))?;
+        .with_context(|| {
+            format!(
+                "failed to launch plugin '{}' ({})",
+                plugin_name,
+                bin.display()
+            )
+        })?;
 
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(payload.to_string().as_bytes());
@@ -397,7 +400,12 @@ pub fn install_plugin(target: &str, save_to_app: Option<&Path>) -> Result<Value>
                     .and_then(|s| s.to_str())
                     .and_then(sanitize_plugin_name)
             })
-            .ok_or_else(|| anyhow!("could not determine plugin name from {}", target_path.display()))?;
+            .ok_or_else(|| {
+                anyhow!(
+                    "could not determine plugin name from {}",
+                    target_path.display()
+                )
+            })?;
         let dest_dir = root.join(&inferred_name);
         fs::create_dir_all(&dest_dir)?;
         let bin_name = target_path
@@ -425,8 +433,8 @@ pub fn install_plugin(target: &str, save_to_app: Option<&Path>) -> Result<Value>
     }
 
     // Case 2: Registry lookup by name (or github:owner/repo)
-    let clean = sanitize_plugin_name(target)
-        .ok_or_else(|| anyhow!("invalid plugin spec '{target}'"))?;
+    let clean =
+        sanitize_plugin_name(target).ok_or_else(|| anyhow!("invalid plugin spec '{target}'"))?;
     let index = load_registry_index(false)?;
     let reg_entry = index.plugins.iter().find(|p| p.name == clean).cloned();
 
@@ -469,7 +477,11 @@ pub fn install_plugin(target: &str, save_to_app: Option<&Path>) -> Result<Value>
     };
     let platform = current_platform_key();
     let artifact = entry.artifacts.get(platform).ok_or_else(|| {
-        anyhow!("plugin '{}' has no prebuilt artifact for platform '{}'", entry.name, platform)
+        anyhow!(
+            "plugin '{}' has no prebuilt artifact for platform '{}'",
+            entry.name,
+            platform
+        )
     })?;
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -483,7 +495,11 @@ pub fn install_plugin(target: &str, save_to_app: Option<&Path>) -> Result<Value>
     let bytes = rt.block_on(async {
         let resp = client.get(&artifact.url).send().await?;
         if !resp.status().is_success() {
-            bail!("HTTP {} downloading plugin artifact {}", resp.status(), artifact.url);
+            bail!(
+                "HTTP {} downloading plugin artifact {}",
+                resp.status(),
+                artifact.url
+            );
         }
         Ok::<Vec<u8>, anyhow::Error>(resp.bytes().await?.to_vec())
     })?;
@@ -558,7 +574,8 @@ pub fn save_plugin_to_app_toml(app_dir: &Path, name: &str, version: &str) -> Res
 }
 
 pub fn remove_plugin(name: &str) -> Result<bool> {
-    let clean = sanitize_plugin_name(name).ok_or_else(|| anyhow!("invalid plugin name '{name}'"))?;
+    let clean =
+        sanitize_plugin_name(name).ok_or_else(|| anyhow!("invalid plugin name '{name}'"))?;
     let dir = plugins_root_dir().join(&clean);
     if dir.exists() {
         fs::remove_dir_all(&dir)?;

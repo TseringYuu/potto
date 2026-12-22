@@ -26,7 +26,9 @@ impl VerifyProfile {
             "migrated" => Ok(Self::Migrated),
             "standard" => Ok(Self::Standard),
             "strict" => Ok(Self::Strict),
-            other => bail!("unknown verify profile '{other}'; expected migrated, standard, or strict"),
+            other => {
+                bail!("unknown verify profile '{other}'; expected migrated, standard, or strict")
+            }
         }
     }
 }
@@ -331,8 +333,8 @@ impl VerifySpecFile {
         }
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        let parsed: Self = toml::from_str(&raw)
-            .map_err(|e| anyhow!("invalid TOML in {}: {e}", path.display()))?;
+        let parsed: Self =
+            toml::from_str(&raw).map_err(|e| anyhow!("invalid TOML in {}: {e}", path.display()))?;
         Ok(parsed)
     }
 
@@ -365,7 +367,9 @@ pub fn parse_viewport(raw: &str) -> Result<(u32, u32)> {
     let (w_str, h_str) = trimmed
         .split_once('x')
         .or_else(|| trimmed.split_once('X'))
-        .ok_or_else(|| anyhow!("invalid viewport '{raw}'; expected <width>x<height> e.g. 1280x720"))?;
+        .ok_or_else(|| {
+            anyhow!("invalid viewport '{raw}'; expected <width>x<height> e.g. 1280x720")
+        })?;
     let w: u32 = w_str
         .trim()
         .parse()
@@ -385,10 +389,18 @@ pub fn parse_ignore_rect(raw: &str) -> Result<(u32, u32, u32, u32)> {
     if parts.len() != 4 {
         bail!("invalid ignore_rect '{raw}'; expected 'x,y,w,h' (e.g. '1100,0,180,40')");
     }
-    let x: u32 = parts[0].parse().with_context(|| format!("invalid x in ignore_rect '{raw}'"))?;
-    let y: u32 = parts[1].parse().with_context(|| format!("invalid y in ignore_rect '{raw}'"))?;
-    let w: u32 = parts[2].parse().with_context(|| format!("invalid width in ignore_rect '{raw}'"))?;
-    let h: u32 = parts[3].parse().with_context(|| format!("invalid height in ignore_rect '{raw}'"))?;
+    let x: u32 = parts[0]
+        .parse()
+        .with_context(|| format!("invalid x in ignore_rect '{raw}'"))?;
+    let y: u32 = parts[1]
+        .parse()
+        .with_context(|| format!("invalid y in ignore_rect '{raw}'"))?;
+    let w: u32 = parts[2]
+        .parse()
+        .with_context(|| format!("invalid width in ignore_rect '{raw}'"))?;
+    let h: u32 = parts[3]
+        .parse()
+        .with_context(|| format!("invalid height in ignore_rect '{raw}'"))?;
     Ok((x, y, w, h))
 }
 
@@ -411,18 +423,30 @@ pub fn validate_spec(spec: &VerifySpecFile) -> Vec<Finding> {
 
     for vp in &spec.verify.viewports {
         if let Err(e) = parse_viewport(vp) {
-            push_err(Some(vp.clone()), e.to_string(), "Use '<width>x<height>' with dimensions >= 200x200.");
+            push_err(
+                Some(vp.clone()),
+                e.to_string(),
+                "Use '<width>x<height>' with dimensions >= 200x200.",
+            );
         }
     }
     for rect in &spec.verify.ignore_rects {
         if let Err(e) = parse_ignore_rect(rect) {
-            push_err(Some(rect.clone()), e.to_string(), "Use 'x,y,w,h' non-negative pixel integers.");
+            push_err(
+                Some(rect.clone()),
+                e.to_string(),
+                "Use 'x,y,w,h' non-negative pixel integers.",
+            );
         }
     }
     let mut seen_names = std::collections::BTreeSet::new();
     for c in &spec.contract {
         if c.name.trim().is_empty() {
-            push_err(None, "Contract has empty `name`".into(), "Provide a unique non-empty name for each [[contract]].");
+            push_err(
+                None,
+                "Contract has empty `name`".into(),
+                "Provide a unique non-empty name for each [[contract]].",
+            );
         } else if !seen_names.insert(c.name.clone()) {
             push_err(
                 Some(c.name.clone()),
@@ -432,7 +456,11 @@ pub fn validate_spec(spec: &VerifySpecFile) -> Vec<Finding> {
         }
         if let Some(ref vp) = c.viewport {
             if let Err(e) = parse_viewport(vp) {
-                push_err(Some(c.name.clone()), format!("contract '{}': {e}", c.name), "Use '<width>x<height>' >= 200x200.");
+                push_err(
+                    Some(c.name.clone()),
+                    format!("contract '{}': {e}", c.name),
+                    "Use '<width>x<height>' >= 200x200.",
+                );
             }
         }
         for pred in &c.requires {
@@ -457,7 +485,12 @@ pub fn validate_spec(spec: &VerifySpecFile) -> Vec<Finding> {
             if let Err(e) = crate::cli::verify::contracts::validate_action(act) {
                 push_err(
                     Some(c.name.clone()),
-                    format!("contract '{}' action #{} ({}): {e}", c.name, idx + 1, act.op),
+                    format!(
+                        "contract '{}' action #{} ({}): {e}",
+                        c.name,
+                        idx + 1,
+                        act.op
+                    ),
                     "Check supported contract action ops and required fields.",
                 );
             }
@@ -606,7 +639,11 @@ pub fn load_verdict(app_dir: &Path) -> Option<Verdict> {
     serde_json::from_str(&raw).ok()
 }
 
-pub fn save_verdict(app_dir: &Path, verdict: &Verdict, extra_out: Option<&Path>) -> Result<PathBuf> {
+pub fn save_verdict(
+    app_dir: &Path,
+    verdict: &Verdict,
+    extra_out: Option<&Path>,
+) -> Result<PathBuf> {
     let dst = verdict_path(app_dir);
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
@@ -683,7 +720,10 @@ mod tests {
 
     #[test]
     fn verdict_hash_invalidates_when_source_changes() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("potto-verdict-test-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("app.toml"), "id = \"dev.potto.v\"\nname = \"V\"\n").unwrap();
@@ -783,7 +823,10 @@ ensures = ["number('#count') == prev_number('#count') + 1", "runtime_errors == 0
         assert!(parse_viewport("1280").is_err());
         assert!(parse_viewport("abcxdef").is_err());
 
-        assert_eq!(parse_ignore_rect("10, 20, 300, 40").unwrap(), (10, 20, 300, 40));
+        assert_eq!(
+            parse_ignore_rect("10, 20, 300, 40").unwrap(),
+            (10, 20, 300, 40)
+        );
         assert!(parse_ignore_rect("10,20,30").is_err());
         assert!(parse_ignore_rect("-1,0,10,10").is_err());
         assert!(parse_ignore_rect("a,b,c,d").is_err());
@@ -800,13 +843,22 @@ ensures = ["number('#count') == prev_number('#count') + 1", "runtime_errors == 0
         )
         .unwrap();
         let mut spec = VerifySpecFile::default();
-        assert_eq!(resolve_profile(None, &spec, &manifest).unwrap(), VerifyProfile::Standard);
+        assert_eq!(
+            resolve_profile(None, &spec, &manifest).unwrap(),
+            VerifyProfile::Standard
+        );
 
         manifest.verify.profile = Some("migrated".into());
-        assert_eq!(resolve_profile(None, &spec, &manifest).unwrap(), VerifyProfile::Migrated);
+        assert_eq!(
+            resolve_profile(None, &spec, &manifest).unwrap(),
+            VerifyProfile::Migrated
+        );
 
         spec.verify.profile = Some("strict".into());
-        assert_eq!(resolve_profile(None, &spec, &manifest).unwrap(), VerifyProfile::Strict);
+        assert_eq!(
+            resolve_profile(None, &spec, &manifest).unwrap(),
+            VerifyProfile::Strict
+        );
 
         assert_eq!(
             resolve_profile(Some("migrated"), &spec, &manifest).unwrap(),
@@ -851,7 +903,10 @@ ensures = ["number('#count') == prev_number('#count') + 1", "runtime_errors == 0
             selector: Some(".cell-ellipsis".into()),
             reason: "intentional truncation".into(),
         }];
-        assert_eq!(match_allow(&f, &wildcard_hit).unwrap().reason, "intentional truncation");
+        assert_eq!(
+            match_allow(&f, &wildcard_hit).unwrap().reason,
+            "intentional truncation"
+        );
     }
 
     #[test]
@@ -880,9 +935,18 @@ ensures = ["runtime_errors == 0"]
 "##;
         let parsed: VerifySpecFile = toml::from_str(bad_toml).unwrap();
         let findings = validate_spec(&parsed);
-        assert!(findings.len() >= 9, "expected >=9 spec findings, got {}: {:?}", findings.len(), findings);
-        assert!(findings.iter().all(|f| f.rule == "spec.invalid_contract" && f.severity == Severity::Blocker));
-        assert!(findings.iter().any(|f| f.message.contains("Duplicate contract name 'dup'")));
+        assert!(
+            findings.len() >= 9,
+            "expected >=9 spec findings, got {}: {:?}",
+            findings.len(),
+            findings
+        );
+        assert!(findings
+            .iter()
+            .all(|f| f.rule == "spec.invalid_contract" && f.severity == Severity::Blocker));
+        assert!(findings
+            .iter()
+            .any(|f| f.message.contains("Duplicate contract name 'dup'")));
         assert!(findings.iter().any(|f| f.message.contains("teleport")));
         assert!(findings.iter().any(|f| f.message.contains("ignore_rect")));
 
@@ -905,17 +969,27 @@ actions = [
 ensures = ["has_class('#btn', 'active')", "failed_requests == 0", "runtime_errors == 0"]
 "##;
         let good: VerifySpecFile = toml::from_str(good_toml).unwrap();
-        assert!(validate_spec(&good).is_empty(), "unexpected findings: {:?}", validate_spec(&good));
+        assert!(
+            validate_spec(&good).is_empty(),
+            "unexpected findings: {:?}",
+            validate_spec(&good)
+        );
     }
 
     #[test]
     fn assert_verified_for_pack_rejects_missing_and_failed_verdicts() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("potto-pack-gate-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("app.toml"), "id = \"dev.potto.g\"\nname = \"G\"\n").unwrap();
 
-        assert!(assert_verified_for_pack(&dir).unwrap_err().to_string().contains("No verification verdict"));
+        assert!(assert_verified_for_pack(&dir)
+            .unwrap_err()
+            .to_string()
+            .contains("No verification verdict"));
 
         let sha = compute_source_sha256(&dir).unwrap();
         let failed = Verdict {
@@ -952,7 +1026,10 @@ ensures = ["has_class('#btn', 'active')", "failed_requests == 0", "runtime_error
             screenshot: None,
         };
         save_verdict(&dir, &failed, None).unwrap();
-        assert!(assert_verified_for_pack(&dir).unwrap_err().to_string().contains("verdict failed"));
+        assert!(assert_verified_for_pack(&dir)
+            .unwrap_err()
+            .to_string()
+            .contains("verdict failed"));
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -76,7 +76,8 @@ pub fn handle_dialog(
             let picked = match mocked {
                 Some(m) => m,
                 None => {
-                    let mut dlg = apply_dialog_filters(rfd::FileDialog::new().set_title(title), params);
+                    let mut dlg =
+                        apply_dialog_filters(rfd::FileDialog::new().set_title(title), params);
                     if let Some(name) = params.get("defaultName").and_then(Value::as_str) {
                         dlg = dlg.set_file_name(name);
                     }
@@ -92,7 +93,10 @@ pub fn handle_dialog(
                 "path": picked.map(|p| p.to_string_lossy().into_owned())
             }))
         }
-        _ => Err(("UNKNOWN_METHOD", format!("unknown dialog method '{method}'"))),
+        _ => Err((
+            "UNKNOWN_METHOD",
+            format!("unknown dialog method '{method}'"),
+        )),
     }
 }
 
@@ -127,8 +131,8 @@ pub fn handle_clipboard(
                 .policy
                 .check_clipboard_read()
                 .map_err(|e| ("PERMISSION_DENIED", e.to_string()))?;
-            let mut cb = arboard::Clipboard::new()
-                .map_err(|e| ("CLIPBOARD_ERROR", e.to_string()))?;
+            let mut cb =
+                arboard::Clipboard::new().map_err(|e| ("CLIPBOARD_ERROR", e.to_string()))?;
             let text = match cb.get_text() {
                 Ok(t) => t,
                 Err(arboard::Error::ContentNotAvailable) => String::new(),
@@ -142,12 +146,15 @@ pub fn handle_clipboard(
                 .check_clipboard_write()
                 .map_err(|e| ("PERMISSION_DENIED", e.to_string()))?;
             let text = required_str(params, "text")?;
-            let mut cb = arboard::Clipboard::new()
-                .map_err(|e| ("CLIPBOARD_ERROR", e.to_string()))?;
+            let mut cb =
+                arboard::Clipboard::new().map_err(|e| ("CLIPBOARD_ERROR", e.to_string()))?;
             cb.set_text(text.to_string())
                 .map_err(|e| ("CLIPBOARD_ERROR", e.to_string()))?;
             Ok(json!({ "ok": true, "bytes": text.len() }))
         }
-        _ => Err(("UNKNOWN_METHOD", format!("unknown clipboard method '{method}'"))),
+        _ => Err((
+            "UNKNOWN_METHOD",
+            format!("unknown clipboard method '{method}'"),
+        )),
     }
 }

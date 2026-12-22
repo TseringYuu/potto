@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 use crate::core::IGNORED_DIRS;
 
 const STATIC_ASSET_IMPORT_EXTS: &[&str] = &[
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif", ".bmp",
-    ".webm", ".mp4", ".m4v", ".mp3", ".wav", ".ogg", ".oga", ".flac", ".m4a", ".aac",
-    ".woff2", ".woff", ".ttf", ".otf", ".eot", ".wasm", ".glb", ".gltf",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif", ".bmp", ".webm", ".mp4",
+    ".m4v", ".mp3", ".wav", ".ogg", ".oga", ".flac", ".m4a", ".aac", ".woff2", ".woff", ".ttf",
+    ".otf", ".eot", ".wasm", ".glb", ".gltf",
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -137,7 +137,10 @@ pub fn transpile_source(
     if cfg.import_map.is_empty() {
         Ok(after_css)
     } else {
-        Ok(rewrite_bare_specifiers_from_import_map(&after_css, &cfg.import_map))
+        Ok(rewrite_bare_specifiers_from_import_map(
+            &after_css,
+            &cfg.import_map,
+        ))
     }
 }
 
@@ -162,15 +165,21 @@ fn rewrite_static_asset_imports(js_code: &str) -> String {
                 .next()
                 .unwrap_or(spec)
                 .to_ascii_lowercase();
-            if !STATIC_ASSET_IMPORT_EXTS.iter().any(|ext| clean_lower.ends_with(ext)) {
+            if !STATIC_ASSET_IMPORT_EXTS
+                .iter()
+                .any(|ext| clean_lower.ends_with(ext))
+            {
                 continue;
             }
             if let Some(specs) = &decl.specifiers {
                 if specs.len() == 1 {
-                    if let ImportDeclarationSpecifier::ImportDefaultSpecifier(def_spec) = &specs[0] {
+                    if let ImportDeclarationSpecifier::ImportDefaultSpecifier(def_spec) = &specs[0]
+                    {
                         let local = def_spec.local.name.as_str();
-                        let spec_q = serde_json::to_string(spec).unwrap_or_else(|_| format!("\"{spec}\""));
-                        let repl = format!("const {local} = new URL({spec_q}, import.meta.url).href;");
+                        let spec_q =
+                            serde_json::to_string(spec).unwrap_or_else(|_| format!("\"{spec}\""));
+                        let repl =
+                            format!("const {local} = new URL({spec_q}, import.meta.url).href;");
                         let start = decl.span.start as usize;
                         let end = decl.span.end as usize;
                         if end <= js_code.len() && start < end {
@@ -239,7 +248,11 @@ fn rewrite_bare_specifiers_from_import_map(
 /// Resolves extensionless relative TS/TSX/JS/JSX imports (`import App from "./App"`,
 /// `import { x } from "./components"`) against `app_dir` using AST specifier spans so
 /// browsers and WebViews receive exact module paths with accurate `import.meta.url`.
-fn rewrite_extensionless_relative_imports(app_dir: &Path, importer_rel: &Path, js_code: &str) -> String {
+fn rewrite_extensionless_relative_imports(
+    app_dir: &Path,
+    importer_rel: &Path,
+    js_code: &str,
+) -> String {
     let spans = import_scan::extract_all_js_specifiers(js_code);
     if spans.is_empty() {
         return js_code.to_string();
@@ -266,7 +279,11 @@ fn rewrite_extensionless_relative_imports(app_dir: &Path, importer_rel: &Path, j
     out
 }
 
-fn resolve_relative_spec_on_disk(app_dir: &Path, importer_rel: &Path, spec: &str) -> Option<String> {
+fn resolve_relative_spec_on_disk(
+    app_dir: &Path,
+    importer_rel: &Path,
+    spec: &str,
+) -> Option<String> {
     let (raw_clean, suffix_qs) = match spec.find(['?', '#']) {
         Some(idx) => (&spec[..idx], &spec[idx..]),
         None => (spec, ""),
@@ -623,7 +640,8 @@ export function App({ title }: Props) {
     #[test]
     fn reports_exact_line_and_col_for_syntax_errors() {
         let src = "const a: number = 1;\nconst broken: string = ;\n";
-        let errs = transpile_source(Path::new("broken.ts"), src, &TranspileConfig::default()).unwrap_err();
+        let errs =
+            transpile_source(Path::new("broken.ts"), src, &TranspileConfig::default()).unwrap_err();
         assert!(!errs.is_empty());
         assert_eq!(errs[0].file, "broken.ts");
         assert_eq!(errs[0].line, 2);
@@ -632,7 +650,8 @@ export function App({ title }: Props) {
     #[test]
     fn passes_valid_plain_js_through_unchanged() {
         let src = "export const x = 42;\n";
-        let out = transpile_source(Path::new("plain.js"), src, &TranspileConfig::default()).unwrap();
+        let out =
+            transpile_source(Path::new("plain.js"), src, &TranspileConfig::default()).unwrap();
         assert_eq!(out, src);
     }
 
@@ -644,9 +663,17 @@ export function App({ title }: Props) {
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("potto-extless-{nanos}"));
         fs::create_dir_all(dir.join("src/components")).unwrap();
-        fs::write(dir.join("src/App.tsx"), "export default function App(){return null;}\n").unwrap();
+        fs::write(
+            dir.join("src/App.tsx"),
+            "export default function App(){return null;}\n",
+        )
+        .unwrap();
         fs::write(dir.join("src/utils.ts"), "export const v = 1;\n").unwrap();
-        fs::write(dir.join("src/components/index.tsx"), "export const Btn = () => null;\n").unwrap();
+        fs::write(
+            dir.join("src/components/index.tsx"),
+            "export const Btn = () => null;\n",
+        )
+        .unwrap();
         let main_src = r#"
 import App from "./App";
 import { v } from "./utils";
@@ -685,8 +712,14 @@ console.log(u, missing);
             ..Default::default()
         };
         let js = transpile_source(Path::new("src/main.ts"), main_src, &cfg).unwrap();
-        assert!(js.contains("\"./util.ts\""), "expected .js -> .ts rewrite, got: {js}");
-        assert!(js.contains("\"./missing.json.ts\""), "must not become .json.ts.ts, got: {js}");
+        assert!(
+            js.contains("\"./util.ts\""),
+            "expected .js -> .ts rewrite, got: {js}"
+        );
+        assert!(
+            js.contains("\"./missing.json.ts\""),
+            "must not become .json.ts.ts, got: {js}"
+        );
         assert!(!js.contains(".ts.ts"), "got: {js}");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -713,19 +746,36 @@ console.log(selfVal, parentVal, key);
             ..Default::default()
         };
         let js = transpile_source(Path::new("src/a/b/widget.ts"), main_src, &cfg).unwrap();
-        assert!(js.contains("\"./index.ts\""), "bare '.' should resolve to ./index.ts: {js}");
-        assert!(js.contains("\"../index.ts\""), "bare '..' should resolve to ../index.ts: {js}");
-        assert!(js.contains("\"../../shortcut.ts\""), "double slash should collapse: {js}");
+        assert!(
+            js.contains("\"./index.ts\""),
+            "bare '.' should resolve to ./index.ts: {js}"
+        );
+        assert!(
+            js.contains("\"../index.ts\""),
+            "bare '..' should resolve to ../index.ts: {js}"
+        );
+        assert!(
+            js.contains("\"../../shortcut.ts\""),
+            "double slash should collapse: {js}"
+        );
         assert!(!js.contains("//shortcut"), "got: {js}");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn falls_back_to_jsx_transform_for_js_files_containing_jsx() {
-        let src = "export function Badge({ label }) { return <span className=\"b\">{label}</span>; }\n";
-        let js = transpile_source(Path::new("src/Badge.js"), src, &TranspileConfig::default()).unwrap();
-        assert!(js.contains("jsx(") || js.contains("_jsx("), "expected JSX lowered: {js}");
-        assert!(js.contains("react/jsx-runtime"), "expected automatic JSX runtime: {js}");
+        let src =
+            "export function Badge({ label }) { return <span className=\"b\">{label}</span>; }\n";
+        let js =
+            transpile_source(Path::new("src/Badge.js"), src, &TranspileConfig::default()).unwrap();
+        assert!(
+            js.contains("jsx(") || js.contains("_jsx("),
+            "expected JSX lowered: {js}"
+        );
+        assert!(
+            js.contains("react/jsx-runtime"),
+            "expected automatic JSX runtime: {js}"
+        );
     }
 
     #[test]

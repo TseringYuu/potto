@@ -10,67 +10,81 @@ permissions:
 
 jobs:
   build:
-    name: Build ${{ matrix.artifact }}
+    name: Build ${{ matrix.target }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
-            artifact: macos-arm64
+          - os: macos-15
+            target: aarch64-apple-darwin
             cli: potto
             runtime: potto-runtime
-            runtime_out: potto-runtime-macos-arm64
-          - os: macos-13
-            artifact: macos-x64
+            ext: tar.gz
+            runtime_ext: ""
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
             cli: potto
             runtime: potto-runtime
-            runtime_out: potto-runtime-macos-x64
+            ext: tar.gz
+            runtime_ext: ""
           - os: windows-latest
-            artifact: windows-x64
+            target: x86_64-pc-windows-msvc
             cli: potto.exe
             runtime: potto-runtime.exe
-            runtime_out: potto-runtime-windows-x64.exe
+            ext: zip
+            runtime_ext: ".exe"
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
       - name: Build release binaries
         shell: bash
         run: |
-          cargo build --release --bin potto
+          set -euo pipefail
+          cargo build --release --locked --bin potto
           if [[ "${{ matrix.os }}" == windows-* ]]; then
-            cargo build --release --bin potto-runtime --no-default-features --features sqlite-bundled
+            cargo build --release --locked --bin potto-runtime --no-default-features --features sqlite-bundled
           else
-            cargo build --release --bin potto-runtime --no-default-features
+            cargo build --release --locked --bin potto-runtime --no-default-features
           fi
 
-      - name: Package release assets
+      - name: Package release assets (unified target-triple naming)
         shell: bash
         run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
           mkdir -p dist-release
-          cp "target/release/${{ matrix.runtime }}" "dist-release/${{ matrix.runtime_out }}"
-          if [[ "${{ matrix.artifact }}" == windows-* ]]; then
-            7z a "dist-release/potto-${{ matrix.artifact }}.zip" "./target/release/${{ matrix.cli }}" "./target/release/${{ matrix.runtime }}"
+          cp "target/release/${{ matrix.runtime }}" "dist-release/potto-runtime-${TAG}-${{ matrix.target }}${{ matrix.runtime_ext }}"
+          if [[ "${{ matrix.ext }}" == "zip" ]]; then
+            7z a "dist-release/potto-${TAG}-${{ matrix.target }}.zip" "./target/release/${{ matrix.cli }}" "./target/release/${{ matrix.runtime }}"
           else
-            tar -czf "dist-release/potto-${{ matrix.artifact }}.tar.gz" -C target/release "${{ matrix.cli }}" "${{ matrix.runtime }}"
+            tar -czf "dist-release/potto-${TAG}-${{ matrix.target }}.tar.gz" -C target/release "${{ matrix.cli }}" "${{ matrix.runtime }}"
           fi
+          ls -lh dist-release/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: release-${{ matrix.artifact }}
+          name: release-${{ matrix.target }}
           path: dist-release/*
 
   publish:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: all-assets
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd all-assets
+          LC_ALL=C sha256sum potto-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v3
         with:
           files: all-assets/*
           generate_release_notes: true

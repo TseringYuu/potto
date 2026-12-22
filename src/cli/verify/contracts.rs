@@ -40,12 +40,12 @@ pub enum ParsedPredicate {
     Visible(String),
     NotVisible(String),
     Clickable(String),
-    HasClass(String, String, bool),       // (sel, class, expected)
+    HasClass(String, String, bool), // (sel, class, expected)
     ImgLoaded(String),
     Moved(String),
     TextContains(String, String),
-    TextCmp(String, bool, String),        // (sel, is_eq, expected)
-    TextCmpPrev(String, bool, String),    // text(sel) == / != prev_text(prev_sel)
+    TextCmp(String, bool, String),     // (sel, is_eq, expected)
+    TextCmpPrev(String, bool, String), // text(sel) == / != prev_text(prev_sel)
     ValueCmp(String, bool, String),
     AttrContains(String, String, String), // attr(sel, name) contains '...'
     AttrCmp(String, String, bool, String), // attr(sel, name) == / != '...'
@@ -131,13 +131,17 @@ pub fn parse_predicate(raw: &str) -> Result<ParsedPredicate> {
         return Ok(ParsedPredicate::Moved(unquote(arg)));
     }
     if s == "canvas_non_blank" {
-        bail!("canvas_non_blank requires a selector argument, e.g. \"canvas_non_blank('#canvas')\"");
+        bail!(
+            "canvas_non_blank requires a selector argument, e.g. \"canvas_non_blank('#canvas')\""
+        );
     }
     if let Some(arg) = strip_call(s, "canvas_non_blank") {
         return Ok(ParsedPredicate::CanvasNonBlank(unquote(arg)));
     }
     if strip_call(s, "contains").is_some() {
-        bail!("unrecognized predicate '{s}'; use \"text('#selector') contains 'substring'\" instead");
+        bail!(
+            "unrecognized predicate '{s}'; use \"text('#selector') contains 'substring'\" instead"
+        );
     }
     if let Some(arg) = strip_call(s, "js") {
         return Ok(ParsedPredicate::JsExpr(arg.trim().to_string()));
@@ -156,23 +160,41 @@ pub fn parse_predicate(raw: &str) -> Result<ParsedPredicate> {
         let attr = unquote(attr_raw);
         let rest = rest.trim();
         if let Some(rhs) = rest.strip_prefix("contains") {
-            return Ok(ParsedPredicate::AttrContains(sel, attr, unquote(rhs.trim())));
+            return Ok(ParsedPredicate::AttrContains(
+                sel,
+                attr,
+                unquote(rhs.trim()),
+            ));
         }
         if let Some(rhs) = rest.strip_prefix("==") {
             let rhs_t = rhs.trim();
             if let Some(prev_args) = strip_call(rhs_t, "prev_attr") {
-                let (ps, pa) = split_two_args(prev_args)
-                    .ok_or_else(|| anyhow!("prev_attr expects 2 args (selector, attr_name): {s}"))?;
-                return Ok(ParsedPredicate::AttrCmpPrev(sel, attr, true, unquote(ps), unquote(pa)));
+                let (ps, pa) = split_two_args(prev_args).ok_or_else(|| {
+                    anyhow!("prev_attr expects 2 args (selector, attr_name): {s}")
+                })?;
+                return Ok(ParsedPredicate::AttrCmpPrev(
+                    sel,
+                    attr,
+                    true,
+                    unquote(ps),
+                    unquote(pa),
+                ));
             }
             return Ok(ParsedPredicate::AttrCmp(sel, attr, true, unquote(rhs_t)));
         }
         if let Some(rhs) = rest.strip_prefix("!=") {
             let rhs_t = rhs.trim();
             if let Some(prev_args) = strip_call(rhs_t, "prev_attr") {
-                let (ps, pa) = split_two_args(prev_args)
-                    .ok_or_else(|| anyhow!("prev_attr expects 2 args (selector, attr_name): {s}"))?;
-                return Ok(ParsedPredicate::AttrCmpPrev(sel, attr, false, unquote(ps), unquote(pa)));
+                let (ps, pa) = split_two_args(prev_args).ok_or_else(|| {
+                    anyhow!("prev_attr expects 2 args (selector, attr_name): {s}")
+                })?;
+                return Ok(ParsedPredicate::AttrCmpPrev(
+                    sel,
+                    attr,
+                    false,
+                    unquote(ps),
+                    unquote(pa),
+                ));
             }
             return Ok(ParsedPredicate::AttrCmp(sel, attr, false, unquote(rhs_t)));
         }
@@ -187,23 +209,41 @@ pub fn parse_predicate(raw: &str) -> Result<ParsedPredicate> {
         let prop = unquote(prop_raw);
         let rest = rest.trim();
         if let Some(rhs) = rest.strip_prefix("contains") {
-            return Ok(ParsedPredicate::StyleContains(sel, prop, unquote(rhs.trim())));
+            return Ok(ParsedPredicate::StyleContains(
+                sel,
+                prop,
+                unquote(rhs.trim()),
+            ));
         }
         if let Some(rhs) = rest.strip_prefix("==") {
             let rhs_t = rhs.trim();
             if let Some(prev_args) = strip_call(rhs_t, "prev_style") {
-                let (ps, pp) = split_two_args(prev_args)
-                    .ok_or_else(|| anyhow!("prev_style expects 2 args (selector, css_prop): {s}"))?;
-                return Ok(ParsedPredicate::StyleCmpPrev(sel, prop, true, unquote(ps), unquote(pp)));
+                let (ps, pp) = split_two_args(prev_args).ok_or_else(|| {
+                    anyhow!("prev_style expects 2 args (selector, css_prop): {s}")
+                })?;
+                return Ok(ParsedPredicate::StyleCmpPrev(
+                    sel,
+                    prop,
+                    true,
+                    unquote(ps),
+                    unquote(pp),
+                ));
             }
             return Ok(ParsedPredicate::StyleCmp(sel, prop, true, unquote(rhs_t)));
         }
         if let Some(rhs) = rest.strip_prefix("!=") {
             let rhs_t = rhs.trim();
             if let Some(prev_args) = strip_call(rhs_t, "prev_style") {
-                let (ps, pp) = split_two_args(prev_args)
-                    .ok_or_else(|| anyhow!("prev_style expects 2 args (selector, css_prop): {s}"))?;
-                return Ok(ParsedPredicate::StyleCmpPrev(sel, prop, false, unquote(ps), unquote(pp)));
+                let (ps, pp) = split_two_args(prev_args).ok_or_else(|| {
+                    anyhow!("prev_style expects 2 args (selector, css_prop): {s}")
+                })?;
+                return Ok(ParsedPredicate::StyleCmpPrev(
+                    sel,
+                    prop,
+                    false,
+                    unquote(ps),
+                    unquote(pp),
+                ));
             }
             return Ok(ParsedPredicate::StyleCmp(sel, prop, false, unquote(rhs_t)));
         }
@@ -581,12 +621,21 @@ pub fn run_contract(
             continue;
         }
         let payload = build_action_json(act)?;
-        let (reply, _) =
-            client::ensure_session_and_send(app_dir, true, SessionCommand::Act { action: payload })?;
+        let (reply, _) = client::ensure_session_and_send(
+            app_dir,
+            true,
+            SessionCommand::Act { action: payload },
+        )?;
         if !reply.ok || reply.data.get("ok").and_then(Value::as_bool) == Some(false) {
             let err = reply
                 .error
-                .or_else(|| reply.data.get("error").and_then(Value::as_str).map(String::from))
+                .or_else(|| {
+                    reply
+                        .data
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
                 .unwrap_or_else(|| "action execution failed".into());
             return Ok(ContractOutcome {
                 name: spec.name.clone(),
@@ -596,7 +645,11 @@ pub fn run_contract(
                 requires: requires_out,
                 actions_executed,
                 ensures: ensures_out,
-                error: Some(format!("action #{} ({}) failed: {err}", actions_executed + 1, act.op)),
+                error: Some(format!(
+                    "action #{} ({}) failed: {err}",
+                    actions_executed + 1,
+                    act.op
+                )),
             });
         }
         actions_executed += 1;
@@ -653,8 +706,11 @@ pub fn run_fuzz(
     let mut rng = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut trace = Vec::new();
 
-    let (base_rep, _) =
-        client::ensure_session_and_send(app_dir, true, SessionCommand::Inspect { screenshot: None })?;
+    let (base_rep, _) = client::ensure_session_and_send(
+        app_dir,
+        true,
+        SessionCommand::Inspect { screenshot: None },
+    )?;
     let known_runtime_errors = count_runtime_errors(&base_rep.data);
     let known_failed_reqs = count_failed_requests(&base_rep.data);
 
@@ -681,7 +737,9 @@ pub fn run_fuzz(
                     col: None,
                     selector: None,
                     viewport: None,
-                    message: insp.error.unwrap_or_else(|| "inspect failed during fuzzing".into()),
+                    message: insp
+                        .error
+                        .unwrap_or_else(|| "inspect failed during fuzzing".into()),
                     hint: None,
                 }),
             });
@@ -767,8 +825,12 @@ pub fn run_fuzz(
                     col: None,
                     selector: Some(ref_id.clone()),
                     viewport: None,
-                    message: format!("Fuzz step #{step} ({op} {ref_id}) triggered runtime error: {latest_msg}"),
-                    hint: Some(format!("Replay deterministically with `potto verify --fuzz {step} --seed {seed}`.")),
+                    message: format!(
+                        "Fuzz step #{step} ({op} {ref_id}) triggered runtime error: {latest_msg}"
+                    ),
+                    hint: Some(format!(
+                        "Replay deterministically with `potto verify --fuzz {step} --seed {seed}`."
+                    )),
                 }),
             });
         }
@@ -833,8 +895,12 @@ pub fn run_fuzz(
                     col: None,
                     selector: Some(ref_id.clone()),
                     viewport: None,
-                    message: format!("Fuzz step #{step} ({op} {ref_id}) caused blank/empty root DOM"),
-                    hint: Some(format!("Replay with `potto verify --fuzz {step} --seed {seed}`.")),
+                    message: format!(
+                        "Fuzz step #{step} ({op} {ref_id}) caused blank/empty root DOM"
+                    ),
+                    hint: Some(format!(
+                        "Replay with `potto verify --fuzz {step} --seed {seed}`."
+                    )),
                 }),
             });
         }
@@ -904,8 +970,16 @@ fn extract_safe_fuzz_targets(report: &Value) -> Vec<(String, String, String)> {
         let Some(ref_id) = item.get("ref").and_then(Value::as_str) else {
             continue;
         };
-        let tag = item.get("tag").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
-        let role = item.get("role").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+        let tag = item
+            .get("tag")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let role = item
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
         // Skip anchor links and file inputs to avoid navigating away or opening native OS file pickers
         if tag == "a" || tag == "select" {
             continue;
@@ -1015,7 +1089,12 @@ fn eval_in_page(app_dir: &Path, js_body: &str) -> Result<Value> {
     if !rep.ok || rep.data.get("ok").and_then(Value::as_bool) == Some(false) {
         let msg = rep
             .error
-            .or_else(|| rep.data.get("error").and_then(Value::as_str).map(String::from))
+            .or_else(|| {
+                rep.data
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            })
             .unwrap_or_else(|| "eval_js failed".into());
         bail!("{msg}");
     }
@@ -1124,7 +1203,12 @@ fn eval_predicate(
                 &format!("return Boolean(window.__pottoInspect?.resolveTarget({sel_js}));"),
             )?;
             let ok = val.as_bool().unwrap_or(false);
-            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(val), error: None })
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok,
+                actual: Some(val),
+                error: None,
+            })
         }
         ParsedPredicate::NotExists(sel) => {
             let sel_js = serde_json::to_string(sel)?;
@@ -1133,7 +1217,12 @@ fn eval_predicate(
                 &format!("return Boolean(window.__pottoInspect?.resolveTarget({sel_js}));"),
             )?;
             let exists = val.as_bool().unwrap_or(false);
-            Ok(PredicateOutcome { predicate: raw.into(), ok: !exists, actual: Some(val), error: None })
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok: !exists,
+                actual: Some(val),
+                error: None,
+            })
         }
         ParsedPredicate::Visible(sel) => {
             let sel_js = serde_json::to_string(sel)?;
@@ -1145,7 +1234,12 @@ return Boolean(el && window.__pottoInspect?.isElementVisible(el));"#
                 ),
             )?;
             let ok = val.as_bool().unwrap_or(false);
-            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(val), error: None })
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok,
+                actual: Some(val),
+                error: None,
+            })
         }
         ParsedPredicate::NotVisible(sel) => {
             let sel_js = serde_json::to_string(sel)?;
@@ -1157,7 +1251,12 @@ return Boolean(el && window.__pottoInspect?.isElementVisible(el));"#
                 ),
             )?;
             let vis = val.as_bool().unwrap_or(false);
-            Ok(PredicateOutcome { predicate: raw.into(), ok: !vis, actual: Some(val), error: None })
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok: !vis,
+                actual: Some(val),
+                error: None,
+            })
         }
         ParsedPredicate::Clickable(sel) => {
             let sel_js = serde_json::to_string(sel)?;
@@ -1170,7 +1269,12 @@ return window.__pottoInspect?.isElementClickable(el) ?? {{ ok: false, reason: "n
                 ),
             )?;
             let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
-            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(val), error: None })
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok,
+                actual: Some(val),
+                error: None,
+            })
         }
         ParsedPredicate::HasClass(sel, cls, expected) => {
             let sel_js = serde_json::to_string(sel)?;
@@ -1183,7 +1287,12 @@ return window.__pottoInspect?.isElementClickable(el) ?? {{ ok: false, reason: "n
             )?;
             let has = val.as_bool().unwrap_or(false);
             let ok = if *expected { has } else { !has };
-            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(val), error: None })
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok,
+                actual: Some(val),
+                error: None,
+            })
         }
         ParsedPredicate::ImgLoaded(sel) => {
             let sel_js = serde_json::to_string(sel)?;
@@ -1196,7 +1305,12 @@ return {{ ok: Boolean(el.complete && el.naturalWidth > 0), complete: Boolean(el.
                 ),
             )?;
             let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
-            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(val), error: None })
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok,
+                actual: Some(val),
+                error: None,
+            })
         }
         ParsedPredicate::Moved(sel) => {
             let cur = read_selector_rect_xy(app_dir, sel)?;
@@ -1208,7 +1322,9 @@ return {{ ok: Boolean(el.complete && el.naturalWidth > 0), complete: Boolean(el.
                     Ok(PredicateOutcome {
                         predicate: raw.into(),
                         ok,
-                        actual: Some(json!({ "prev": [ox, oy], "current": [cx, cy], "distance_px": (dist * 10.0).round() / 10.0 })),
+                        actual: Some(
+                            json!({ "prev": [ox, oy], "current": [cx, cy], "distance_px": (dist * 10.0).round() / 10.0 }),
+                        ),
                         error: None,
                     })
                 }
@@ -1222,14 +1338,30 @@ return {{ ok: Boolean(el.complete && el.naturalWidth > 0), complete: Boolean(el.
         }
         ParsedPredicate::AttrContains(sel, attr, needle) => {
             let cur = read_selector_attr(app_dir, sel, attr)?;
-            let ok = cur.as_deref().map(|v| v.contains(needle.as_str())).unwrap_or(false);
-            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(json!(cur)), error: None })
+            let ok = cur
+                .as_deref()
+                .map(|v| v.contains(needle.as_str()))
+                .unwrap_or(false);
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok,
+                actual: Some(json!(cur)),
+                error: None,
+            })
         }
         ParsedPredicate::AttrCmp(sel, attr, is_eq, expected) => {
             let cur = read_selector_attr(app_dir, sel, attr)?;
-            let eq = cur.as_deref().map(|v| v == expected.as_str()).unwrap_or(false);
+            let eq = cur
+                .as_deref()
+                .map(|v| v == expected.as_str())
+                .unwrap_or(false);
             let ok = if *is_eq { eq } else { !eq };
-            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(json!(cur)), error: None })
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok,
+                actual: Some(json!(cur)),
+                error: None,
+            })
         }
         ParsedPredicate::AttrCmpPrev(sel, attr, is_eq, psel, pattr) => {
             let cur = read_selector_attr(app_dir, sel, attr)?;
@@ -1249,20 +1381,38 @@ return {{ ok: Boolean(el.complete && el.naturalWidth > 0), complete: Boolean(el.
                     predicate: raw.into(),
                     ok: false,
                     actual: Some(json!({ "current": c, "prev": p })),
-                    error: Some(format!("missing attr for {sel}[{attr}] or prev_attr({psel}, {pattr})")),
+                    error: Some(format!(
+                        "missing attr for {sel}[{attr}] or prev_attr({psel}, {pattr})"
+                    )),
                 }),
             }
         }
         ParsedPredicate::StyleContains(sel, prop, needle) => {
             let cur = read_selector_style(app_dir, sel, prop)?;
-            let ok = cur.as_deref().map(|v| v.contains(needle.as_str())).unwrap_or(false);
-            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(json!(cur)), error: None })
+            let ok = cur
+                .as_deref()
+                .map(|v| v.contains(needle.as_str()))
+                .unwrap_or(false);
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok,
+                actual: Some(json!(cur)),
+                error: None,
+            })
         }
         ParsedPredicate::StyleCmp(sel, prop, is_eq, expected) => {
             let cur = read_selector_style(app_dir, sel, prop)?;
-            let eq = cur.as_deref().map(|v| v == expected.as_str()).unwrap_or(false);
+            let eq = cur
+                .as_deref()
+                .map(|v| v == expected.as_str())
+                .unwrap_or(false);
             let ok = if *is_eq { eq } else { !eq };
-            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(json!(cur)), error: None })
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok,
+                actual: Some(json!(cur)),
+                error: None,
+            })
         }
         ParsedPredicate::StyleCmpPrev(sel, prop, is_eq, psel, pprop) => {
             let cur = read_selector_style(app_dir, sel, prop)?;
@@ -1282,7 +1432,9 @@ return {{ ok: Boolean(el.complete && el.naturalWidth > 0), complete: Boolean(el.
                     predicate: raw.into(),
                     ok: false,
                     actual: Some(json!({ "current": c, "prev": p })),
-                    error: Some(format!("missing style for {sel}({prop}) or prev_style({psel}, {pprop})")),
+                    error: Some(format!(
+                        "missing style for {sel}({prop}) or prev_style({psel}, {pprop})"
+                    )),
                 }),
             }
         }
@@ -1295,8 +1447,16 @@ return {{ ok: Boolean(el.complete && el.naturalWidth > 0), complete: Boolean(el.
 return el ? String(el.innerText ?? el.textContent ?? "").replace(/\s+/g, " ").trim() : null;"#
                 ),
             )?;
-            let ok = val.as_str().map(|t| t.contains(needle.as_str())).unwrap_or(false);
-            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(val), error: None })
+            let ok = val
+                .as_str()
+                .map(|t| t.contains(needle.as_str()))
+                .unwrap_or(false);
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok,
+                actual: Some(val),
+                error: None,
+            })
         }
         ParsedPredicate::TextCmp(sel, is_eq, expected) => {
             let sel_js = serde_json::to_string(sel)?;
@@ -1307,9 +1467,17 @@ return el ? String(el.innerText ?? el.textContent ?? "").replace(/\s+/g, " ").tr
 return el ? String(el.innerText ?? el.textContent ?? "").replace(/\s+/g, " ").trim() : null;"#
                 ),
             )?;
-            let eq = val.as_str().map(|t| t == expected.as_str()).unwrap_or(false);
+            let eq = val
+                .as_str()
+                .map(|t| t == expected.as_str())
+                .unwrap_or(false);
             let ok = if *is_eq { eq } else { !eq };
-            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(val), error: None })
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok,
+                actual: Some(val),
+                error: None,
+            })
         }
         ParsedPredicate::TextCmpPrev(sel, is_eq, prev_sel) => {
             let cur = read_selector_text(app_dir, sel)?;
@@ -1342,9 +1510,17 @@ return el ? String(el.innerText ?? el.textContent ?? "").replace(/\s+/g, " ").tr
 return (el && "value" in el) ? String(el.value ?? "") : null;"#
                 ),
             )?;
-            let eq = val.as_str().map(|t| t == expected.as_str()).unwrap_or(false);
+            let eq = val
+                .as_str()
+                .map(|t| t == expected.as_str())
+                .unwrap_or(false);
             let ok = if *is_eq { eq } else { !eq };
-            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(val), error: None })
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok,
+                actual: Some(val),
+                error: None,
+            })
         }
         ParsedPredicate::NumberCmpConst(sel, op, rhs) => {
             let cur = read_selector_number(app_dir, sel)?;
@@ -1378,14 +1554,21 @@ return (el && "value" in el) ? String(el.value ?? "") : null;"#
                     predicate: raw.into(),
                     ok: false,
                     actual: Some(json!({ "current": cur, "prev": old })),
-                    error: Some(format!("missing numeric value for {sel} or prev_number({prev_sel})")),
+                    error: Some(format!(
+                        "missing numeric value for {sel} or prev_number({prev_sel})"
+                    )),
                 }),
             }
         }
         ParsedPredicate::CountCmp(sel, op, rhs) => {
             let n = read_selector_count(app_dir, sel)?;
             let ok = op.eval_f64(n as f64, *rhs as f64);
-            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(json!(n)), error: None })
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok,
+                actual: Some(json!(n)),
+                error: None,
+            })
         }
         ParsedPredicate::CountCmpPrev(sel, op, prev_sel, delta) => {
             let cur = read_selector_count(app_dir, sel)?;
@@ -1425,7 +1608,12 @@ return {{ ok: !(ox > 4 && oy > 4), overlap_px: Math.round(ox * oy) }};"#
                 ),
             )?;
             let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
-            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(val), error: None })
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok,
+                actual: Some(val),
+                error: None,
+            })
         }
         ParsedPredicate::CanvasNonBlank(sel) => {
             let sel_js = serde_json::to_string(sel)?;
@@ -1439,7 +1627,12 @@ return res === true;"#
                 ),
             )?;
             let ok = val.as_bool().unwrap_or(false);
-            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(val), error: None })
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok,
+                actual: Some(val),
+                error: None,
+            })
         }
         ParsedPredicate::RuntimeErrorsZero => {
             let val = eval_in_page(
@@ -1447,7 +1640,12 @@ return res === true;"#
                 r#"return (window.__pottoInternal?.getErrors() || []).filter((e) => e.stage === "runtime").length;"#,
             )?;
             let n = val.as_u64().unwrap_or(0);
-            Ok(PredicateOutcome { predicate: raw.into(), ok: n == 0, actual: Some(json!(n)), error: None })
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok: n == 0,
+                actual: Some(json!(n)),
+                error: None,
+            })
         }
         ParsedPredicate::ConsoleErrorsZero => {
             let val = eval_in_page(
@@ -1455,7 +1653,12 @@ return res === true;"#
                 r#"return (window.__pottoInternal?.getErrors() || []).filter((e) => e.stage === "console").length;"#,
             )?;
             let n = val.as_u64().unwrap_or(0);
-            Ok(PredicateOutcome { predicate: raw.into(), ok: n == 0, actual: Some(json!(n)), error: None })
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok: n == 0,
+                actual: Some(json!(n)),
+                error: None,
+            })
         }
         ParsedPredicate::FailedRequestsZero => {
             let (insp, _) = client::ensure_session_and_send(
@@ -1464,7 +1667,12 @@ return res === true;"#
                 SessionCommand::Inspect { screenshot: None },
             )?;
             let n = count_failed_requests(&insp.data) as u64;
-            Ok(PredicateOutcome { predicate: raw.into(), ok: n == 0, actual: Some(json!(n)), error: None })
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok: n == 0,
+                actual: Some(json!(n)),
+                error: None,
+            })
         }
         ParsedPredicate::NoOverflow => {
             let val = eval_in_page(
@@ -1472,12 +1680,22 @@ return res === true;"#
                 r#"return Math.max(0, Math.round((document.documentElement?.scrollWidth || window.innerWidth) - window.innerWidth));"#,
             )?;
             let n = val.as_u64().unwrap_or(0);
-            Ok(PredicateOutcome { predicate: raw.into(), ok: n == 0, actual: Some(json!(n)), error: None })
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok: n == 0,
+                actual: Some(json!(n)),
+                error: None,
+            })
         }
         ParsedPredicate::JsExpr(expr) => {
             let val = eval_in_page(app_dir, &format!("return Boolean(({expr}));"))?;
             let ok = val.as_bool().unwrap_or(false);
-            Ok(PredicateOutcome { predicate: raw.into(), ok, actual: Some(val), error: None })
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok,
+                actual: Some(val),
+                error: None,
+            })
         }
     }
 }
@@ -1565,9 +1783,18 @@ mod tests {
 
     #[test]
     fn parses_all_declarative_contract_predicates() {
-        assert_eq!(parse_predicate("exists('#btn')").unwrap(), ParsedPredicate::Exists("#btn".into()));
-        assert_eq!(parse_predicate("#cell-E3 exists").unwrap(), ParsedPredicate::Exists("#cell-E3".into()));
-        assert_eq!(parse_predicate("visible('#gl')").unwrap(), ParsedPredicate::Visible("#gl".into()));
+        assert_eq!(
+            parse_predicate("exists('#btn')").unwrap(),
+            ParsedPredicate::Exists("#btn".into())
+        );
+        assert_eq!(
+            parse_predicate("#cell-E3 exists").unwrap(),
+            ParsedPredicate::Exists("#cell-E3".into())
+        );
+        assert_eq!(
+            parse_predicate("visible('#gl')").unwrap(),
+            ParsedPredicate::Visible("#gl".into())
+        );
         assert_eq!(
             parse_predicate("text('#hud') contains '84%'").unwrap(),
             ParsedPredicate::TextContains("#hud".into(), "84%".into())
@@ -1588,12 +1815,30 @@ mod tests {
             parse_predicate("canvas_non_blank('#gl')").unwrap(),
             ParsedPredicate::CanvasNonBlank("#gl".into())
         );
-        assert_eq!(parse_predicate("runtime_errors == 0").unwrap(), ParsedPredicate::RuntimeErrorsZero);
-        assert_eq!(parse_predicate("no_overflow").unwrap(), ParsedPredicate::NoOverflow);
-        assert_eq!(parse_predicate("!exists('#modal')").unwrap(), ParsedPredicate::NotExists("#modal".into()));
-        assert_eq!(parse_predicate("not_exists('#modal')").unwrap(), ParsedPredicate::NotExists("#modal".into()));
-        assert_eq!(parse_predicate("!visible('#drawer')").unwrap(), ParsedPredicate::NotVisible("#drawer".into()));
-        assert_eq!(parse_predicate("not_visible('#drawer')").unwrap(), ParsedPredicate::NotVisible("#drawer".into()));
+        assert_eq!(
+            parse_predicate("runtime_errors == 0").unwrap(),
+            ParsedPredicate::RuntimeErrorsZero
+        );
+        assert_eq!(
+            parse_predicate("no_overflow").unwrap(),
+            ParsedPredicate::NoOverflow
+        );
+        assert_eq!(
+            parse_predicate("!exists('#modal')").unwrap(),
+            ParsedPredicate::NotExists("#modal".into())
+        );
+        assert_eq!(
+            parse_predicate("not_exists('#modal')").unwrap(),
+            ParsedPredicate::NotExists("#modal".into())
+        );
+        assert_eq!(
+            parse_predicate("!visible('#drawer')").unwrap(),
+            ParsedPredicate::NotVisible("#drawer".into())
+        );
+        assert_eq!(
+            parse_predicate("not_visible('#drawer')").unwrap(),
+            ParsedPredicate::NotVisible("#drawer".into())
+        );
         assert_eq!(
             parse_predicate("count('.row') == prev_count('.row') + 2").unwrap(),
             ParsedPredicate::CountCmpPrev(".row".into(), CmpOp::Eq, ".row".into(), 2)
@@ -1606,15 +1851,26 @@ mod tests {
             parse_predicate("text('#status') != prev_text('#status')").unwrap(),
             ParsedPredicate::TextCmpPrev("#status".into(), false, "#status".into())
         );
-        let hint_err = parse_predicate("contains('#msg', 'ok')").unwrap_err().to_string();
-        assert!(hint_err.contains("text('#selector') contains"), "got: {hint_err}");
+        let hint_err = parse_predicate("contains('#msg', 'ok')")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            hint_err.contains("text('#selector') contains"),
+            "got: {hint_err}"
+        );
         let canvas_err = parse_predicate("canvas_non_blank").unwrap_err().to_string();
-        assert!(canvas_err.contains("canvas_non_blank('#canvas')"), "got: {canvas_err}");
+        assert!(
+            canvas_err.contains("canvas_non_blank('#canvas')"),
+            "got: {canvas_err}"
+        );
     }
 
     #[test]
     fn parses_all_extended_v08_predicates_and_operators() {
-        assert_eq!(parse_predicate("clickable('#submit')").unwrap(), ParsedPredicate::Clickable("#submit".into()));
+        assert_eq!(
+            parse_predicate("clickable('#submit')").unwrap(),
+            ParsedPredicate::Clickable("#submit".into())
+        );
         assert_eq!(
             parse_predicate("has_class('#root', 'dark')").unwrap(),
             ParsedPredicate::HasClass("#root".into(), "dark".into(), true)
@@ -1623,14 +1879,38 @@ mod tests {
             parse_predicate("!has_class('#modal', 'open')").unwrap(),
             ParsedPredicate::HasClass("#modal".into(), "open".into(), false)
         );
-        assert_eq!(parse_predicate("img_loaded('#hero-img')").unwrap(), ParsedPredicate::ImgLoaded("#hero-img".into()));
-        assert_eq!(parse_predicate("moved('#node-1')").unwrap(), ParsedPredicate::Moved("#node-1".into()));
-        assert_eq!(parse_predicate("failed_requests == 0").unwrap(), ParsedPredicate::FailedRequestsZero);
-        assert_eq!(parse_predicate("no_failed_requests").unwrap(), ParsedPredicate::FailedRequestsZero);
-        assert_eq!(parse_predicate("no_console_errors").unwrap(), ParsedPredicate::ConsoleErrorsZero);
-        assert_eq!(parse_predicate("console_errors == 0").unwrap(), ParsedPredicate::ConsoleErrorsZero);
-        assert_eq!(parse_predicate("layout_overflow == 0").unwrap(), ParsedPredicate::NoOverflow);
-        assert_eq!(parse_predicate("js(window.__ready === true)").unwrap(), ParsedPredicate::JsExpr("window.__ready === true".into()));
+        assert_eq!(
+            parse_predicate("img_loaded('#hero-img')").unwrap(),
+            ParsedPredicate::ImgLoaded("#hero-img".into())
+        );
+        assert_eq!(
+            parse_predicate("moved('#node-1')").unwrap(),
+            ParsedPredicate::Moved("#node-1".into())
+        );
+        assert_eq!(
+            parse_predicate("failed_requests == 0").unwrap(),
+            ParsedPredicate::FailedRequestsZero
+        );
+        assert_eq!(
+            parse_predicate("no_failed_requests").unwrap(),
+            ParsedPredicate::FailedRequestsZero
+        );
+        assert_eq!(
+            parse_predicate("no_console_errors").unwrap(),
+            ParsedPredicate::ConsoleErrorsZero
+        );
+        assert_eq!(
+            parse_predicate("console_errors == 0").unwrap(),
+            ParsedPredicate::ConsoleErrorsZero
+        );
+        assert_eq!(
+            parse_predicate("layout_overflow == 0").unwrap(),
+            ParsedPredicate::NoOverflow
+        );
+        assert_eq!(
+            parse_predicate("js(window.__ready === true)").unwrap(),
+            ParsedPredicate::JsExpr("window.__ready === true".into())
+        );
 
         assert_eq!(
             parse_predicate("attr('#node', 'data-x') == '120'").unwrap(),
@@ -1646,7 +1926,13 @@ mod tests {
         );
         assert_eq!(
             parse_predicate("attr('#node', 'data-x') != prev_attr('#node', 'data-x')").unwrap(),
-            ParsedPredicate::AttrCmpPrev("#node".into(), "data-x".into(), false, "#node".into(), "data-x".into())
+            ParsedPredicate::AttrCmpPrev(
+                "#node".into(),
+                "data-x".into(),
+                false,
+                "#node".into(),
+                "data-x".into()
+            )
         );
         assert_eq!(
             parse_predicate("style('#box', 'display') == 'grid'").unwrap(),
@@ -1657,8 +1943,17 @@ mod tests {
             ParsedPredicate::StyleContains("#box".into(), "color".into(), "rgb".into())
         );
         assert_eq!(
-            parse_predicate("style('#box', 'background-color') != prev_style('#box', 'background-color')").unwrap(),
-            ParsedPredicate::StyleCmpPrev("#box".into(), "background-color".into(), false, "#box".into(), "background-color".into())
+            parse_predicate(
+                "style('#box', 'background-color') != prev_style('#box', 'background-color')"
+            )
+            .unwrap(),
+            ParsedPredicate::StyleCmpPrev(
+                "#box".into(),
+                "background-color".into(),
+                false,
+                "#box".into(),
+                "background-color".into()
+            )
         );
         assert_eq!(
             parse_predicate("value('#qty') == '5'").unwrap(),
@@ -1703,7 +1998,10 @@ mod tests {
             "number('#a') == nope",
             "number('#a') == prev_number('#a') * 2",
         ] {
-            assert!(parse_predicate(bad).is_err(), "expected error for predicate: {bad:?}");
+            assert!(
+                parse_predicate(bad).is_err(),
+                "expected error for predicate: {bad:?}"
+            );
         }
     }
 
@@ -1725,7 +2023,9 @@ mod tests {
             a: ContractAction,
         }
         let mk = |inline: &str| -> ContractAction {
-            toml::from_str::<Wrap>(&format!("a = {{ {inline} }}")).unwrap().a
+            toml::from_str::<Wrap>(&format!("a = {{ {inline} }}"))
+                .unwrap()
+                .a
         };
 
         assert!(validate_action(&mk(r##"op = "click", target = "#btn""##)).is_ok());
@@ -1737,7 +2037,10 @@ mod tests {
         assert!(validate_action(&mk(r##"op = "pointer-click", x = 5.0, y = 5.0"##)).is_ok());
         assert!(validate_action(&mk(r##"op = "pointer_click""##)).is_err());
 
-        assert!(validate_action(&mk(r##"op = "drag", target = "#a", to = "#b", steps = 10"##)).is_ok());
+        assert!(validate_action(&mk(
+            r##"op = "drag", target = "#a", to = "#b", steps = 10"##
+        ))
+        .is_ok());
         assert!(validate_action(&mk(r##"op = "type", target = "#in", text = "hi""##)).is_ok());
         assert!(validate_action(&mk(r##"op = "fill", target = "#in", value = "hi""##)).is_ok());
         assert!(validate_action(&mk(r##"op = "set", target = "#in", value = "42""##)).is_ok());
@@ -1747,7 +2050,10 @@ mod tests {
         assert!(validate_action(&mk(r##"op = "resize", width = 800, height = 600"##)).is_ok());
         assert!(validate_action(&mk(r##"op = "resize", width = 800"##)).is_err());
         assert!(validate_action(&mk(r##"op = "wait_ms", ms = 50"##)).is_ok());
-        assert!(validate_action(&mk(r##"op = "wait_for", target = "#ready", timeout_ms = 1000"##)).is_ok());
+        assert!(validate_action(&mk(
+            r##"op = "wait_for", target = "#ready", timeout_ms = 1000"##
+        ))
+        .is_ok());
         assert!(validate_action(&mk(r##"op = "wait_for""##)).is_err());
         assert!(validate_action(&mk(r##"op = "assert", predicate = "exists('#ok')""##)).is_ok());
         assert!(validate_action(&mk(r##"op = "assert", predicate = "bad_pred""##)).is_err());

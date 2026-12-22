@@ -60,7 +60,10 @@ pub fn handle_jsonrpc(req: &Value) -> Option<Value> {
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             Ok(call_tool(name, &args))
         }
         _ => Err((-32601, format!("method not found: {method}"))),
@@ -68,7 +71,9 @@ pub fn handle_jsonrpc(req: &Value) -> Option<Value> {
 
     Some(match result {
         Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
-        Err((code, msg)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": msg } }),
+        Err((code, msg)) => {
+            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": msg } })
+        }
     })
 }
 
@@ -111,7 +116,10 @@ fn tool_init(args: &Value) -> Result<Value> {
         name: args.get("name").and_then(Value::as_str).map(String::from),
         app_id: args.get("id").and_then(Value::as_str).map(String::from),
         force: args.get("force").and_then(Value::as_bool).unwrap_or(false),
-        no_sync: args.get("no_sync").and_then(Value::as_bool).unwrap_or(false),
+        no_sync: args
+            .get("no_sync")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -120,7 +128,12 @@ fn tool_add(args: &Value) -> Result<Value> {
     let specs: Vec<String> = args
         .get("packages")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
         .unwrap_or_default();
     let (added, report) = deps::add_deps_to_manifest(&dir, &specs)?;
     Ok(json!({ "ok": true, "added": added, "sync": report }))
@@ -142,22 +155,45 @@ fn tool_check(args: &Value) -> Result<Value> {
     let cfg = TranspileConfig::from_manifest(&dir, &m);
     let diagnostics = transpiler::check_app_scripts(&dir, &cfg)?;
     let reach = crate::core::pack_graph::collect_reachable_files_with_warnings(&dir, &m)?;
-    Ok(json!({ "ok": diagnostics.is_empty(), "manifest": m, "diagnostics": diagnostics, "warnings": reach.warnings }))
+    Ok(
+        json!({ "ok": diagnostics.is_empty(), "manifest": m, "diagnostics": diagnostics, "warnings": reach.warnings }),
+    )
 }
 
 fn tool_verify(args: &Value) -> Result<Value> {
     let verdict = verify::run_verify(VerifyOptions {
         app_dir: dir_arg(args),
-        profile: args.get("profile").and_then(Value::as_str).map(String::from),
-        static_only: args.get("static_only").and_then(Value::as_bool).unwrap_or(false),
+        profile: args
+            .get("profile")
+            .and_then(Value::as_str)
+            .map(String::from),
+        static_only: args
+            .get("static_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         fuzz_steps: args.get("fuzz").and_then(Value::as_u64).map(|n| n as usize),
         fuzz_seed: args.get("seed").and_then(Value::as_u64),
-        screenshot: args.get("screenshot").and_then(Value::as_str).map(String::from),
-        initial_screenshot: args.get("initial_screenshot").and_then(Value::as_str).map(String::from),
-        baseline: args.get("baseline").and_then(Value::as_str).map(PathBuf::from),
+        screenshot: args
+            .get("screenshot")
+            .and_then(Value::as_str)
+            .map(String::from),
+        initial_screenshot: args
+            .get("initial_screenshot")
+            .and_then(Value::as_str)
+            .map(String::from),
+        baseline: args
+            .get("baseline")
+            .and_then(Value::as_str)
+            .map(PathBuf::from),
         max_diff_pct: args.get("max_diff_pct").and_then(Value::as_f64),
-        diff_out: args.get("diff_out").and_then(Value::as_str).map(PathBuf::from),
-        verdict_out: args.get("verdict").and_then(Value::as_str).map(PathBuf::from),
+        diff_out: args
+            .get("diff_out")
+            .and_then(Value::as_str)
+            .map(PathBuf::from),
+        verdict_out: args
+            .get("verdict")
+            .and_then(Value::as_str)
+            .map(PathBuf::from),
         wait_ms: args.get("wait_ms").and_then(Value::as_u64),
         fresh_storage: args.get("fresh_storage").and_then(Value::as_bool),
         viewports: args
@@ -176,7 +212,10 @@ fn tool_verify(args: &Value) -> Result<Value> {
 
 fn tool_eval(args: &Value) -> Result<Value> {
     let dir = dir_arg(args);
-    let headless = args.get("headless").and_then(Value::as_bool).unwrap_or(true);
+    let headless = args
+        .get("headless")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let m = AppManifest::load_from_dir(&dir)?;
     let _ = crate::core::plugin_host::run_precompile_plugins(&dir, &m, "auto")?;
     let _p = PermissionPolicy::from_config(&dir, &m.permissions)?;
@@ -196,20 +235,34 @@ fn tool_eval(args: &Value) -> Result<Value> {
 
 fn tool_inspect(args: &Value) -> Value {
     let dir = dir_arg(args);
-    let include_img = args.get("include_image").and_then(Value::as_bool).unwrap_or(false);
+    let include_img = args
+        .get("include_image")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let screenshot = args
         .get("screenshot")
         .and_then(Value::as_str)
         .map(String::from)
         .or_else(|| {
             if include_img {
-                Some(std::env::temp_dir().join(format!("potto-mcp-{}.png", uuid::Uuid::new_v4().simple())).to_string_lossy().into_owned())
+                Some(
+                    std::env::temp_dir()
+                        .join(format!("potto-mcp-{}.png", uuid::Uuid::new_v4().simple()))
+                        .to_string_lossy()
+                        .into_owned(),
+                )
             } else {
                 None
             }
         });
 
-    let res = client::ensure_session_and_send(&dir, true, SessionCommand::Inspect { screenshot: screenshot.clone() });
+    let res = client::ensure_session_and_send(
+        &dir,
+        true,
+        SessionCommand::Inspect {
+            screenshot: screenshot.clone(),
+        },
+    );
     match res {
         Ok((rep, _)) if rep.ok => {
             let mut content = vec![json!({
@@ -220,7 +273,8 @@ fn tool_inspect(args: &Value) -> Value {
                 if let Some(p) = screenshot {
                     if let Ok(bytes) = std::fs::read(&p) {
                         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-                        content.push(json!({ "type": "image", "data": b64, "mimeType": "image/png" }));
+                        content
+                            .push(json!({ "type": "image", "data": b64, "mimeType": "image/png" }));
                     }
                 }
             }
@@ -244,12 +298,25 @@ fn tool_act(args: &Value) -> Result<Value> {
 fn tool_patch(args: &Value) -> Result<Value> {
     apply_patch(PatchRequest {
         app_dir: dir_arg(args),
-        file: args.get("file").and_then(Value::as_str).unwrap_or("").into(),
+        file: args
+            .get("file")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .into(),
         target: args.get("target").and_then(Value::as_str).map(String::from),
-        replace: args.get("replace").and_then(Value::as_str).map(String::from),
-        content: args.get("content").and_then(Value::as_str).map(String::from),
+        replace: args
+            .get("replace")
+            .and_then(Value::as_str)
+            .map(String::from),
+        content: args
+            .get("content")
+            .and_then(Value::as_str)
+            .map(String::from),
         atomic: args.get("atomic").and_then(Value::as_bool).unwrap_or(true),
-        inspect: args.get("inspect").and_then(Value::as_bool).unwrap_or(false),
+        inspect: args
+            .get("inspect")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -260,7 +327,9 @@ fn tool_rollback(args: &Value) -> Result<Value> {
         Some(id) => id.to_string(),
         None => {
             let list = store.list()?;
-            if list.len() < 2 { anyhow::bail!("no previous snapshot available"); }
+            if list.len() < 2 {
+                anyhow::bail!("no previous snapshot available");
+            }
             list[list.len() - 2].id.clone()
         }
     };
@@ -272,7 +341,11 @@ fn tool_rollback(args: &Value) -> Result<Value> {
 fn tool_events(args: &Value) -> Result<Value> {
     let dir = dir_arg(args);
     if let Some(evt) = args.get("push") {
-        let (rep, _) = client::ensure_session_and_send(&dir, true, SessionCommand::PushEvent { event: evt.clone() })?;
+        let (rep, _) = client::ensure_session_and_send(
+            &dir,
+            true,
+            SessionCommand::PushEvent { event: evt.clone() },
+        )?;
         return Ok(rep.data);
     }
     let wait_ms = args.get("wait_ms").and_then(Value::as_u64).unwrap_or(0);
@@ -282,30 +355,60 @@ fn tool_events(args: &Value) -> Result<Value> {
 
 fn tool_pack(args: &Value) -> Result<Value> {
     let dir = dir_arg(args);
-    if args.get("verified").and_then(Value::as_bool).unwrap_or(false) {
+    if args
+        .get("verified")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
         let canon = dir.canonicalize().unwrap_or_else(|_| dir.clone());
         verify::assert_verified_for_pack(&canon)?;
     }
-    let target = args.get("target").and_then(Value::as_str).unwrap_or("macos").to_string();
-    let out_dir = args.get("out").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(|| dir.join("dist"));
+    let target = args
+        .get("target")
+        .and_then(Value::as_str)
+        .unwrap_or("macos")
+        .to_string();
+    let out_dir = args
+        .get("out")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.join("dist"));
     run_pack(PackOptions {
         app_dir: dir,
         target,
         out_dir,
-        runtime_bin: args.get("runtime").and_then(Value::as_str).map(PathBuf::from),
+        runtime_bin: args
+            .get("runtime")
+            .and_then(Value::as_str)
+            .map(PathBuf::from),
         sign_identity: args.get("sign").and_then(Value::as_str).map(String::from),
         dmg: args.get("dmg").and_then(Value::as_bool).unwrap_or(false),
-        notarize_profile: args.get("notarize").and_then(Value::as_str).map(String::from),
-        installer: args.get("installer").and_then(Value::as_bool).unwrap_or(false),
-        download_runtime: args.get("download_runtime").and_then(Value::as_bool).unwrap_or(false),
+        notarize_profile: args
+            .get("notarize")
+            .and_then(Value::as_str)
+            .map(String::from),
+        installer: args
+            .get("installer")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        download_runtime: args
+            .get("download_runtime")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
 fn tool_migrate(args: &Value) -> Result<Value> {
     let src_dir = dir_arg(args);
     let out_dir = args.get("out").and_then(Value::as_str).map(PathBuf::from);
-    let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
-    let no_sync = args.get("no_sync").and_then(Value::as_bool).unwrap_or(false);
+    let dry_run = args
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let no_sync = args
+        .get("no_sync")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     run_migrate(MigrateOptions {
         src_dir,
         out_dir,
@@ -315,10 +418,7 @@ fn tool_migrate(args: &Value) -> Result<Value> {
 }
 
 fn tool_plugin(args: &Value) -> Result<Value> {
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("list");
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
     let mut cli_args = vec![action.to_string()];
     if let Some(q) = args.get("query").and_then(Value::as_str) {
         if !q.is_empty() {
@@ -376,7 +476,9 @@ mod tests {
 
     #[test]
     fn mcp_initialize_and_list_tools() {
-        let init = handle_jsonrpc(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})).unwrap();
+        let init =
+            handle_jsonrpc(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}))
+                .unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "potto");
 
         let list = handle_jsonrpc(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();

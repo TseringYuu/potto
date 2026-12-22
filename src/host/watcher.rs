@@ -61,7 +61,12 @@ fn collect(root: &Path, dir: &Path, out: &mut Vec<String>) {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let rel = path.strip_prefix(root).unwrap_or(&path);
-            out.push(format!("{}:{}:{}", rel.to_string_lossy(), meta.len(), mtime));
+            out.push(format!(
+                "{}:{}:{}",
+                rel.to_string_lossy(),
+                meta.len(),
+                mtime
+            ));
         }
     }
 }

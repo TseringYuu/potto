@@ -79,7 +79,9 @@ pub fn app_origin_for_id(app_id: &str) -> String {
 
 #[cfg(feature = "dev-cli")]
 pub fn socket_path_for_dir(app_dir: &Path) -> PathBuf {
-    let canon = app_dir.canonicalize().unwrap_or_else(|_| app_dir.to_path_buf());
+    let canon = app_dir
+        .canonicalize()
+        .unwrap_or_else(|_| app_dir.to_path_buf());
     let mut hasher = Sha256::new();
     hasher.update(canon.to_string_lossy().as_bytes());
     let hash = hex::encode(hasher.finalize());

@@ -96,7 +96,8 @@ pub fn run_init(opts: InitOptions) -> Result<Value> {
         match deps::ensure_synced(dir, &manifest, false) {
             Ok((_, rep)) => sync_report = serde_json::to_value(rep)?,
             Err(e) => {
-                sync_report = json!({ "synced": false, "warning": format!("offline sync deferred: {e}") });
+                sync_report =
+                    json!({ "synced": false, "warning": format!("offline sync deferred: {e}") });
             }
         }
     }
@@ -646,7 +647,10 @@ mod tests {
 
     #[test]
     fn scaffolds_minimal_and_ts_and_react_without_network() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         for (tmpl, expected_file) in [
             (InitTemplate::Minimal, "app.js"),
             (InitTemplate::Ts, "src/main.ts"),
@@ -669,7 +673,10 @@ mod tests {
             assert!(dir.join("potto.verify.toml").is_file());
             // Manifest must validate cleanly immediately
             let manifest = AppManifest::load_from_dir(&dir).unwrap();
-            assert_eq!(manifest.window_background_rgba(), Some((0x0b, 0x0d, 0x12, 0xff)));
+            assert_eq!(
+                manifest.window_background_rgba(),
+                Some((0x0b, 0x0d, 0x12, 0xff))
+            );
 
             // Refuses overwrite without --force
             assert!(run_init(InitOptions {

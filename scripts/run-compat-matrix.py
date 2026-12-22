@@ -457,9 +457,10 @@ height = 500
                 "error": ver_err or json.dumps((ver_json or {}).get("blockers", []))[:300],
             }
 
-        # 3. pack macos & web
+        # 3. pack native desktop (macos or windows) & web
+        desktop_target = "windows" if platform.system() == "Windows" else "macos"
         rc_mac, mac_ms, mac_json, mac_err = run_json(
-            [str(potto_bin), "pack", str(tmp), "--target", "macos", "--runtime", str(runtime_bin), "--verified", "--json"]
+            [str(potto_bin), "pack", str(tmp), "--target", desktop_target, "--runtime", str(runtime_bin), "--verified", "--json"]
         )
         rc_web, web_ms, web_json, web_err = run_json(
             [str(potto_bin), "pack", str(tmp), "--target", "web", "--verified", "--json"]
@@ -497,14 +498,15 @@ def render_markdown(results: list, potto_ver: str) -> str:
     passed = sum(1 for r in results if r["status"] == "PASS")
     today = datetime.date.today().isoformat()
     arch = f"{platform.system()} {platform.machine()}"
+    desktop_label = "Windows `.exe`" if platform.system() == "Windows" else "macOS `.app`"
     lines = [
         "# Open-Source Compatibility Matrix",
         "",
-        f"> Measured live on `{arch}` with `potto {potto_ver}` ({today}) — **Zero Node.js**, real headless WebView execution (`potto verify`), declarative `[[contract]]` assertions, and `--verified` macOS `.app` + static Web packaging.",
+        f"> Measured live on `{arch}` with `potto {potto_ver}` ({today}) — **Zero Node.js**, real headless WebView execution (`potto verify`), declarative `[[contract]]` assertions, and `--verified` {desktop_label} + static Web packaging.",
         f">",
         f"> Result: **{passed}/{len(results)} packages passed** end-to-end. Re-run anytime via `python3 scripts/run-compat-matrix.py --write-doc`.",
         "",
-        "| Package | Version | Category | Status | Mirrored Modules | `.potto/pkg` | `verify` | macOS `.app` | Web Output |",
+        f"| Package | Version | Category | Status | Mirrored Modules | `.potto/pkg` | `verify` | {desktop_label} | Web Output |",
         "| :--- | :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for r in results:
@@ -528,7 +530,7 @@ def render_markdown(results: list, potto_ver: str) -> str:
         "## Known Non-Goals",
         "",
         "- Native Node.js C++ addons (`node-gyp`, `sharp`, `better-sqlite3`, `node-pty`) cannot run inside WebView JS engines; use built-in `potto:sys` (`db`, `fs`, `exec`, `net`) instead.",
-        "- Build-time CSS compilers are intentionally excluded from `potto` core; use native CSS for new apps, or opt into the standalone `potto-tailwind` companion when migrating an existing Tailwind app.",
+        "- Build-time CSS compilers are intentionally excluded from `potto` core; use native CSS for new apps, or attach an optional external `[plugins]` precompiler (see `examples/plugins/potto-plugin-tailwind` for a reference demo) when migrating an existing Tailwind app.",
         "",
     ])
     return "\n".join(lines)
@@ -536,8 +538,9 @@ def render_markdown(results: list, potto_ver: str) -> str:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--potto", default="./target/release/potto")
-    parser.add_argument("--runtime", default="./target/release/potto-runtime")
+    default_ext = ".exe" if platform.system() == "Windows" else ""
+    parser.add_argument("--potto", default=f"./target/release/potto{default_ext}")
+    parser.add_argument("--runtime", default=f"./target/release/potto-runtime{default_ext}")
     parser.add_argument("--write-doc", action="store_true")
     parser.add_argument("--json-out", default="")
     args = parser.parse_args()

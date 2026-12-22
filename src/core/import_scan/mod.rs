@@ -168,7 +168,9 @@ fn scan_single_file(root: &Path, path: &Path, scan: &mut AppImportScan) {
                 let css_dir = path.parent().unwrap_or(root);
                 for (_, _, raw_ref) in extract_css_asset_spans(&css) {
                     let clean_ref = raw_ref.split(['?', '#']).next().unwrap_or(&raw_ref);
-                    if is_bare_specifier(clean_ref) && clean_ref.to_ascii_lowercase().ends_with(".css") {
+                    if is_bare_specifier(clean_ref)
+                        && clean_ref.to_ascii_lowercase().ends_with(".css")
+                    {
                         // In CSS, `@import url(fonts/clear-sans.css)` and `@import "darcula.css"`
                         // are valid relative file paths without `./` — skip if they exist on disk.
                         if css_dir.join(clean_ref).is_file() || root.join(clean_ref).is_file() {
@@ -231,11 +233,16 @@ pub fn scan_script(source: &str, source_type: SourceType, scan: &mut AppImportSc
                                 ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
                                     any_runtime = true;
                                     entry.needs_full = true;
-                                    ns_local_to_spec.insert(ns.local.name.to_string(), spec.to_string());
+                                    ns_local_to_spec
+                                        .insert(ns.local.name.to_string(), spec.to_string());
                                 }
                             }
                         }
-                        if !any_runtime && entry.named.is_empty() && !entry.needs_full && !entry.is_css {
+                        if !any_runtime
+                            && entry.named.is_empty()
+                            && !entry.needs_full
+                            && !entry.is_css
+                        {
                             scan.imports.remove(spec);
                         }
                     }
@@ -455,7 +462,10 @@ async function celebrate() {
         let mut scan = AppImportScan::default();
         scan_script(code, SourceType::tsx(), &mut scan);
         assert!(!scan.imports.contains_key("echarts"));
-        assert_eq!(scan.imports["antd"].named, BTreeSet::from(["Button".into()]));
+        assert_eq!(
+            scan.imports["antd"].named,
+            BTreeSet::from(["Button".into()])
+        );
         assert!(!scan.imports["antd"].needs_full);
         assert!(scan.imports["antd/dist/reset.css"].is_css);
         assert!(scan.imports["echarts/core"].needs_full);

@@ -4,10 +4,17 @@ use serde_json::{json, Value};
 use std::sync::{Arc, RwLock};
 use tokio::process::Command;
 
-pub async fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &Value) -> SysResult {
+pub async fn handle(
+    state: &Arc<RwLock<SharedAppState>>,
+    method: &str,
+    params: &Value,
+) -> SysResult {
     match method {
         "notify.send" => handle_send(state, params).await,
-        _ => Err(("UNKNOWN_METHOD", format!("unknown notify method '{method}'"))),
+        _ => Err((
+            "UNKNOWN_METHOD",
+            format!("unknown notify method '{method}'"),
+        )),
     }
 }
 
@@ -64,7 +71,16 @@ Start-Sleep -Milliseconds 300
 $n.Dispose()"#;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let out = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps, &title, &body])
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                ps,
+                &title,
+                &body,
+            ])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .await

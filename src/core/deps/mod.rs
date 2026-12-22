@@ -180,7 +180,10 @@ pub fn ensure_synced(
 }
 
 /// Adds `pkg[@ver]` entries to `app.toml [deps]` and runs `ensure_synced`.
-pub fn add_deps_to_manifest(app_dir: &Path, specs: &[String]) -> Result<(Vec<(String, String)>, SyncReport)> {
+pub fn add_deps_to_manifest(
+    app_dir: &Path,
+    specs: &[String],
+) -> Result<(Vec<(String, String)>, SyncReport)> {
     if specs.is_empty() {
         bail!("potto add requires at least one package spec (e.g. three@0.172.0 or preact)");
     }

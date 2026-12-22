@@ -4,22 +4,23 @@ Official site: https://potto.aiware.store/
 Canonical llms.txt: https://potto.aiware.store/llms.txt
 Repository: https://github.com/TseringYuu/potto
 License: MIT
-Current version: 0.7.0
-Targets: macOS (`.app`), Windows (`.exe`), Static Web (CSR/SPA)
+Current version: 0.8.0
+Targets: macOS (`.app`, `.dmg`), Windows (`.exe`, portable `.zip`, NSIS installer), Static Web (CSR/SPA)
 
 ## What potto is
 
 `potto` is a minimal, zero-Node, 100% content-agnostic application builder and runtime for macOS, Windows, and Static Web. Like Electron and Tauri, it turns standard web code (HTML, CSS, JS, TS, JSX, TSX) into native desktop applications and static web bundles — without `Node.js`, without `node_modules`, without user-side Rust toolchains, and without injecting any CSS or DOM into `<body>`.
 
-It ships **only two core native binaries** (zero official compiler plugins; `potto-runtime` stays `1.3 MB`):
+It ships **only two core native binaries** (zero official compiler plugins; `potto-runtime` stays ~`1.3 MB`):
 - `potto` (~4.8 MB): developer & AI-agent CLI + 14-tool MCP server (`init`, `add`, `sync`, `check`, `verify`, `eval`, `inspect`, `act`, `patch`, `rollback`, `events`, `pack`, `migrate`, `plugin`, `serve`, `dev`, `stop`, `mcp`).
 - `potto-runtime` (~1.3 MB): ultra-lean standalone runtime stub embedded into packaged macOS `.app` and Windows `.exe` bundles.
 - External Plugin Hook Protocol (`potto plugin <list|install|remove|run>`, declared in `app.toml [plugins]`): lets users, communities, or AI agents plug in any external precompiler binary speaking `--plugin-manifest` / `--plugin-run` JSON without bloating `potto` core. Potto does **not** maintain official plugins; see `examples/plugins/potto-plugin-tailwind` for a standalone reference demo.
 
 ### Scope & intentional non-goals
 
-- Supported targets: macOS (`.app`, arm64 & x64), Windows (`.exe`, x64), Static Web (CSR/SPA).
+- Supported targets: macOS (`.app` / `.dmg`, arm64 & x64), Windows (`.exe` / `.zip` / NSIS installer, x64), Static Web (CSR/SPA).
 - Built-in web standards: HTML, native CSS, JS/TS/JSX/TSX, modern ESM libraries.
+- Per-app WebView origin isolation: `potto://<sanitized-app-id>/` on macOS and `https://potto.<sanitized-app-id>.localhost/` on Windows (WebView2).
 - `potto migrate` is an **AI migration assistant scaffold** (plus optional external plugins).
 - Intentional non-goals: Mobile (iOS/Android), SSR / Node backend frameworks (Next.js/Nuxt server routes), Node.js C++ native addons (`sharp`, `better-sqlite3`, `node-pty`), and officially maintaining legacy bundler/SFC/Tailwind compilers inside `potto` core.
 
@@ -42,8 +43,9 @@ irm https://raw.githubusercontent.com/TseringYuu/potto/main/install.ps1 | iex
 ```
 
 Installer options:
-- macOS/Unix `install.sh`: `--version v0.4.0`, `--dir <bin_dir>`, `--from-source`, `--skills-only`, `--no-skills`.
-- Windows `install.ps1`: `-Version v0.4.0`, `-InstallDir <bin_dir>`, `-FromSource`, `-SkillsOnly`, `-NoSkills`.
+- macOS/Unix `install.sh`: `--version v0.8.0`, `--dir <bin_dir>`, `--from-source`, `--skills-only`, `--no-skills`.
+- Windows `install.ps1`: `-Version v0.8.0`, `-InstallDir <bin_dir>`, `-FromSource`, `-SkillsOnly`, `-NoSkills`.
+- Both installers verify `SHA256SUMS.txt` when published on GitHub Releases.
 - On macOS, `install.sh` also caches the Windows runtime stub (when published on GitHub Releases) at `~/Library/Caches/potto/runtimes/potto-runtime-windows-x64.exe` to enable macOS -> Windows `.exe` cross-packing.
 
 ### 2. Build from source (Offline / Pre-release, requires Rust stable)
@@ -60,7 +62,7 @@ Manual Cargo build equivalent:
 
 ```bash
 cargo build --release --bin potto
-cargo build --release --no-default-features --bin potto-runtime                         # macOS
+cargo build --release --no-default-features --bin potto-runtime                            # macOS
 # cargo build --release --no-default-features --features sqlite-bundled --bin potto-runtime  # Windows/Linux
 ```
 
@@ -123,24 +125,28 @@ Always prefer `--json` for structured machine-readable output.
    ```bash
    potto check my-app --json
    ```
-4. Contract-first headless verification (`potto verify`, recommended one-shot check):
+4. Contract-first headless verification (`potto verify`, recommended one-shot hermetic check):
    ```bash
    potto verify my-app --screenshot screenshots/verify.png --wait-ms 300 --json
+   potto verify my-app --initial-screenshot screenshots/init.png --screenshot screenshots/after.png --json
+   potto verify my-app --viewport 1280x800,375x812 --profile strict --json
    potto verify my-app --baseline screenshots/base.png --max-diff-pct 1.0 --diff-out screenshots/diff.png --json
-   potto verify my-app --fuzz 12 --seed 42 --json            # deterministic seeded interactive explorer
+   potto verify my-app --fuzz 12 --seed 42 --json            # deterministic seeded interactive explorer (crashes + 404s)
    potto verify my-app --profile migrated --json             # zero-false-positive profile for migrated apps
-   potto verify my-app --static-only --json                  # <10 ms static AST/CSP/permission/deps check
+   potto verify my-app --static-only --json                  # <10 ms static AST/spec/import/asset/CSP/permission/deps proof
    ```
-   Writes a source-hash-bound receipt at `.potto/verdict.json` (including runtime `perf` metrics and optional `visual_diff`; never packaged into `.app`/`.exe`/Web) and flags `regression: true` with a `potto rollback` hint if a previously passing verdict regresses.
+   By default `--fresh-storage` isolates WebView storage, SQLite, `$DATA`, and relative `./data` writes so consecutive runs never leak state (pass `--keep-storage` to opt out). Writes a source-hash-bound receipt at `.potto/verdict.json` (with `perf`, per-viewport `viewports`, and optional `visual_diff`; never packaged into `.app`/`.exe`/Web) and flags `regression: true` with a `potto rollback` hint if a previously passing verdict regresses.
 5. Granular headless launch, inspect, and interaction (when debugging or driving custom flows):
    ```bash
    potto eval my-app --headless --json
    potto inspect my-app --screenshot screenshots/verify.png --json
    potto act --dir my-app click "#submit-btn" --json
+   potto act --dir my-app click "#canvas" --pointer --json
+   potto act --dir my-app drag "#node-a" "#canvas" --steps 10 --json
    potto act --dir my-app type "#name-input" "Potto" --json
    potto act --dir my-app key "Enter" --json
    potto act --dir my-app key "ArrowRight" --hold-ms 250 --json
-   potto act --dir my-app scroll "#list" 0 400 --json
+   potto act --dir my-app scroll 0 400 "#list" --json
    potto act --dir my-app resize 1440 900 --json
    potto act --dir my-app mock-dialog /tmp/sample.json --json
    potto act --dir my-app eval-js "document.title" --json
@@ -151,10 +157,10 @@ Always prefer `--json` for structured machine-readable output.
    ```
 7. Package for macOS, Windows, and/or Static Web (`--verified` is optional; plain `potto pack` never blocks):
    ```bash
-   potto pack my-app --target macos -o dist --json
    potto pack my-app --target macos -o dist --verified --json
-   potto pack my-app --target windows -o dist --json
-   potto pack my-app --target web -o dist --json
+   potto pack my-app --target macos -o dist --dmg --sign "Developer ID Application: ..." --notarize "AC_PROFILE" --json
+   potto pack my-app --target windows -o dist --verified --installer --json
+   potto pack my-app --target web -o dist --verified --json
    potto serve dist/my-app-web --port 4173
    ```
 8. Clean up the background headless daemon when done:
@@ -167,15 +173,15 @@ Always prefer `--json` for structured machine-readable output.
 ## Contract-First Verification (`potto verify` & `potto.verify.toml`)
 
 `potto verify` runs 4 deterministic layers (all isolated in `dev-cli`; zero bytes added to `potto-runtime`):
-1. **Static proofs (`oxc`)**: `syntax.oxc`, `csp.no_dynamic_eval` (third-party `.potto/pkg/` is always Advisory), `permissions.undeclared_api` (`potto.*` / `potto:sys` vs `app.toml [permissions]`), and `deps.unlocked_import`.
-2. **Overlay-aware runtime invariants**: checks uncaught runtime exceptions, missing local assets, empty root, viewport overflow, canvas non-blank probe, and interactive overlaps — automatically ignoring intentional stacking overlays (`position: fixed/sticky`, elevated `z-index`, `<dialog>`, `[role="dialog|menu|tooltip"]`, `[popover]`, `[data-potto-overlay]`).
-3. **Declarative behavioral contracts (`[[contract]]`) + seeded `--fuzz N`**: evaluates `requires → actions → ensures` (including `prev_number('#sel') + delta` postconditions) inside the live headless WebView without brittle external browser scripts.
-4. **Source-bound verdict (`.potto/verdict.json`)**: binds `source_sha256` so optional `potto pack --verified` rejects stale or failing builds.
+1. **Layer 0–1 Static proofs (`oxc` + spec validation)**: `syntax.oxc`, `spec.invalid_contract` (validates viewports, ignore_rects, duplicate contracts, predicates, and action ops even in `--static-only`), `static.missing_local_import`, `static.missing_html_asset`, `csp.no_dynamic_eval` (third-party `.potto/pkg/` is always Advisory), `permissions.undeclared_api` (including static literal `exec`/`net` policy checks), and `deps.unlocked_import`.
+2. **Layer 2 Full-DOM & media runtime invariants**: audits up to 4,000 nodes / depth 32 (decoupled from the compact 160-node DOM tree) checking uncaught runtime exceptions & rejections, protocol-level 4xx/5xx requests (`runtime.missing_local_resource`), `runtime.stylesheet_failed`, `ui.font_load_failed`, `ui.broken_image` (`naturalWidth == 0`, opt-out `data-potto-ignore-image`), `ui.placeholder_leak` (`NaN` / `[object Object]` / `undefined` outside code/editors, opt-out `data-potto-ignore-text`), `ui.empty_root`, automatic solid-color `ui.blank_screenshot` guard, `ui.blank_canvas`, `ui.viewport_overflow_x`, `ui.no_text_truncation`, and overlay-aware `ui.no_overlap` (ignoring intentional overlays, `pointer-events: none`, and `aria-hidden="true"`).
+3. **Layer 3 Declarative behavioral contracts (`[[contract]]`) + DPR-agnostic visual diff + seeded `--fuzz N`**: evaluates `requires → actions → ensures` with automatic async settle-polling (`requires` up to 300ms, `ensures`/`assert` up to `ensure_timeout_ms`, default 500ms), DPR-agnostic `mask_selectors` / `ignore_rects` visual diffing, and seeded fuzz exploration catching both crashes (`fuzz.runtime_exception`) and hidden 404s (`fuzz.missing_resource`).
+4. **Layer 4 Source-bound verdict (`.potto/verdict.json`)**: binds `source_sha256` (auto-refreshed after in-app screenshots/diffs) so optional `potto pack --verified` rejects stale or failing builds.
 
 Profiles (never break working or migrated apps):
-- `migrated` (auto-set by `potto migrate`): blocks only on syntax errors, fatal uncaught exceptions, missing local assets, empty root, and explicit `[[contract]]` failures; legacy `console.error`, dynamic eval, and layout warnings stay non-blocking Advisories.
-- `standard` (default for new apps): adds blockers for user-code dynamic eval, undeclared `potto:sys` calls, unlocked bare imports, and non-overlay interactive overlap; `console.error` and third-party vendor eval stay Advisories.
-- `strict`: elevates `console.error`, viewport overflow, text truncation, and zero-size elements to blockers unless explicitly exempted via `[[allow]]`.
+- `migrated` (auto-set by `potto migrate`): blocks only on syntax errors, fatal uncaught exceptions (plus blank-screen TypeErrors), missing local assets/stylesheets, empty root, and explicit `[[contract]]` failures; legacy `console.error`, dynamic eval, and layout warnings stay non-blocking Advisories.
+- `standard` (default for new apps): adds blockers for user-code dynamic eval, undeclared `potto:sys` calls, missing local imports/HTML assets, broken images, placeholder leaks, blank screenshots, unlocked bare imports, and non-overlay interactive overlap.
+- `strict`: elevates `console.error`, viewport horizontal overflow, blank canvas, text truncation, failed fonts, and zero-size elements to blockers unless explicitly exempted via `[[allow]]`.
 
 Optional `potto.verify.toml` example (never bundled into `.app`/`.exe`/Web):
 
@@ -183,6 +189,9 @@ Optional `potto.verify.toml` example (never bundled into `.app`/`.exe`/Web):
 [verify]
 profile = "standard"              # "migrated" | "standard" | "strict"
 viewports = ["1280x800"]          # optional; defaults to app.toml [window] size
+mask_selectors = [".live-clock"]  # DPR-agnostic dynamic region masks for --baseline diff
+# ignore_rects = ["0,0,120,32"]   # optional fixed pixel masks
+# ensure_timeout_ms = 500         # optional async settle timeout for ensures/assert
 # max_dom_nodes = 3000            # optional hard DOM node budget
 # max_load_ms = 1500              # optional initial load-time budget
 # baseline = "screenshots/base.png"
@@ -190,24 +199,27 @@ viewports = ["1280x800"]          # optional; defaults to app.toml [window] size
 
 [[allow]]
 rule = "ui.no_overlap"
-selector = ".floating-toolbar"
+selector = "*floating-toolbar*"   # supports exact, substring, and glob patterns
 reason = "Intentional floating canvas toolbar"
 
 [[contract]]
 name = "formula_updates_total"
-requires = ["exists('#cell-E3')", "number('#total') > 0"]
+screenshot = "screenshots/after_formula.png"
+requires = ["clickable('#cell-E3')", "number('#total') > 0"]
 actions = [
   { op = "click", target = "#cell-E3" },
   { op = "set", target = "#formula-input", value = "800" },
-  { op = "key", value = "Enter" },
+  { op = "key", key = "Enter" },
+  { op = "assert", predicate = "value('#formula-input') == '800'" },
 ]
 ensures = [
   "number('#total') == prev_number('#total') + 105",
-  "runtime_errors == 0",
+  "no_console_errors",
+  "no_failed_requests",
 ]
 ```
 
-Supported contract predicates: `exists('<sel>')`, `visible('<sel>')`, `text('<sel>') contains|==|!= '<str>'`, `value('<sel>') ==|!= '<str>'`, `number('<sel>') ==|!=|>|>=|<|<= <n>`, `number('<sel>') <op> prev_number('<sel>') [+/- <delta>]`, `count('<sel>') <op> <n>`, `no_overlap('<selA>', '<selB>')`, `canvas_non_blank('<sel>')`, `runtime_errors == 0`, `console_errors == 0`, `no_overflow`, `js(<expr>)`.
+Supported contract predicates: `exists('<sel>')`, `!exists('<sel>')`, `visible('<sel>')` / `!visible('<sel>')` (ancestor-aware), `clickable('<sel>')` (occlusion-aware), `has_class('<sel>', '<cls>')` / `!has_class(...)`, `img_loaded('<sel>')`, `moved('<sel>')`, `text('<sel>') contains|==|!= '<str>'|prev_text(...)`, `value('<sel>') ==|!= '<str>'`, `attr('<sel>', '<name>') ==|!=|contains ...|prev_attr(...)`, `style('<sel>', '<prop>') ==|!=|contains ...|prev_style(...)`, `number('<sel>') <op> <n>|prev_number(...) [+/- <delta>]`, `count('<sel>') <op> <n>|prev_count(...) [+/- <delta>]` (Shadow-DOM deep), `no_overlap('<selA>', '<selB>')`, `canvas_non_blank('<sel>')`, `runtime_errors == 0`, `no_console_errors`, `no_failed_requests`, `no_overflow`, `js(<expr>)`.
 
 For interactive human preview with automatic file-change hot-reload:
 
@@ -227,7 +239,7 @@ id = "dev.example.notes"          # reverse-DNS app identifier (no path separato
 name = "Quick Notes"
 version = "0.1.0"
 entry = "index.html"              # or "main.ts" / "app.tsx" (potto synthesizes a minimal shell)
-icon = "icon.png"                 # optional: auto-converted to .icns (macOS) & favicon (Web)
+icon = "icon.png"                 # optional: auto-converted to .icns (macOS), .ico (Windows), & favicon (Web)
 
 [window]
 width = 1280
@@ -239,16 +251,10 @@ titlebar = "native"               # "native" | "overlay"
 background = "#0b0d12"            # optional: native first-frame backdrop (zero white flash on dark themes)
 
 [build]
-jsx_import_source = "react"       # optional: auto-detected from [plugins]
-# Optional external/community precompile plugins (`potto plugin install ./path/to/plugin --save`)
-# Potto ships no official plugins; see `examples/plugins/potto-plugin-tailwind` for a reference demo.
-# my_plugin = { version = "^0.1", order = 50 }
-
-[deps] ("react" | "preact")
+jsx_import_source = "react"       # optional: auto-detected from [deps] ("react" | "preact")
 # registry = "https://esm.sh"     # optional custom ESM registry
 # raw_dirs = ["resources"]        # optional: serve & pack verbatim (skip OXC transpile & browser ESM scan)
 # include = ["levels"]            # optional: extra files/dirs/globs to include in reachability-graph packing
-# [plugins]                         # optional: external user/community precompile plugins (--plugin-manifest / --plugin-run)
 
 [plugins]
 # Optional external/community precompile plugins (`potto plugin install ./path/to/plugin --save`)
@@ -261,9 +267,10 @@ react-dom = "19.0.0"
 echarts = "5.6.0"
 
 [permissions]
-fs_read = ["./data", "$DROPPED", "$DIALOG"]
-fs_write = ["./data", "$DIALOG"]
-db = true
+app_data = true                   # grants OS-standard persistent app data dir ($DATA) for fs & SQLite
+fs_read = ["$DATA", "$DROPPED", "$DIALOG"]
+fs_write = ["$DATA", "$DIALOG"]
+db = true                         # SQLite WAL database stored in $DATA/state.db
 exec = []                         # bare binary names only; shell interpreters are unconditionally blocked
 net = []                          # exact hostnames or "*.example.com"
 clipboard = "write"               # "none" | "read" | "write" | "readwrite"
@@ -274,7 +281,8 @@ profile = "standard"              # optional: "migrated" | "standard" | "strict"
 ```
 
 Permission tokens:
-- Relative paths (e.g. `./data`) resolve strictly inside the app's data/workspace root with canonicalized symlink checks.
+- `$DATA` (`app_data = true`): OS-standard persistent app data directory (isolated automatically during `potto verify --fresh-storage`; maps to `localStorage` on Static Web).
+- Relative paths (e.g. `./data`): resolve strictly inside the app workspace root with canonicalized symlink checks (redirected to an ephemeral sandbox during `potto verify --fresh-storage`).
 - Scoped home subpaths (`~/.my-app`) and explicit `$HOME` roots are supported (bare `~` is rejected).
 - `$DIALOG` grants access to paths explicitly chosen by the user via `dialog.openFile` / `openDir` (directory-tree read + write) / `saveFile` (or headless `act mock-dialog`).
 - `$DROPPED` grants read access to paths dropped onto the window via `drop.onFileDrop` / `drop.onDragEvent`.
@@ -291,19 +299,9 @@ Permission tokens:
 
 ---
 
-## Zero-Node Open-Source Ecosystem (`[plugins]
-# Optional external/community precompile plugins (`potto plugin install ./path/to/plugin --save`)
-# Potto ships no official plugins; see `examples/plugins/potto-plugin-tailwind` for a reference demo.
-# my_plugin = { version = "^0.1", order = 50 }
+## Zero-Node Open-Source Ecosystem (`[deps]`)
 
-[deps]`)
-
-- Use standard npm packages (`react`, `preact`, `vue`, `antd`, `echarts`, `recharts`, `three`, `katex`, `highlight.js`, `marked`, `lucide-react`, `zustand`, `zod`, `date-fns`, `@tanstack/react-table`, `d3`, `immer`, `clsx`, `xlsx`, etc.) by declaring them in `[plugins]
-# Optional external/community precompile plugins (`potto plugin install ./path/to/plugin --save`)
-# Potto ships no official plugins; see `examples/plugins/potto-plugin-tailwind` for a reference demo.
-# my_plugin = { version = "^0.1", order = 50 }
-
-[deps]` or running `potto add`. See `docs/compatibility.md` for the live-measured 16/16 compatibility matrix.
+- Use standard npm packages (`react`, `preact`, `vue`, `antd`, `echarts`, `recharts`, `three`, `katex`, `highlight.js`, `marked`, `lucide-react`, `zustand`, `zod`, `date-fns`, `@tanstack/react-table`, `d3`, `immer`, `clsx`, `xlsx`, `leaflet`, `mermaid`, `@codemirror/*`, etc.) by declaring them in `[deps]` or running `potto add`. See `docs/compatibility.md` for the live-measured 16/16 compatibility matrix.
 - Downloaded ESM modules are cached globally across projects (`~/Library/Caches/potto/pkg` on macOS, `%LOCALAPPDATA%\potto\pkg` on Windows; override via `POTTO_CACHE_DIR`, disable via `POTTO_NO_CACHE=1`, customize registries via `POTTO_REGISTRY` / `POTTO_FALLBACK_REGISTRY`).
 - Embedded `oxc` parses JS/JSX/TS/TSX ASTs to mirror only actually imported subpaths and dynamic `import()` targets, prunes pure and star barrels locally, bridges dynamic CJS named exports, mirrors CSS `.woff2` fonts offline, and records SHA-256 hashes in `potto.lock`.
 - CSS imports (`import "./style.css"` or `import "katex/dist/katex.min.css"`) work natively in both desktop runtime and `potto pack --target web`.
@@ -315,20 +313,27 @@ Permission tokens:
 Import from `"potto:sys"` in JS/TS/TSX. All methods return Promises.
 
 ```ts
-import { env, fs, db, exec, dialog, clipboard, net, win, drop, events } from "potto:sys";
+import {
+  env, app, fs, db, exec, dialog, clipboard, net, win, menu, tray, shortcut, notify, drop, events,
+} from "potto:sys";
 // env === "desktop" (macOS / Windows) | "web" (static browser export)
 ```
 
 | Module | Desktop (`env === "desktop"`, gated by `[permissions]`) | Static Web (`env === "web"`) |
 | :--- | :--- | :--- |
 | `env` | `"desktop"` | `"web"` |
-| `fs` | `readText(p)`, `readBytes(p)`, `writeText(p, s)`, `writeBytes(p, b64)`, `list(p?)` (incl. `mtime_ms`), `glob(pat)`, `stat(p)` (incl. `mtime_ms`), `exists(p)`, `homeDir()`, `rename(a, b)`, `mkdir(p)`, `trash(p)` (OS Trash), `remove(p)`, `url(p)` | `localStorage` virtual FS + picked/dropped `File` handles |
-| `db` | `exec(sql, params?)`, `query(sql, params?)`, `queryOne(sql, params?)`, `queryExternal(path, sql, params?)` (SQLite WAL mode) | Rejects with `UNSUPPORTED_IN_WEB` (guard with `env === "web"`) |
+| `app` | `paths()` (`{ appData, home }`), `checkUpdate(manifestUrl)` (SemVer check against allowlisted JSON `{ version, notes?, url? }`) | `paths()` returns virtual paths; `checkUpdate` uses `fetch` |
+| `fs` | `readText(p)`, `readBytes(p)`, `writeText(p, s)`, `writeBytes(p, b64)`, `list(p?)` (incl. `mtime_ms`), `glob(pat)`, `stat(p)` (incl. `mtime_ms`), `exists(p)`, `dataDir()` (`$DATA`), `homeDir()`, `rename(a, b)`, `mkdir(p)`, `trash(p)` (OS Trash), `remove(p)`, `url(p)` | `localStorage` virtual FS (`$DATA/...`) + picked/dropped `File` handles |
+| `db` | `exec(sql, params?)`, `query(sql, params?)`, `queryOne(sql, params?)`, `queryExternal(path, sql, params?)` (persistent SQLite WAL connection) | Rejects with `UNSUPPORTED_IN_WEB` (guard with `env === "desktop"`) |
 | `dialog` | `openFile({ multiple?, filters?, title? })` (`{ path, paths }`), `openDir(opts?)`, `saveFile(opts?)` (grants `$DIALOG`; testable via `act mock-dialog`) | `<input type="file">` (incl. `multiple`) / Blob download |
 | `clipboard` | `readText()`, `writeText(text)` | `navigator.clipboard` |
 | `exec` | `run(prog, args?, opts?)`, `which(prog)`, `spawn(prog, args?, opts?)`, `write(id, data)`, `closeStdin(id)`, `kill(id)`, `onOutput(cb)`, `onExit(cb)` (allowlisted bare names only, shells blocked, enriched GUI PATH, reaped on exit) | Rejects with `UNSUPPORTED_IN_WEB` |
-| `net` | `fetch(url, opts?)` (allowlisted hosts, SSRF redirect check, 8 MB streamed cap) | `window.fetch` |
-| `win` | `setTitle(title)`, `resize(w, h)`, `setZoom(scale)`, `isFullscreen()`, `onFullscreenChanged(cb)`, `setCloseGuard(bool)`, `onCloseRequested(cb)`, `startDragging()`, `toggleMaximize()`, `close()` (auto drag on `[data-potto-drag-region]` / `[data-tauri-drag-region]` / `-webkit-app-region: drag`) | `document.title` / `fullscreenElement` / CSS zoom |
+| `net` | `fetch(url, opts?)` (allowlisted hosts, SSRF redirect check, 8 MB cap), `fetchStream(url, opts?)` (true chunked SSE `AsyncIterable<string>` handle with `.abort()`/`.onChunk`/`.onDone`/`.onError`, zero CORS) | `window.fetch` / `ReadableStream` SSE |
+| `win` | `label`, `open({ label, title?, url?, width?, height?, resizable?, titlebar? })`, `list()`, `focus(label?)`, `emit(target, event, payload)`, `onMessage(cb)`, `setTitle(title, label?)`, `resize(w, h, label?)`, `setZoom(scale, label?)`, `isFullscreen(label?)`, `onFullscreenChanged(cb)`, `setCloseGuard(bool, label?)`, `onCloseRequested(cb)`, `startDragging()`, `toggleMaximize()`, `close(label?)` (auto drag on `[data-potto-drag-region]` / `[data-tauri-drag-region]` / `-webkit-app-region: drag`) | `document.title` / `fullscreenElement` / CSS zoom / `BroadcastChannel` |
+| `menu` | `set(menus)`, `onClick(cb)` (native application menu bar) | Graceful no-op |
+| `tray` | `set({ title?, tooltip?, icon?, items? })`, `remove()`, `onClick(cb)` (native system tray / status bar) | Graceful no-op |
+| `shortcut` | `register(accel)`, `unregister(accel)`, `list()`, `onTrigger(cb)` (native global hotkeys, e.g. `"CmdOrCtrl+Shift+P"`) | Graceful no-op |
+| `notify` | `send({ title, body?, subtitle? })` (native OS desktop notification) | Web Notification API / no-op |
 | `drop` | `onFileDrop((paths, pos) => ...)` and `onDragEvent((ev) => ...)` (`enter`/`over`/`drop`/`leave`; grants `$DROPPED`) | Browser drag-and-drop `DataTransfer` |
 | `events` | `emit(action, payload?)`, `on((evt) => ...)` | In-page event bus |
 
@@ -337,14 +342,17 @@ import { env, fs, db, exec, dialog, clipboard, net, win, drop, events } from "po
 ## Packaging & Web Preview
 
 ```bash
-# macOS standalone .app (~1.25 MB potto-runtime + app.pak + .png->.icns + ad-hoc codesign)
-potto pack <dir> --target macos -o dist --json
+# macOS standalone .app (~1.3 MB potto-runtime + app.pak + .png->.icns + ad-hoc codesign)
+potto pack <dir> --target macos -o dist --verified --json
 
-# Windows single-file .exe (PE overlay; auto-discovers cached potto-runtime-windows-x64.exe)
-potto pack <dir> --target windows -o dist --json
+# macOS distribution DMG + Apple Developer ID codesign + notarization
+potto pack <dir> --target macos -o dist --dmg --sign "Developer ID Application: ..." --notarize "AC_PROFILE" --json
+
+# Windows single-file .exe (+ optional portable .zip & NSIS per-user installer via --installer)
+potto pack <dir> --target windows -o dist --verified --installer --json
 
 # Static Web SPA (transpiled JS, materialized CSS shims, embedded web_bridge.js, offline __pkg__)
-potto pack <dir> --target web -o dist --json
+potto pack <dir> --target web -o dist --verified --json
 
 # Zero-Node HTTP/1.1 static preview server with SPA fallback and symlink containment
 potto serve dist/<name>-web --port 4173
@@ -368,15 +376,11 @@ potto migrate ./my-vite-app --out ./my-potto-app --json
 ```
 
 Automatically handled:
-- Converts `package.json` dependencies into `app.toml [plugins]
-# Optional external/community precompile plugins (`potto plugin install ./path/to/plugin --save`)
-# Potto ships no official plugins; see `examples/plugins/potto-plugin-tailwind` for a reference demo.
-# my_plugin = { version = "^0.1", order = 50 }
-
-[deps]` (skipping build-only tools like `vite`, `typescript`, `eslint`, `@types/*`, `@tauri-apps/*`, `src-tauri/`, `target/`, `__tests__/`).
+- Detects monorepo frontend packages automatically (e.g. `packages/web`, `apps/desktop`, `frontend`) when root lacks a web app entry.
+- Converts `package.json` dependencies into `app.toml [deps]` (skipping build-only tools like `vite`, `typescript`, `eslint`, `@types/*`, `@tauri-apps/*`, `src-tauri/`, `target/`, `__tests__/`).
 - If `src-tauri/tauri.conf.json` exists, imports window dimensions/titlebar (`overlay`/`native`), `icon.png`, and `src-tauri/resources/` (setting `[build] raw_dirs = ["resources"]`).
 - Rewrites `tsconfig` / `vite.config` `@/*` path aliases to relative imports.
-- Converts `.env` `VITE_*` variables and `import.meta.env` references.
+- Converts `.env` `VITE_*` / `NEXT_PUBLIC_*` variables and `import.meta.env` references.
 - Rewrites `.json` imports and static asset imports; copies `public/` assets cleanly.
 - Emits structured `todos[]` (plus `user_decision_required` when Tailwind CSS is detected so the agent asks the user whether to refactor CSS or attach an optional external `[plugins]` precompiler), and writes `[verify] profile = "migrated"` into `app.toml` so verification never falsely blocks legacy code.
 
@@ -391,32 +395,23 @@ Every CLI subcommand supports `-h` / `--help` and `--json`.
 | CLI Command | MCP Tool | Purpose |
 | :--- | :--- | :--- |
 | `potto init [dir] [--template minimal\|ts\|react] [--name <t>]` | `potto_init` | Scaffold a zero-Node app with native CSS, `potto.verify.toml`, and `.potto/potto-sys.d.ts` |
-| `potto add [--dir <d>] <pkg[@ver]...>` | `potto_add` | Add npm ESM package(s) to `[plugins]
-# Optional external/community precompile plugins (`potto plugin install ./path/to/plugin --save`)
-# Potto ships no official plugins; see `examples/plugins/potto-plugin-tailwind` for a reference demo.
-# my_plugin = { version = "^0.1", order = 50 }
-
-[deps]` and mirror offline to `.potto/pkg/` + `potto.lock` |
-| `potto sync [dir] [--force]` | `potto_sync` | Sync `[plugins]
-# Optional external/community precompile plugins (`potto plugin install ./path/to/plugin --save`)
-# Potto ships no official plugins; see `examples/plugins/potto-plugin-tailwind` for a reference demo.
-# my_plugin = { version = "^0.1", order = 50 }
-
-[deps]` with AST on-demand tree-shaking and cross-project offline cache |
+| `potto add [--dir <d>] <pkg[@ver]...>` | `potto_add` | Add npm ESM package(s) to `[deps]` and mirror offline to `.potto/pkg/` + `potto.lock` |
+| `potto sync [dir] [--force]` | `potto_sync` | Sync `[deps]` with AST on-demand tree-shaking and cross-project offline cache |
 | `potto check [dir]` | `potto_check` | Validate `app.toml` schema, permissions, and JS/JSX/TS/TSX syntax |
-| `potto verify [dir] [--profile <p>] [--static-only] [--fuzz <n>] [--screenshot <png>] [--baseline <png>] [--max-diff-pct <f>] [--diff-out <png>]` | `potto_verify` | Contract-first static + headless runtime verification, perf probes, visual diff, `[[contract]]`, and `.potto/verdict.json` |
+| `potto verify [dir] [--profile <p>] [--static-only] [--viewport <WxH>] [--fuzz <n>] [--seed <s>] [--initial-screenshot <png>] [--screenshot <png>] [--baseline <png>] [--max-diff-pct <f>] [--diff-out <png>] [--wait-ms <n>] [--fresh-storage\|--keep-storage]` | `potto_verify` | Contract-first static + headless runtime verification, media/blank-screen guards, perf probes, DPR-agnostic visual diff, `[[contract]]`, and `.potto/verdict.json` |
 | `potto eval [dir] [--headless\|--visible]` | `potto_eval` | Snapshot + launch or hot-reload persistent WebView session |
 | `potto inspect [dir] [--screenshot <png>]` | `potto_inspect` | Shadow-piercing DOM/ARIA/geometry audit + native GPU PNG screenshot |
-| `potto act [--dir <d>] <op> ...` | `potto_act` | `click`, `type`, `key [--hold-ms]`, `scroll`, `resize`, `mock-dialog`, `eval-js` |
+| `potto act [--dir <d>] <op> ...` | `potto_act` | `click [--pointer]`, `drag`, `type`, `set`, `key [--hold-ms]`, `scroll`, `resize`, `mock-dialog`, `eval-js` |
 | `potto patch [dir] --file <rel> --target <t> --replace <r> [--atomic] [--inspect]` | `potto_patch` | Atomic file edit with eval/inspect and auto-rollback on error |
 | `potto rollback [dir] [snapshot_id]` | `potto_rollback` | Restore a previous snapshot and hot-reload |
 | `potto events [dir] [--wait-ms <n>\|--push <json>]` | `potto_events` | Drain GUI -> Agent events or push Agent -> GUI events |
-| `potto pack [dir] --target <macos\|windows\|web> [-o <dir>] [--runtime <bin>] [--sign <id>] [--verified]` | `potto_pack` | Zero-compiler bundle to macOS `.app`, Windows `.exe`, or static Web (optional `--verified` verdict gate) |
-| `potto migrate [src] [--out <dst>] [--dry-run]` | `potto_migrate` | Migrate a Node.js + Vite + React/Preact/Vue app to zero-Node `potto` |
+| `potto pack [dir] --target <macos\|windows\|web> [-o <dir>] [--runtime <bin>] [--sign <id>] [--notarize <profile>] [--dmg] [--installer] [--verified]` | `potto_pack` | Zero-compiler bundle to macOS `.app`/`.dmg`, Windows `.exe`/`.zip`/NSIS installer, or static Web (optional `--verified` verdict gate) |
+| `potto migrate [src] [--out <dst>] [--dry-run] [--no-sync]` | `potto_migrate` | Migrate a Node.js + Vite + React/Preact/Vue app to zero-Node `potto` |
+| `potto plugin <list\|install\|remove\|run> [args]` | `potto_plugin` | Manage optional external precompile plugins (`--plugin-manifest` / `--plugin-run`) |
 | `potto serve [dir] [--port 4173]` | — | Zero-Node static Web preview server with SPA fallback |
 | `potto dev [dir]` | — | Visible native window with automatic file-change hot-reload |
 | `potto stop [dir]` | — | Stop the background headless session daemon |
-| `potto mcp` | — | JSON-RPC 2.0 MCP server over stdio |
+| `potto mcp` | — | JSON-RPC 2.0 MCP server over stdio (14 tools) |
 
 ---
 
@@ -427,7 +422,7 @@ Every CLI subcommand supports `-h` / `--help` and `--json`.
 - `docs/architecture.md`: Layered architecture, dual-binary split, and headless loop sequence diagram.
 - `skills/potto/SKILL.md`: Primary Agent Skill for building, verifying, and packaging `potto` apps.
 - `skills/potto-migrate/SKILL.md`: Agent Skill for migrating Node.js + Vite + React projects.
-- `examples/minimal/`, `examples/ts-starter/`, `examples/data-studio/`: Runnable sample apps.
+- `examples/minimal/`, `examples/ts-starter/`, `examples/data-studio/`, `examples/plugins/potto-plugin-tailwind/`: Runnable sample apps & reference plugin.
 - `SECURITY.md`: Capability sandbox model and vulnerability reporting.
 - `CHANGELOG.md`: Version history.
 - `CONTRIBUTING.md`: Design invariants and development workflow.

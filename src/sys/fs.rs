@@ -34,7 +34,8 @@ pub fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &Value)
             if meta.len() as usize > MAX_INLINE_BYTES {
                 return Err((
                     "TOO_LARGE",
-                    "file exceeds 8MB inline IPC limit; use fs.url() for zero-copy streaming".into(),
+                    "file exceeds 8MB inline IPC limit; use fs.url() for zero-copy streaming"
+                        .into(),
                 ));
             }
             let bytes = fs::read(&canon).map_err(|e| ("IO_ERROR", e.to_string()))?;
@@ -200,7 +201,10 @@ pub fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &Value)
                 .check_fs_write(Path::new(path))
                 .map_err(|e| ("PERMISSION_DENIED", e.to_string()))?;
             if !target.exists() {
-                return Err(("NOT_FOUND", format!("path does not exist: {}", target.display())));
+                return Err((
+                    "NOT_FOUND",
+                    format!("path does not exist: {}", target.display()),
+                ));
             }
             let trashed = move_to_os_trash(&target).map_err(|e| ("IO_ERROR", e))?;
             Ok(json!({ "ok": true, "trashed": trashed, "path": target.to_string_lossy() }))
@@ -224,7 +228,10 @@ pub fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &Value)
                 .policy
                 .check_fs_read(Path::new(path))
                 .map_err(|e| ("PERMISSION_DENIED", e.to_string()))?;
-            Ok(Value::String(encode_scoped_fs_url(&guard.session_token, &canon)))
+            Ok(Value::String(encode_scoped_fs_url(
+                &guard.session_token,
+                &canon,
+            )))
         }
         _ => Err(("UNKNOWN_METHOD", format!("unknown fs method '{method}'"))),
     }

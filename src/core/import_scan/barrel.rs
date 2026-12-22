@@ -74,8 +74,9 @@ pub fn analyze_and_prune_barrel(source: &str, wanted: &BTreeSet<String>) -> Barr
         if is_preload_stub && preload_count > 0 {
             if let Some(target) = star_target {
                 let tq = serde_json::to_string(&target).unwrap_or_else(|_| format!("\"{target}\""));
-                let mut stripped =
-                    format!("/* potto stripped {preload_count} preload hint(s) */\nexport * from {tq};\n");
+                let mut stripped = format!(
+                    "/* potto stripped {preload_count} preload hint(s) */\nexport * from {tq};\n"
+                );
                 if has_default_reexport {
                     stripped.push_str(&format!("export {{ default }} from {tq};\n"));
                 }
@@ -230,19 +231,24 @@ pub fn analyze_and_prune_barrel(source: &str, wanted: &BTreeSet<String>) -> Barr
                 if emitted_locals.insert(local.clone()) {
                     match origin {
                         LocalOrigin::Named { src, imported } => {
-                            let src_q = serde_json::to_string(src).unwrap_or_else(|_| format!("\"{src}\""));
+                            let src_q =
+                                serde_json::to_string(src).unwrap_or_else(|_| format!("\"{src}\""));
                             if imported == local {
                                 out.push_str(&format!("import {{ {local} }} from {src_q};\n"));
                             } else {
-                                out.push_str(&format!("import {{ {imported} as {local} }} from {src_q};\n"));
+                                out.push_str(&format!(
+                                    "import {{ {imported} as {local} }} from {src_q};\n"
+                                ));
                             }
                         }
                         LocalOrigin::Default { src } => {
-                            let src_q = serde_json::to_string(src).unwrap_or_else(|_| format!("\"{src}\""));
+                            let src_q =
+                                serde_json::to_string(src).unwrap_or_else(|_| format!("\"{src}\""));
                             out.push_str(&format!("import {local} from {src_q};\n"));
                         }
                         LocalOrigin::Namespace { src } => {
-                            let src_q = serde_json::to_string(src).unwrap_or_else(|_| format!("\"{src}\""));
+                            let src_q =
+                                serde_json::to_string(src).unwrap_or_else(|_| format!("\"{src}\""));
                             out.push_str(&format!("import * as {local} from {src_q};\n"));
                         }
                     }
@@ -357,13 +363,19 @@ fn is_mirrorable_css_url(raw: &str) -> bool {
 }
 
 fn is_redundant_legacy_font(css: &str, pos: usize, raw: &str) -> bool {
-    let base = raw.split(['?', '#']).next().unwrap_or(raw).to_ascii_lowercase();
+    let base = raw
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(raw)
+        .to_ascii_lowercase();
     if !(base.ends_with(".woff") || base.ends_with(".ttf") || base.ends_with(".eot")) {
         return false;
     }
     let block_start = css[..pos].rfind('{').unwrap_or(0);
     let block_end = css[pos..].find('}').map(|r| pos + r).unwrap_or(css.len());
-    css[block_start..block_end].to_ascii_lowercase().contains(".woff2")
+    css[block_start..block_end]
+        .to_ascii_lowercase()
+        .contains(".woff2")
 }
 
 fn export_star_stem(raw_src: &str) -> Option<String> {
@@ -420,7 +432,10 @@ export { o as BarChart, t as LineChart, e as PieChart, m as MapChart };
         let stub = "/* esm.sh - echarts@5.6.0/charts */\nimport \"/echarts@5.6.0/es2022/lib/export/charts.mjs\";\nexport * from \"/echarts@5.6.0/es2022/charts.mjs\";\n";
         let wanted = BTreeSet::from(["BarChart".into()]);
         match analyze_and_prune_barrel(stub, &wanted) {
-            BarrelAction::StripPreloadsAndPassthrough { target, stripped_js } => {
+            BarrelAction::StripPreloadsAndPassthrough {
+                target,
+                stripped_js,
+            } => {
                 assert_eq!(target, "/echarts@5.6.0/es2022/charts.mjs");
                 assert!(!stripped_js.contains("lib/export/charts.mjs"));
                 assert!(stripped_js.contains("export * from \"/echarts@5.6.0/es2022/charts.mjs\";"));

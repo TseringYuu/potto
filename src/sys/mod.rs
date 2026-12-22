@@ -100,7 +100,9 @@ async fn execute_async(
                 "appDir": guard.app_dir.to_string_lossy(),
             }))
         }
-        "app.checkUpdate" => net::handle(state, proxy, window_label, "net.checkUpdate", params).await,
+        "app.checkUpdate" => {
+            net::handle(state, proxy, window_label, "net.checkUpdate", params).await
+        }
         "win.open" => {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let _ = proxy.send_event(HostEvent::OpenWindow {
@@ -165,11 +167,13 @@ async fn execute_async(
             let width = params
                 .get("width")
                 .and_then(Value::as_u64)
-                .ok_or(("INVALID_PARAMS", "missing numeric width".into()))? as u32;
+                .ok_or(("INVALID_PARAMS", "missing numeric width".into()))?
+                as u32;
             let height = params
                 .get("height")
                 .and_then(Value::as_u64)
-                .ok_or(("INVALID_PARAMS", "missing numeric height".into()))? as u32;
+                .ok_or(("INVALID_PARAMS", "missing numeric height".into()))?
+                as u32;
             let _ = proxy.send_event(HostEvent::Resize {
                 label: target_label,
                 width,
@@ -200,15 +204,21 @@ async fn execute_async(
             Ok(json!({ "ok": true, "enabled": enabled }))
         }
         "win.startDragging" => {
-            let _ = proxy.send_event(HostEvent::StartDragging { label: target_label });
+            let _ = proxy.send_event(HostEvent::StartDragging {
+                label: target_label,
+            });
             Ok(json!({ "ok": true }))
         }
         "win.toggleMaximize" => {
-            let _ = proxy.send_event(HostEvent::ToggleMaximize { label: target_label });
+            let _ = proxy.send_event(HostEvent::ToggleMaximize {
+                label: target_label,
+            });
             Ok(json!({ "ok": true }))
         }
         "win.close" => {
-            let _ = proxy.send_event(HostEvent::CloseWindow { label: target_label });
+            let _ = proxy.send_event(HostEvent::CloseWindow {
+                label: target_label,
+            });
             Ok(json!({ "ok": true }))
         }
         "win.isFullscreen" => {
@@ -240,10 +250,17 @@ async fn execute_async(
             Ok(json!({ "ok": applied, "applied": applied }))
         }
         "tray.set" => {
-            let title = params.get("title").and_then(Value::as_str).map(String::from);
-            let tooltip = params.get("tooltip").and_then(Value::as_str).map(String::from);
+            let title = params
+                .get("title")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let tooltip = params
+                .get("tooltip")
+                .and_then(Value::as_str)
+                .map(String::from);
             let items = params.get("items").and_then(Value::as_array).cloned();
-            let icon_bytes = load_tray_icon_bytes(state, params.get("icon").and_then(Value::as_str));
+            let icon_bytes =
+                load_tray_icon_bytes(state, params.get("icon").and_then(Value::as_str));
             let (tx, rx) = tokio::sync::oneshot::channel();
             let _ = proxy.send_event(HostEvent::SetTray {
                 title,
@@ -306,18 +323,27 @@ async fn execute_async(
                 .unwrap_or_default();
             Ok(json!(list))
         }
-        _ => Err(("UNKNOWN_METHOD", format!("unknown potto:sys method '{method}'"))),
+        _ => Err((
+            "UNKNOWN_METHOD",
+            format!("unknown potto:sys method '{method}'"),
+        )),
     }
 }
 
-fn load_tray_icon_bytes(state: &Arc<RwLock<SharedAppState>>, icon_rel: Option<&str>) -> Option<Vec<u8>> {
+fn load_tray_icon_bytes(
+    state: &Arc<RwLock<SharedAppState>>,
+    icon_rel: Option<&str>,
+) -> Option<Vec<u8>> {
     let rel = icon_rel?.trim();
     if rel.is_empty() {
         return None;
     }
     let clean = rel.trim_start_matches("./").trim_start_matches('/');
     let p = Path::new(clean);
-    if p.is_absolute() || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+    if p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return None;
     }
     let guard = state.read().ok()?;

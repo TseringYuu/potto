@@ -33,7 +33,9 @@ pub fn capture_png(webview: &WebView, tx: oneshot::Sender<Result<Vec<u8>, String
         }
         let image = unsafe { &*image_ptr };
         let Some(tiff) = image.TIFFRepresentation() else {
-            let _ = tx.send(Err("failed to obtain TIFFRepresentation from NSImage".into()));
+            let _ = tx.send(Err(
+                "failed to obtain TIFFRepresentation from NSImage".into()
+            ));
             return;
         };
         let Some(rep) = NSBitmapImageRep::imageRepWithData(&tiff) else {
@@ -41,9 +43,8 @@ pub fn capture_png(webview: &WebView, tx: oneshot::Sender<Result<Vec<u8>, String
             return;
         };
         let props = NSDictionary::new();
-        let png_data = unsafe {
-            rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props)
-        };
+        let png_data =
+            unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) };
         match png_data {
             Some(data) => {
                 let _ = tx.send(Ok(data.to_vec()));

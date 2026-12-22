@@ -19,9 +19,9 @@ use crate::sys::dispatch_sys_rpc;
 use crate::sys::events::EventBus;
 use anyhow::anyhow;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
 #[cfg(feature = "dev-cli")]
 use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap};
 #[cfg(feature = "dev-cli")]
 use std::path::Path;
 use std::path::PathBuf;
@@ -32,19 +32,21 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+use tao::event_loop::{
+    ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget,
+};
 use tao::window::{Window, WindowBuilder, WindowId};
 #[cfg(feature = "dev-cli")]
 use tokio::sync::oneshot;
 use uuid::Uuid;
-use wry::{WebView, WebViewBuilder};
 #[cfg(target_os = "windows")]
 use wry::WebViewBuilderExtWindows;
+use wry::{WebView, WebViewBuilder};
 
-#[cfg(all(target_os = "macos", feature = "dev-cli"))]
-use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 #[cfg(target_os = "macos")]
 use tao::platform::macos::WindowBuilderExtMacOS;
+#[cfg(all(target_os = "macos", feature = "dev-cli"))]
+use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 
 const MAX_WINDOWS: usize = 12;
 
@@ -308,7 +310,12 @@ fn open_child_window<T: 'static>(
         .get("label")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        })
         .map(String::from)
         .unwrap_or_else(|| format!("win_{}", &Uuid::new_v4().simple().to_string()[..8]));
     if label == "main" {
@@ -344,11 +351,30 @@ fn open_child_window<T: 'static>(
         .get("title")
         .and_then(Value::as_str)
         .unwrap_or(&manifest.name);
-    let width = options.get("width").and_then(Value::as_u64).unwrap_or(820).clamp(160, 4096) as u32;
-    let height = options.get("height").and_then(Value::as_u64).unwrap_or(580).clamp(160, 4096) as u32;
-    let min_width = options.get("minWidth").and_then(Value::as_u64).unwrap_or(240).min(width as u64) as u32;
-    let min_height = options.get("minHeight").and_then(Value::as_u64).unwrap_or(180).min(height as u64) as u32;
-    let resizable = options.get("resizable").and_then(Value::as_bool).unwrap_or(true);
+    let width = options
+        .get("width")
+        .and_then(Value::as_u64)
+        .unwrap_or(820)
+        .clamp(160, 4096) as u32;
+    let height = options
+        .get("height")
+        .and_then(Value::as_u64)
+        .unwrap_or(580)
+        .clamp(160, 4096) as u32;
+    let min_width = options
+        .get("minWidth")
+        .and_then(Value::as_u64)
+        .unwrap_or(240)
+        .min(width as u64) as u32;
+    let min_height = options
+        .get("minHeight")
+        .and_then(Value::as_u64)
+        .unwrap_or(180)
+        .min(height as u64) as u32;
+    let resizable = options
+        .get("resizable")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let titlebar = match options.get("titlebar").and_then(Value::as_str) {
         Some("overlay") => TitlebarStyle::Overlay,
         Some("native") => TitlebarStyle::Native,
@@ -369,7 +395,8 @@ fn open_child_window<T: 'static>(
         incognito,
         initial_url: &full_url,
     };
-    let (win, wv) = build_window_and_webview(target, proxy, shared, &spec).map_err(|e| e.to_string())?;
+    let (win, wv) =
+        build_window_and_webview(target, proxy, shared, &spec).map_err(|e| e.to_string())?;
     #[cfg(feature = "dev-cli")]
     if headless {
         platform::apply_headless_window_style(&wv);
@@ -410,7 +437,11 @@ fn handle_common_host_event<T: 'static>(
             }
             None
         }
-        HostEvent::Resize { label, width, height } => {
+        HostEvent::Resize {
+            label,
+            width,
+            height,
+        } => {
             if let Some(slot) = wm.slots.get(&label) {
                 slot.window.set_inner_size(LogicalSize::new(width, height));
             }
@@ -1308,7 +1339,10 @@ fn update_shared(
 fn finish_inspect(item: PendingInspect) {
     let mut report = item.report.unwrap_or_else(|| json!({}));
     if let Some(obj) = report.as_object_mut() {
-        obj.insert("duration_ms".into(), json!(item.started.elapsed().as_millis()));
+        obj.insert(
+            "duration_ms".into(),
+            json!(item.started.elapsed().as_millis()),
+        );
         if let Some(path) = item.screenshot_path {
             if let Some(err) = item.png_error {
                 obj.insert("screenshot_error".into(), json!(err));
@@ -1342,7 +1376,8 @@ fn reload_webview_clean(
     can_location_reload: bool,
 ) -> Result<(), wry::Error> {
     if can_location_reload {
-        let origin_json = serde_json::to_string(&format!("{origin}/")).unwrap_or_else(|_| "\"/\"".into());
+        let origin_json =
+            serde_json::to_string(&format!("{origin}/")).unwrap_or_else(|_| "\"/\"".into());
         let script = format!(
             "(() => {{ try {{ if (location.origin === {orig}) {{ location.reload(); }} else {{ location.replace({url}); }} }} catch (_) {{ location.replace({url}); }} }})();",
             orig = serde_json::to_string(origin).unwrap_or_else(|_| "\"\"".into()),
@@ -1370,7 +1405,8 @@ fn build_eval_js_script(id_json: &str, code: &str) -> Result<String, String> {
         let prefix = "async () => {\n";
         let check_wrap = format!("{prefix}{trimmed}\n}};");
         let allocator = oxc_allocator::Allocator::default();
-        let parsed = oxc_parser::Parser::new(&allocator, &check_wrap, oxc_span::SourceType::mjs()).parse();
+        let parsed =
+            oxc_parser::Parser::new(&allocator, &check_wrap, oxc_span::SourceType::mjs()).parse();
         if parsed.panicked || !parsed.errors.is_empty() {
             let msg = parsed
                 .errors
@@ -1382,7 +1418,9 @@ fn build_eval_js_script(id_json: &str, code: &str) -> Result<String, String> {
         let mut rewritten = trimmed.to_string();
         if let Some(Statement::ExpressionStatement(wrap_stmt)) = parsed.program.body.first() {
             if let Expression::ArrowFunctionExpression(arrow) = &wrap_stmt.expression {
-                if let Some(Statement::ExpressionStatement(last_expr_stmt)) = arrow.body.statements.last() {
+                if let Some(Statement::ExpressionStatement(last_expr_stmt)) =
+                    arrow.body.statements.last()
+                {
                     let prefix_len = prefix.len();
                     let stmt_s = (last_expr_stmt.span.start as usize).saturating_sub(prefix_len);
                     let stmt_e = (last_expr_stmt.span.end as usize).saturating_sub(prefix_len);
@@ -1391,7 +1429,8 @@ fn build_eval_js_script(id_json: &str, code: &str) -> Result<String, String> {
                     let expr_e = (expr_span.end as usize).saturating_sub(prefix_len);
                     if stmt_s <= expr_s && expr_e <= stmt_e && stmt_e <= rewritten.len() {
                         let expr_src = rewritten[expr_s..expr_e].to_string();
-                        rewritten.replace_range(stmt_s..stmt_e, &format!("return (\n{expr_src}\n);"));
+                        rewritten
+                            .replace_range(stmt_s..stmt_e, &format!("return (\n{expr_src}\n);"));
                     }
                 }
             }
@@ -1435,7 +1474,10 @@ mod eval_js_tests {
         assert!(s.contains("return (\na + b\n);"), "got: {s}");
         let explicit = build_eval_js_script("\"id2\"", "const a = 2; return a * 4;").unwrap();
         assert!(explicit.contains("return a * 4;"), "got: {explicit}");
-        assert!(!explicit.contains("return (\nreturn"), "must not double-wrap return: {explicit}");
+        assert!(
+            !explicit.contains("return (\nreturn"),
+            "must not double-wrap return: {explicit}"
+        );
         let err = build_eval_js_script("\"id3\"", "const broken = (() => {").unwrap_err();
         assert!(err.contains("eval-js syntax error"), "got: {err}");
     }

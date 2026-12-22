@@ -98,10 +98,19 @@ pub fn run_static_audit(
 
     // Also inspect entry HTML for missing local `<script src>` / `<link href>` assets & inline scripts
     if !manifest.is_js_entry() {
-        let entry_rel = manifest.entry.trim_start_matches("./").trim_start_matches('/');
+        let entry_rel = manifest
+            .entry
+            .trim_start_matches("./")
+            .trim_start_matches('/');
         let entry_path = app_dir.join(entry_rel);
         if let Ok(html) = fs::read_to_string(&entry_path) {
-            audit_html_local_assets(app_dir, entry_rel, &html, user_policy_severity, &mut out.findings);
+            audit_html_local_assets(
+                app_dir,
+                entry_rel,
+                &html,
+                user_policy_severity,
+                &mut out.findings,
+            );
             for (idx, block) in extract_html_scripts(&html).into_iter().enumerate() {
                 let label = format!("{entry_rel}#script-{}", idx + 1);
                 audit_script_ast(
@@ -126,10 +135,7 @@ pub fn run_static_audit(
             for entry in rd.flatten() {
                 let path = entry.path();
                 if path.is_file() && transpiler::is_script_path(&path) {
-                    let rel = format!(
-                        "{PKG_SUBDIR}/{}",
-                        entry.file_name().to_string_lossy()
-                    );
+                    let rel = format!("{PKG_SUBDIR}/{}", entry.file_name().to_string_lossy());
                     if let Ok(source) = fs::read_to_string(&path) {
                         // Fast pre-filter to avoid parsing giant vendor files that have no eval/Function
                         if source.contains("eval(") || source.contains("Function(") {
@@ -153,7 +159,8 @@ pub fn run_static_audit(
 
     // 4. Bare ESM specifier completeness proof (`deps.unlocked_import`) + dynamic asset warnings,
     //    scoped to reachable app files so unreferenced Electron/Node scripts never cause noise.
-    let reach_report = pack_graph::collect_reachable_files_with_warnings(app_dir, manifest).unwrap_or_default();
+    let reach_report =
+        pack_graph::collect_reachable_files_with_warnings(app_dir, manifest).unwrap_or_default();
     for warn in &reach_report.warnings {
         out.findings.push(Finding {
             rule: "pack.unreferenced_local_asset".into(),
@@ -298,48 +305,9 @@ fn audit_script_ast(
                         }
                     }
                 }
-                Statement::ExportNamedDeclaration(decl) => {
-                    if !decl.export_kind.is_type() {
-                        if let Some(ref src) = decl.source {
-                            let spec = src.value.as_str();
-                            let has_plugins = crate::core::plugin_host::has_enabled_plugins(manifest);
-                            if is_unsupported_bundler_module(spec, has_plugins) {
-                                let (line, col) = line_col(source, decl.span.start as usize);
-                                findings.push(Finding {
-                                    rule: "deps.unsupported_bundler_module".into(),
-                                    severity: Severity::Blocker,
-                                    layer: "static".into(),
-                                    file: Some(rel_file.to_string()),
-                                    line: Some(line),
-                                    col: Some(col),
-                                    selector: Some(spec.to_string()),
-                                    viewport: None,
-                                    message: format!("Unsupported bundler-only re-export '{spec}' cannot execute in potto's zero-Node WebView"),
-                                    hint: Some("Replace bundler-only re-exports with standard ESM or an external `[plugins]` precompiler.".into()),
-                                });
-                            } else if (spec.starts_with("./") || spec.starts_with("../"))
-                                && !relative_import_exists(app_dir, rel_file, spec)
-                            {
-                                let (line, col) = line_col(source, decl.span.start as usize);
-                                findings.push(Finding {
-                                    rule: "static.missing_local_import".into(),
-                                    severity,
-                                    layer: "static".into(),
-                                    file: Some(rel_file.to_string()),
-                                    line: Some(line),
-                                    col: Some(col),
-                                    selector: Some(spec.to_string()),
-                                    viewport: None,
-                                    message: format!("Relative re-export '{spec}' in {rel_file} does not resolve to an existing local file"),
-                                    hint: Some("Fix the broken relative re-export path.".into()),
-                                });
-                            }
-                        }
-                    }
-                }
-                Statement::ExportAllDeclaration(decl) => {
-                    if !decl.export_kind.is_type() {
-                        let spec = decl.source.value.as_str();
+                Statement::ExportNamedDeclaration(decl) if !decl.export_kind.is_type() => {
+                    if let Some(ref src) = decl.source {
+                        let spec = src.value.as_str();
                         let has_plugins = crate::core::plugin_host::has_enabled_plugins(manifest);
                         if is_unsupported_bundler_module(spec, has_plugins) {
                             let (line, col) = line_col(source, decl.span.start as usize);
@@ -355,7 +323,42 @@ fn audit_script_ast(
                                 message: format!("Unsupported bundler-only re-export '{spec}' cannot execute in potto's zero-Node WebView"),
                                 hint: Some("Replace bundler-only re-exports with standard ESM or an external `[plugins]` precompiler.".into()),
                             });
+                        } else if (spec.starts_with("./") || spec.starts_with("../"))
+                            && !relative_import_exists(app_dir, rel_file, spec)
+                        {
+                            let (line, col) = line_col(source, decl.span.start as usize);
+                            findings.push(Finding {
+                                rule: "static.missing_local_import".into(),
+                                severity,
+                                layer: "static".into(),
+                                file: Some(rel_file.to_string()),
+                                line: Some(line),
+                                col: Some(col),
+                                selector: Some(spec.to_string()),
+                                viewport: None,
+                                message: format!("Relative re-export '{spec}' in {rel_file} does not resolve to an existing local file"),
+                                hint: Some("Fix the broken relative re-export path.".into()),
+                            });
                         }
+                    }
+                }
+                Statement::ExportAllDeclaration(decl) if !decl.export_kind.is_type() => {
+                    let spec = decl.source.value.as_str();
+                    let has_plugins = crate::core::plugin_host::has_enabled_plugins(manifest);
+                    if is_unsupported_bundler_module(spec, has_plugins) {
+                        let (line, col) = line_col(source, decl.span.start as usize);
+                        findings.push(Finding {
+                            rule: "deps.unsupported_bundler_module".into(),
+                            severity: Severity::Blocker,
+                            layer: "static".into(),
+                            file: Some(rel_file.to_string()),
+                            line: Some(line),
+                            col: Some(col),
+                            selector: Some(spec.to_string()),
+                            viewport: None,
+                            message: format!("Unsupported bundler-only re-export '{spec}' cannot execute in potto's zero-Node WebView"),
+                            hint: Some("Replace bundler-only re-exports with standard ESM or an external `[plugins]` precompiler.".into()),
+                        });
                     }
                 }
                 _ => {}
@@ -632,7 +635,12 @@ impl<'a, 's> Visit<'a> for StaticAstVisitor<'s> {
                         // Case A: `fs.writeText(...)` via `import { fs } from "potto:sys"`
                         if let Expression::Identifier(obj) = &mem.object {
                             if let Some(ns) = self.ns_aliases.get(obj.name.as_str()).cloned() {
-                                self.check_potto_api_call(&ns, method, first_str, expr.span.start as usize);
+                                self.check_potto_api_call(
+                                    &ns,
+                                    method,
+                                    first_str,
+                                    expr.span.start as usize,
+                                );
                             }
                         }
                         // Case B: `potto.fs.writeText(...)` or `window.potto.fs.writeText(...)`
@@ -656,7 +664,12 @@ impl<'a, 's> Visit<'a> for StaticAstVisitor<'s> {
                                     .unwrap_or(false),
                             };
                             if is_potto_root {
-                                self.check_potto_api_call(ns, method, first_str, expr.span.start as usize);
+                                self.check_potto_api_call(
+                                    ns,
+                                    method,
+                                    first_str,
+                                    expr.span.start as usize,
+                                );
                             }
                         }
                     }
@@ -719,7 +732,11 @@ fn extract_html_scripts(html: &str) -> Vec<String> {
             break;
         };
         let close_start = open_end + close_rel;
-        if !open_tag.contains("src=") && !open_tag.contains("importmap") && !open_tag.contains("application/json") && !open_tag.contains("application/ld+json") {
+        if !open_tag.contains("src=")
+            && !open_tag.contains("importmap")
+            && !open_tag.contains("application/json")
+            && !open_tag.contains("application/ld+json")
+        {
             let body = html[open_end..close_start].trim();
             if !body.is_empty() {
                 blocks.push(body.to_string());
@@ -735,7 +752,10 @@ fn read_html_importmap_keys(app_dir: &Path, manifest: &AppManifest) -> BTreeSet<
     if manifest.is_js_entry() {
         return keys;
     }
-    let entry_rel = manifest.entry.trim_start_matches("./").trim_start_matches('/');
+    let entry_rel = manifest
+        .entry
+        .trim_start_matches("./")
+        .trim_start_matches('/');
     let Ok(html) = fs::read_to_string(app_dir.join(entry_rel)) else {
         return keys;
     };
@@ -753,7 +773,9 @@ fn read_html_importmap_keys(app_dir: &Path, manifest: &AppManifest) -> BTreeSet<
         };
         let close_start = open_end + close_rel;
         if open_tag.contains("importmap") {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(html[open_end..close_start].trim()) {
+            if let Ok(val) =
+                serde_json::from_str::<serde_json::Value>(html[open_end..close_start].trim())
+            {
                 if let Some(map) = val.get("imports").and_then(|v| v.as_object()) {
                     for k in map.keys() {
                         keys.insert(k.clone());
@@ -803,7 +825,13 @@ fn relative_import_exists(app_dir: &Path, importer_rel: &str, spec: &str) -> boo
         }
     }
     if candidate.is_dir() {
-        for idx in ["index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs"] {
+        for idx in [
+            "index.ts",
+            "index.tsx",
+            "index.js",
+            "index.jsx",
+            "index.mjs",
+        ] {
             if candidate.join(idx).is_file() {
                 return true;
             }
@@ -865,7 +893,8 @@ fn audit_html_local_assets(
         let exists = target.is_file()
             || (is_script
                 && target.extension().and_then(|e| e.to_str()) == Some("js")
-                && (target.with_extension("ts").is_file() || target.with_extension("tsx").is_file()));
+                && (target.with_extension("ts").is_file()
+                    || target.with_extension("tsx").is_file()));
         if !exists {
             let (line, col) = line_col(html, start);
             findings.push(Finding {
@@ -882,7 +911,9 @@ fn audit_html_local_assets(
                     if is_script { "script" } else { "stylesheet" },
                     raw_val
                 ),
-                hint: Some("Ensure the referenced file exists at that path relative to index.html.".into()),
+                hint: Some(
+                    "Ensure the referenced file exists at that path relative to index.html.".into(),
+                ),
             });
         }
     }
@@ -943,7 +974,10 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_app(label: &str) -> std::path::PathBuf {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("potto-static-audit-{label}-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -957,8 +991,11 @@ mod tests {
             "id = \"dev.potto.t\"\nname = \"T\"\nentry = \"index.html\"\n",
         )
         .unwrap();
-        fs::write(dir.join("index.html"), "<script type=\"module\" src=\"./main.js\"></script>")
-            .unwrap();
+        fs::write(
+            dir.join("index.html"),
+            "<script type=\"module\" src=\"./main.js\"></script>",
+        )
+        .unwrap();
         fs::write(
             dir.join("main.js"),
             r#"
@@ -971,11 +1008,20 @@ await fs.writeText("./out.txt", String(fn()));
         let manifest = AppManifest::load_from_dir(&dir).unwrap();
 
         let std_res = run_static_audit(&dir, &manifest, VerifyProfile::Standard).unwrap();
-        assert!(std_res.findings.iter().any(|f| f.rule == "csp.no_dynamic_eval" && f.severity == Severity::Blocker));
-        assert!(std_res.findings.iter().any(|f| f.rule == "permissions.undeclared_api" && f.severity == Severity::Blocker));
+        assert!(std_res
+            .findings
+            .iter()
+            .any(|f| f.rule == "csp.no_dynamic_eval" && f.severity == Severity::Blocker));
+        assert!(std_res
+            .findings
+            .iter()
+            .any(|f| f.rule == "permissions.undeclared_api" && f.severity == Severity::Blocker));
 
         let mig_res = run_static_audit(&dir, &manifest, VerifyProfile::Migrated).unwrap();
-        assert!(mig_res.findings.iter().all(|f| f.severity == Severity::Advisory));
+        assert!(mig_res
+            .findings
+            .iter()
+            .all(|f| f.severity == Severity::Advisory));
 
         let _ = fs::remove_dir_all(dir);
     }
@@ -1013,7 +1059,11 @@ await fs.writeText("./out.txt", String(fn()));
             "id = \"dev.potto.vv\"\nname = \"VV\"\nentry = \"index.html\"\n",
         )
         .unwrap();
-        fs::write(dir.join("index.html"), "<script type=\"module\" src=\"./main.ts\"></script>").unwrap();
+        fs::write(
+            dir.join("index.html"),
+            "<script type=\"module\" src=\"./main.ts\"></script>",
+        )
+        .unwrap();
         fs::write(
             dir.join("main.ts"),
             "import 'virtual:uno.css';\nimport App from './App.vue';\nconsole.log(App);\n",
@@ -1025,9 +1075,16 @@ await fs.writeText("./out.txt", String(fn()));
         let blockers: Vec<&Finding> = res
             .findings
             .iter()
-            .filter(|f| f.rule == "deps.unsupported_bundler_module" && f.severity == Severity::Blocker)
+            .filter(|f| {
+                f.rule == "deps.unsupported_bundler_module" && f.severity == Severity::Blocker
+            })
             .collect();
-        assert_eq!(blockers.len(), 2, "expected 2 blockers, got: {:?}", res.findings);
+        assert_eq!(
+            blockers.len(),
+            2,
+            "expected 2 blockers, got: {:?}",
+            res.findings
+        );
 
         let _ = fs::remove_dir_all(dir);
     }
@@ -1041,7 +1098,11 @@ await fs.writeText("./out.txt", String(fn()));
             "id = \"dev.potto.s7\"\nname = \"S7\"\nentry = \"index.html\"\n",
         )
         .unwrap();
-        fs::write(dir.join("index.html"), "<script type=\"module\" src=\"./src/app.js\"></script>").unwrap();
+        fs::write(
+            dir.join("index.html"),
+            "<script type=\"module\" src=\"./src/app.js\"></script>",
+        )
+        .unwrap();
         fs::write(
             dir.join("src/app.js"),
             "const onnx = { Function: class {} };\nconst fnObj = new onnx.Function();\nmodule.exports = fnObj;\n",
@@ -1062,12 +1123,16 @@ await fs.writeText("./out.txt", String(fn()));
             res.findings
         );
         assert!(
-            res.findings.iter().any(|f| f.rule == "esm.commonjs_syntax" && f.severity == Severity::Blocker),
+            res.findings
+                .iter()
+                .any(|f| f.rule == "esm.commonjs_syntax" && f.severity == Severity::Blocker),
             "expected esm.commonjs_syntax finding: {:?}",
             res.findings
         );
         assert!(
-            !res.findings.iter().any(|f| f.rule == "deps.unlocked_import"),
+            !res.findings
+                .iter()
+                .any(|f| f.rule == "deps.unlocked_import"),
             "unreachable file must not trigger deps.unlocked_import: {:?}",
             res.findings
         );
@@ -1152,7 +1217,11 @@ events = true
 "#,
         )
         .unwrap();
-        fs::write(dir.join("index.html"), "<script type=\"module\" src=\"./main.ts\"></script>").unwrap();
+        fs::write(
+            dir.join("index.html"),
+            "<script type=\"module\" src=\"./main.ts\"></script>",
+        )
+        .unwrap();
         fs::write(
             dir.join("main.ts"),
             r#"
@@ -1182,13 +1251,34 @@ await events.emit("ping", {});
             .filter(|f| f.rule == "permissions.undeclared_api")
             .filter_map(|f| f.selector.as_deref())
             .collect();
-        assert!(perm_sels.contains(&"potto.exec.run(ffmpeg)"), "got: {perm_sels:?}");
-        assert!(perm_sels.contains(&"potto.exec.spawn(sh)"), "got: {perm_sels:?}");
-        assert!(perm_sels.contains(&"potto.net.fetch(evil.attacker.io)"), "got: {perm_sels:?}");
-        assert!(perm_sels.contains(&"potto.app.checkUpdate(unlisted.updates.io)"), "got: {perm_sels:?}");
-        assert!(perm_sels.contains(&"potto.clipboard.writeText"), "got: {perm_sels:?}");
+        assert!(
+            perm_sels.contains(&"potto.exec.run(ffmpeg)"),
+            "got: {perm_sels:?}"
+        );
+        assert!(
+            perm_sels.contains(&"potto.exec.spawn(sh)"),
+            "got: {perm_sels:?}"
+        );
+        assert!(
+            perm_sels.contains(&"potto.net.fetch(evil.attacker.io)"),
+            "got: {perm_sels:?}"
+        );
+        assert!(
+            perm_sels.contains(&"potto.app.checkUpdate(unlisted.updates.io)"),
+            "got: {perm_sels:?}"
+        );
+        assert!(
+            perm_sels.contains(&"potto.clipboard.writeText"),
+            "got: {perm_sels:?}"
+        );
         // Allowed calls must NOT be flagged
-        assert!(!perm_sels.iter().any(|s| s.contains("git") || s.contains("github") || s.contains("trusted") || s.contains("fs.") || s.contains("db.") || s.contains("readText") || s.contains("events")));
+        assert!(!perm_sels.iter().any(|s| s.contains("git")
+            || s.contains("github")
+            || s.contains("trusted")
+            || s.contains("fs.")
+            || s.contains("db.")
+            || s.contains("readText")
+            || s.contains("events")));
 
         let _ = fs::remove_dir_all(dir);
     }
@@ -1217,8 +1307,20 @@ await sys.events.emit("x", {});
 
         let manifest = AppManifest::load_from_dir(&dir).unwrap();
         let res = run_static_audit(&dir, &manifest, VerifyProfile::Standard).unwrap();
-        assert_eq!(res.findings.iter().filter(|f| f.rule == "csp.no_dynamic_eval").count(), 2);
-        assert_eq!(res.findings.iter().filter(|f| f.rule == "permissions.undeclared_api").count(), 2);
+        assert_eq!(
+            res.findings
+                .iter()
+                .filter(|f| f.rule == "csp.no_dynamic_eval")
+                .count(),
+            2
+        );
+        assert_eq!(
+            res.findings
+                .iter()
+                .filter(|f| f.rule == "permissions.undeclared_api")
+                .count(),
+            2
+        );
 
         let _ = fs::remove_dir_all(dir);
     }

@@ -213,7 +213,9 @@ pub(super) fn analyze_and_transform_script(
                     continue;
                 }
 
-                if eff_lower.ends_with(".json") && (eff_spec.starts_with("./") || eff_spec.starts_with("../")) {
+                if eff_lower.ends_with(".json")
+                    && (eff_spec.starts_with("./") || eff_spec.starts_with("../"))
+                {
                     if let Some(json_rel) = resolve_rel_from(rel_path, eff_spec) {
                         let json_full = root.join(&json_rel);
                         let wrapper_rel = format!("{json_rel}.ts");
@@ -235,7 +237,9 @@ pub(super) fn analyze_and_transform_script(
                                 } else {
                                     // Minimal safe subset of package.json (name/version/description/license/homepage)
                                     let mut safe = serde_json::Map::new();
-                                    for k in ["name", "version", "description", "license", "homepage"] {
+                                    for k in
+                                        ["name", "version", "description", "license", "homepage"]
+                                    {
                                         if let Some(v) = pkg.get(k) {
                                             safe.insert(k.to_string(), v.clone());
                                         }
@@ -266,14 +270,25 @@ pub(super) fn analyze_and_transform_script(
                     }
                 }
 
-                if is_asset_url_ext(&eff_lower) && (eff_spec.starts_with("./") || eff_spec.starts_with("../")) {
+                if is_asset_url_ext(&eff_lower)
+                    && (eff_spec.starts_with("./") || eff_spec.starts_with("../"))
+                {
                     if let Some(specs) = &decl.specifiers {
                         if specs.len() == 1 {
-                            if let ImportDeclarationSpecifier::ImportDefaultSpecifier(def_spec) = &specs[0] {
+                            if let ImportDeclarationSpecifier::ImportDefaultSpecifier(def_spec) =
+                                &specs[0]
+                            {
                                 let local = def_spec.local.name.as_str();
-                                let spec_q = serde_json::to_string(eff_spec).unwrap_or_else(|_| format!("\"{eff_spec}\""));
-                                let repl = format!("const {local} = new URL({spec_q}, import.meta.url).href;");
-                                edits.push((decl.span.start as usize, decl.span.end as usize, repl));
+                                let spec_q = serde_json::to_string(eff_spec)
+                                    .unwrap_or_else(|_| format!("\"{eff_spec}\""));
+                                let repl = format!(
+                                    "const {local} = new URL({spec_q}, import.meta.url).href;"
+                                );
+                                edits.push((
+                                    decl.span.start as usize,
+                                    decl.span.end as usize,
+                                    repl,
+                                ));
                                 stats.asset_url_imports_rewritten += 1;
                                 if alias_applied {
                                     stats.aliases_rewritten += 1;
@@ -303,14 +318,23 @@ pub(super) fn analyze_and_transform_script(
             Statement::ExportNamedDeclaration(decl) => {
                 if let Some(ref src) = decl.source {
                     if let Some(rewritten) = apply_alias(rel_path, src.value.as_str(), aliases) {
-                        edits.push((src.span.start as usize + 1, src.span.end as usize - 1, rewritten));
+                        edits.push((
+                            src.span.start as usize + 1,
+                            src.span.end as usize - 1,
+                            rewritten,
+                        ));
                         stats.aliases_rewritten += 1;
                     }
                 }
             }
             Statement::ExportAllDeclaration(decl) => {
-                if let Some(rewritten) = apply_alias(rel_path, decl.source.value.as_str(), aliases) {
-                    edits.push((decl.source.span.start as usize + 1, decl.source.span.end as usize - 1, rewritten));
+                if let Some(rewritten) = apply_alias(rel_path, decl.source.value.as_str(), aliases)
+                {
+                    edits.push((
+                        decl.source.span.start as usize + 1,
+                        decl.source.span.end as usize - 1,
+                        rewritten,
+                    ));
                     stats.aliases_rewritten += 1;
                 }
             }
@@ -364,8 +388,10 @@ pub(super) fn analyze_and_transform_script(
             kind: "PROCESS_ENV",
             file: file_label.clone(),
             line: byte_offset_to_line(raw, off),
-            message: "`process.env` is undefined in zero-Node WebView / browser environments.".into(),
-            hint: "Replace with `globalThis.__POTTO_ENV__` or explicit configuration constants.".into(),
+            message: "`process.env` is undefined in zero-Node WebView / browser environments."
+                .into(),
+            hint: "Replace with `globalThis.__POTTO_ENV__` or explicit configuration constants."
+                .into(),
         });
     }
 
@@ -411,7 +437,8 @@ impl<'a, 'b> Visit<'b> for MigrateExprVisitor<'a> {
                 if mp.meta.name == "import" && mp.property.name == "meta" =>
             {
                 if expr.property.name == "env" {
-                    self.env_spans.push((expr.span.start as usize, expr.span.end as usize));
+                    self.env_spans
+                        .push((expr.span.start as usize, expr.span.end as usize));
                     return;
                 } else if expr.property.name == "glob" {
                     self.glob_offsets.push(expr.span.start as usize);
@@ -461,7 +488,8 @@ pub(super) fn audit_css_file(rel: &str, raw: &str, todos: &mut Vec<MigrateTodo>)
                 message: format!("Tailwind build directive `{t}` will not be processed without Node/PostCSS."),
                 hint: "ASK THE USER FIRST: (1, Recommended) Refactor CSS away from Tailwind into native CSS + custom properties; (2) Or attach an optional external precompile plugin under `[plugins]` in app.toml (reference demo: examples/plugins/potto-plugin-tailwind).".into(),
             });
-        } else if t.contains("@import \"tw-animate-css\"") || t.contains("@import 'tw-animate-css'") {
+        } else if t.contains("@import \"tw-animate-css\"") || t.contains("@import 'tw-animate-css'")
+        {
             todos.push(MigrateTodo {
                 severity: "warn",
                 kind: "TW_ANIMATE_CSS",
@@ -477,7 +505,8 @@ pub(super) fn audit_css_file(rel: &str, raw: &str, todos: &mut Vec<MigrateTodo>)
                 file: rel.to_string(),
                 line: idx + 1,
                 message: format!("Tailwind CSS directive `{t}` is ignored by native browsers."),
-                hint: "Remove `@config` when refactoring to native CSS, or precompile externally.".into(),
+                hint: "Remove `@config` when refactoring to native CSS, or precompile externally."
+                    .into(),
             });
         }
     }
@@ -504,16 +533,50 @@ pub(super) fn build_json_ts_wrapper(json_rel: &str, json_content: &str) -> Strin
 fn is_valid_ts_export_ident(s: &str) -> bool {
     if matches!(
         s,
-        "default" | "class" | "function" | "var" | "let" | "const" | "return" | "import" | "export"
-            | "new" | "delete" | "in" | "instanceof" | "typeof" | "void" | "with" | "yield"
-            | "await" | "break" | "case" | "catch" | "continue" | "debugger" | "do" | "else"
-            | "finally" | "for" | "if" | "switch" | "this" | "throw" | "try" | "while" | "enum"
-            | "null" | "true" | "false"
+        "default"
+            | "class"
+            | "function"
+            | "var"
+            | "let"
+            | "const"
+            | "return"
+            | "import"
+            | "export"
+            | "new"
+            | "delete"
+            | "in"
+            | "instanceof"
+            | "typeof"
+            | "void"
+            | "with"
+            | "yield"
+            | "await"
+            | "break"
+            | "case"
+            | "catch"
+            | "continue"
+            | "debugger"
+            | "do"
+            | "else"
+            | "finally"
+            | "for"
+            | "if"
+            | "switch"
+            | "this"
+            | "throw"
+            | "try"
+            | "while"
+            | "enum"
+            | "null"
+            | "true"
+            | "false"
     ) {
         return false;
     }
     let mut chars = s.chars();
-    let Some(first) = chars.next() else { return false };
+    let Some(first) = chars.next() else {
+        return false;
+    };
     (first.is_ascii_alphabetic() || first == '_' || first == '$')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
@@ -555,7 +618,10 @@ pub(super) fn relative_specifier(from_file: &Path, to_file: &Path) -> String {
         .collect();
 
     let mut common = 0usize;
-    while common < from_parts.len() && common < to_parts.len() && from_parts[common] == to_parts[common] {
+    while common < from_parts.len()
+        && common < to_parts.len()
+        && from_parts[common] == to_parts[common]
+    {
         common += 1;
     }
     let ups = from_parts.len() - common;
@@ -614,5 +680,9 @@ fn source_type_for_path(path: &Path) -> SourceType {
 }
 
 fn byte_offset_to_line(src: &str, offset: usize) -> usize {
-    src[..offset.min(src.len())].bytes().filter(|&b| b == b'\n').count() + 1
+    src[..offset.min(src.len())]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count()
+        + 1
 }

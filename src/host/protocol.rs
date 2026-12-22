@@ -68,9 +68,17 @@ fn build_response(
             bytes.extend_from_slice(BRIDGE_JS.as_bytes());
             ok_bytes(bytes, "application/javascript; charset=utf-8", false)
         }
-        "/__potto__/sys.js" => ok_bytes(SYS_JS.as_bytes().to_vec(), "application/javascript; charset=utf-8", false),
+        "/__potto__/sys.js" => ok_bytes(
+            SYS_JS.as_bytes().to_vec(),
+            "application/javascript; charset=utf-8",
+            false,
+        ),
         #[cfg(feature = "dev-cli")]
-        "/__potto__/inspect.js" => ok_bytes(INSPECT_JS.as_bytes().to_vec(), "application/javascript; charset=utf-8", false),
+        "/__potto__/inspect.js" => ok_bytes(
+            INSPECT_JS.as_bytes().to_vec(),
+            "application/javascript; charset=utf-8",
+            false,
+        ),
         "/__potto__/css" => serve_css_module(state, query),
         p if p.starts_with("/__pkg__/") => serve_mirrored_pkg(state, &p["/__pkg__/".len()..]),
         p if p.starts_with("/__fs__/") => serve_scoped_fs(state, p),
@@ -78,12 +86,17 @@ fn build_response(
     }
 }
 
-fn serve_css_module(state: &Arc<RwLock<SharedAppState>>, query: &str) -> Response<Cow<'static, [u8]>> {
+fn serve_css_module(
+    state: &Arc<RwLock<SharedAppState>>,
+    query: &str,
+) -> Response<Cow<'static, [u8]>> {
     let raw_href = query
         .split('&')
         .find_map(|kv| kv.strip_prefix("href="))
         .unwrap_or("");
-    let decoded = percent_decode_str(raw_href).decode_utf8_lossy().into_owned();
+    let decoded = percent_decode_str(raw_href)
+        .decode_utf8_lossy()
+        .into_owned();
     let href = if !decoded.starts_with('/') {
         // Resolve bare CSS package specifier via lockfile importmap if present.
         state
@@ -106,10 +119,17 @@ fn serve_css_module(state: &Arc<RwLock<SharedAppState>>, query: &str) -> Respons
          }}\n\
          export default href;\n"
     );
-    ok_bytes(js.into_bytes(), "application/javascript; charset=utf-8", false)
+    ok_bytes(
+        js.into_bytes(),
+        "application/javascript; charset=utf-8",
+        false,
+    )
 }
 
-fn serve_mirrored_pkg(state: &Arc<RwLock<SharedAppState>>, name: &str) -> Response<Cow<'static, [u8]>> {
+fn serve_mirrored_pkg(
+    state: &Arc<RwLock<SharedAppState>>,
+    name: &str,
+) -> Response<Cow<'static, [u8]>> {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
         return err_resp(StatusCode::FORBIDDEN, "invalid pkg filename");
     }
@@ -137,7 +157,10 @@ fn serve_mirrored_pkg(state: &Arc<RwLock<SharedAppState>>, name: &str) -> Respon
     }
 }
 
-fn serve_scoped_fs(state: &Arc<RwLock<SharedAppState>>, path: &str) -> Response<Cow<'static, [u8]>> {
+fn serve_scoped_fs(
+    state: &Arc<RwLock<SharedAppState>>,
+    path: &str,
+) -> Response<Cow<'static, [u8]>> {
     let rest = &path["/__fs__/".len()..];
     let Some((token, rel_or_abs)) = rest.split_once('/') else {
         return err_resp(StatusCode::BAD_REQUEST, "malformed /__fs__ path");
@@ -181,13 +204,20 @@ fn decode_scoped_fs_target(
     }
 }
 
-fn serve_app_asset(state: &Arc<RwLock<SharedAppState>>, req_path: &str) -> Response<Cow<'static, [u8]>> {
+fn serve_app_asset(
+    state: &Arc<RwLock<SharedAppState>>,
+    req_path: &str,
+) -> Response<Cow<'static, [u8]>> {
     let guard = match state.read() {
         Ok(g) => g,
         Err(_) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned"),
     };
     let origin = app_origin_for_id(&guard.manifest.id);
-    let entry_norm = guard.manifest.entry.trim_start_matches("./").trim_start_matches('/');
+    let entry_norm = guard
+        .manifest
+        .entry
+        .trim_start_matches("./")
+        .trim_start_matches('/');
     let req_norm = req_path.trim_start_matches('/');
 
     if let Some(ref pak) = guard.pak {
@@ -213,7 +243,12 @@ fn serve_app_asset(state: &Arc<RwLock<SharedAppState>>, req_path: &str) -> Respo
         cfg.import_map = guard.import_map.clone();
         if req_norm.is_empty() || req_norm == entry_norm {
             if guard.manifest.is_js_entry() && req_norm.is_empty() {
-                let html = synthesize_js_entry_html(&guard.manifest.name, entry_norm, &origin, &guard.import_map);
+                let html = synthesize_js_entry_html(
+                    &guard.manifest.name,
+                    entry_norm,
+                    &origin,
+                    &guard.import_map,
+                );
                 return ok_bytes(html.into_bytes(), "text/html; charset=utf-8", false);
             }
             let target = guard.app_dir.join(entry_norm);
@@ -293,7 +328,11 @@ fn serve_from_pak(
             let html = inject_runtime_head_with_entry(&raw, origin, import_map, Some(entry_norm));
             return ok_bytes(html.into_bytes(), "text/html; charset=utf-8", false);
         }
-        return ok_bytes(raw.into_bytes(), "application/javascript; charset=utf-8", false);
+        return ok_bytes(
+            raw.into_bytes(),
+            "application/javascript; charset=utf-8",
+            false,
+        );
     }
     if let Some(bytes) = pak.get(req_norm) {
         if req_norm.to_ascii_lowercase().ends_with(".css") && !import_map.is_empty() {
@@ -406,7 +445,11 @@ fn serve_script_text(
     cfg: &TranspileConfig,
 ) -> Response<Cow<'static, [u8]>> {
     match transpiler::transpile_source(rel_path, raw, cfg) {
-        Ok(js) => ok_bytes(js.into_bytes(), "application/javascript; charset=utf-8", false),
+        Ok(js) => ok_bytes(
+            js.into_bytes(),
+            "application/javascript; charset=utf-8",
+            false,
+        ),
         Err(diags) => {
             let summary = diags
                 .iter()
@@ -418,7 +461,11 @@ fn serve_script_text(
     }
 }
 
-fn ok_bytes(body: Vec<u8>, content_type: &'static str, immutable: bool) -> Response<Cow<'static, [u8]>> {
+fn ok_bytes(
+    body: Vec<u8>,
+    content_type: &'static str,
+    immutable: bool,
+) -> Response<Cow<'static, [u8]>> {
     let cache = if immutable {
         "public, max-age=31536000, immutable"
     } else {
@@ -443,7 +490,13 @@ fn err_resp(status: StatusCode, msg: &str) -> Response<Cow<'static, [u8]>> {
 }
 
 fn mime_for_path(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "html" | "htm" => "text/html; charset=utf-8",
         "js" | "mjs" | "jsx" | "ts" | "mts" | "tsx" => "application/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",

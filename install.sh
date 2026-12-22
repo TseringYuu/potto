@@ -4,7 +4,7 @@
 #
 # Usage:
 #   sh install.sh                          # Install latest release binaries + Agent Skills
-#   sh install.sh --version v0.6.0         # Install a specific release tag
+#   sh install.sh --version v0.8.0         # Install a specific release tag
 #   sh install.sh --from-source            # Build potto + potto-runtime from local Cargo repo
 #   sh install.sh --skills-only            # Install Agent Skills only (no binary download)
 #   sh install.sh --no-skills              # Install binaries only
@@ -23,7 +23,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --version)
       shift
-      VERSION="${1:?--version requires a tag such as v0.6.0}"
+      VERSION="${1:?--version requires a tag such as v0.8.0}"
       ;;
     --dir)
       shift
@@ -122,6 +122,7 @@ install_from_source() {
     (cd "$SCRIPT_DIR" && cargo build --release --no-default-features --features sqlite-bundled --bin potto-runtime)
   fi
   mkdir -p "$INSTALL_DIR"
+  rm -f "$INSTALL_DIR/potto" "$INSTALL_DIR/potto-runtime"
   cp "$SCRIPT_DIR/target/release/potto" "$INSTALL_DIR/potto"
   cp "$SCRIPT_DIR/target/release/potto-runtime" "$INSTALL_DIR/potto-runtime"
   chmod 755 "$INSTALL_DIR/potto" "$INSTALL_DIR/potto-runtime"
@@ -177,6 +178,7 @@ install_from_release() {
 
   tar -xzf "$tmp_dir/$archive" -C "$tmp_dir"
   mkdir -p "$INSTALL_DIR"
+  rm -f "$INSTALL_DIR/potto" "$INSTALL_DIR/potto-runtime"
   cp "$tmp_dir/potto" "$INSTALL_DIR/potto"
   cp "$tmp_dir/potto-runtime" "$INSTALL_DIR/potto-runtime"
   chmod 755 "$INSTALL_DIR/potto" "$INSTALL_DIR/potto-runtime"

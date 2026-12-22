@@ -43,7 +43,8 @@ impl EphemeralVerifySession {
             return Err(err);
         }
 
-        let prev_override = ACTIVE_SOCKET_OVERRIDE.with(|cell| cell.borrow_mut().replace(socket_path.clone()));
+        let prev_override =
+            ACTIVE_SOCKET_OVERRIDE.with(|cell| cell.borrow_mut().replace(socket_path.clone()));
         Ok(Self {
             socket_path,
             temp_root,
@@ -57,7 +58,10 @@ impl Drop for EphemeralVerifySession {
         ACTIVE_SOCKET_OVERRIDE.with(|cell| {
             *cell.borrow_mut() = self.prev_override.take();
         });
-        if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
             let _ = rt.block_on(send_raw(&self.socket_path, &SessionCommand::Stop));
         }
         let _ = std::fs::remove_file(&self.socket_path);
@@ -167,8 +171,12 @@ async fn send_raw(sock: &Path, command: &SessionCommand) -> Result<SessionReply>
 
 #[cfg(not(unix))]
 async fn send_raw(endpoint_file: &Path, command: &SessionCommand) -> Result<SessionReply> {
-    let raw = std::fs::read_to_string(endpoint_file)
-        .with_context(|| format!("failed to read session endpoint {}", endpoint_file.display()))?;
+    let raw = std::fs::read_to_string(endpoint_file).with_context(|| {
+        format!(
+            "failed to read session endpoint {}",
+            endpoint_file.display()
+        )
+    })?;
     let (port, token) = raw
         .trim()
         .split_once(':')

@@ -44,7 +44,8 @@ pub(super) fn classify_package_deps(
                 });
                 continue;
             }
-            let effective_raw = if trimmed_raw == "catalog:" || trimmed_raw.starts_with("catalog:") {
+            let effective_raw = if trimmed_raw == "catalog:" || trimmed_raw.starts_with("catalog:")
+            {
                 if let Some(cat_ver) = catalog_versions.get(name) {
                     cat_ver.as_str()
                 } else {
@@ -196,7 +197,8 @@ pub(super) fn read_package_lock_versions(src_dir: &Path) -> BTreeMap<String, Str
                         if let Some(name) = k.strip_prefix("node_modules/") {
                             if !name.contains("node_modules/") {
                                 if let Some(ver) = v.get("version").and_then(Value::as_str) {
-                                    map.entry(name.to_string()).or_insert_with(|| ver.to_string());
+                                    map.entry(name.to_string())
+                                        .or_insert_with(|| ver.to_string());
                                 }
                             }
                         }
@@ -244,7 +246,12 @@ fn parse_yarn_lock_versions(raw: &str, out: &mut BTreeMap<String, String>) {
                 .or_else(|| trimmed.strip_prefix("version:"))
                 .map(|v| v.trim().trim_matches(['"', '\'']).to_string());
             if let Some(ver) = ver_opt {
-                if ver.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                if ver
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false)
+                {
                     for pkg in current_pkgs.drain(..) {
                         out.entry(pkg).or_insert_with(|| ver.clone());
                     }
@@ -299,7 +306,12 @@ fn parse_pnpm_lock_versions(raw: &str, out: &mut BTreeMap<String, String>) {
             // Strip peer-dep suffix `react@18.3.1(foo@1.0.0)`
             let base = key.split('(').next().unwrap_or(key);
             if let Some((pkg, ver)) = split_pnpm_pkg_ver(base) {
-                if ver.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                if ver
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false)
+                {
                     out.entry(pkg).or_insert(ver);
                 }
             }
@@ -571,7 +583,10 @@ fn normalize_semver(raw: &str) -> Option<String> {
     }
 }
 
-pub(super) fn discover_aliases(src_dir: &Path, todos: &mut Vec<MigrateTodo>) -> Vec<(String, String)> {
+pub(super) fn discover_aliases(
+    src_dir: &Path,
+    todos: &mut Vec<MigrateTodo>,
+) -> Vec<(String, String)> {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     let mut visited_tsconfigs: BTreeSet<std::path::PathBuf> = BTreeSet::new();
 
@@ -605,7 +620,10 @@ pub(super) fn discover_aliases(src_dir: &Path, todos: &mut Vec<MigrateTodo>) -> 
                 });
             }
             extract_vite_resolve_aliases(&raw, &mut map);
-            if !map.contains_key("@/") && (raw.contains("'@'") || raw.contains("\"@\"")) && raw.contains("src") {
+            if !map.contains_key("@/")
+                && (raw.contains("'@'") || raw.contains("\"@\""))
+                && raw.contains("src")
+            {
                 map.insert("@/".into(), "src/".into());
             }
         }
@@ -626,7 +644,9 @@ fn load_tsconfig_aliases(
     if depth > 2 {
         return;
     }
-    let key = cfg_path.canonicalize().unwrap_or_else(|_| cfg_path.to_path_buf());
+    let key = cfg_path
+        .canonicalize()
+        .unwrap_or_else(|_| cfg_path.to_path_buf());
     if !visited.insert(key) {
         return;
     }
@@ -649,7 +669,10 @@ fn load_tsconfig_aliases(
         .unwrap_or(".")
         .trim_start_matches("./")
         .trim_end_matches('/');
-    if let Some(paths) = val.pointer("/compilerOptions/paths").and_then(Value::as_object) {
+    if let Some(paths) = val
+        .pointer("/compilerOptions/paths")
+        .and_then(Value::as_object)
+    {
         for (k, v) in paths {
             let Some(target) = v.as_array().and_then(|a| a.first()).and_then(Value::as_str) else {
                 continue;
@@ -754,7 +777,12 @@ fn extract_vite_resolve_aliases(raw: &str, map: &mut BTreeMap<String, String>) {
 
 pub(super) fn read_vite_env_files(src_dir: &Path) -> BTreeMap<String, String> {
     let mut vars = BTreeMap::new();
-    for fname in [".env", ".env.production", ".env.local", ".env.production.local"] {
+    for fname in [
+        ".env",
+        ".env.production",
+        ".env.local",
+        ".env.production.local",
+    ] {
         let p = src_dir.join(fname);
         if let Ok(raw) = fs::read_to_string(&p) {
             for line in raw.lines() {
@@ -775,14 +803,19 @@ pub(super) fn read_vite_env_files(src_dir: &Path) -> BTreeMap<String, String> {
 }
 
 fn unquote_env_value(v: &str) -> String {
-    if v.len() >= 2 && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\''))) {
+    if v.len() >= 2
+        && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')))
+    {
         v[1..v.len() - 1].to_string()
     } else {
         v.to_string()
     }
 }
 
-pub(super) fn write_potto_env_module(dst: &Path, vite_envs: &BTreeMap<String, String>) -> Result<()> {
+pub(super) fn write_potto_env_module(
+    dst: &Path,
+    vite_envs: &BTreeMap<String, String>,
+) -> Result<()> {
     let mut obj = serde_json::Map::new();
     obj.insert("MODE".into(), json!("production"));
     obj.insert("DEV".into(), json!(false));
@@ -810,16 +843,31 @@ pub(super) fn sanitize_id_segment(raw: &str) -> String {
     let cleaned: String = raw
         .trim_start_matches('@')
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect();
     let trimmed = cleaned.trim_matches('-').to_string();
-    if trimmed.is_empty() { "app".into() } else { trimmed }
+    if trimmed.is_empty() {
+        "app".into()
+    } else {
+        trimmed
+    }
 }
 
 pub(super) fn extract_html_title(src_dir: &Path) -> Option<String> {
-    let html = ["index.html", "src/renderer/index.html", "src/index.html", "public/index.html"]
-        .iter()
-        .find_map(|cand| fs::read_to_string(src_dir.join(cand)).ok())?;
+    let html = [
+        "index.html",
+        "src/renderer/index.html",
+        "src/index.html",
+        "public/index.html",
+    ]
+    .iter()
+    .find_map(|cand| fs::read_to_string(src_dir.join(cand)).ok())?;
     let lower = html.to_ascii_lowercase();
     let open = lower.find("<title")?;
     let start = open + lower[open..].find('>')? + 1;
@@ -897,7 +945,11 @@ pub(super) fn humanize_name(raw: &str) -> String {
             }
         })
         .collect();
-    if words.is_empty() { "Potto App".into() } else { words.join(" ") }
+    if words.is_empty() {
+        "Potto App".into()
+    } else {
+        words.join(" ")
+    }
 }
 
 /// Strips `//` line comments, `/* */` block comments, and trailing commas from JSONC (`tsconfig.json`).

@@ -39,7 +39,9 @@ pub fn run_plugin_cmd(args: &[String]) -> Result<Value> {
                     q.is_empty()
                         || p.name.to_ascii_lowercase().contains(&q)
                         || p.description.to_ascii_lowercase().contains(&q)
-                        || p.triggers.iter().any(|t| t.to_ascii_lowercase().contains(&q))
+                        || p.triggers
+                            .iter()
+                            .any(|t| t.to_ascii_lowercase().contains(&q))
                 })
                 .map(|p| {
                     let installed_bin = plugin_host::resolve_plugin_binary(&p.name);
@@ -86,7 +88,8 @@ pub fn run_plugin_cmd(args: &[String]) -> Result<Value> {
                     "--save" => save = true,
                     "--dir" => {
                         i += 1;
-                        dir = PathBuf::from(rest.get(i).ok_or_else(|| anyhow!("--dir needs path"))?);
+                        dir =
+                            PathBuf::from(rest.get(i).ok_or_else(|| anyhow!("--dir needs path"))?);
                         save = true;
                     }
                     s if s.starts_with('-') => bail!("unknown flag '{s}' for plugin install"),
@@ -100,7 +103,9 @@ pub fn run_plugin_cmd(args: &[String]) -> Result<Value> {
                 }
                 i += 1;
             }
-            let target = target.ok_or_else(|| anyhow!("usage: potto plugin install <name|path> [--save] [--dir <app>]"))?;
+            let target = target.ok_or_else(|| {
+                anyhow!("usage: potto plugin install <name|path> [--save] [--dir <app>]")
+            })?;
             let save_dir = if save { Some(dir.as_path()) } else { None };
             plugin_host::install_plugin(&target, save_dir)
         }
@@ -122,7 +127,10 @@ pub fn run_plugin_cmd(args: &[String]) -> Result<Value> {
                     "--json" => {}
                     "--mode" => {
                         i += 1;
-                        mode = rest.get(i).ok_or_else(|| anyhow!("--mode needs value"))?.clone();
+                        mode = rest
+                            .get(i)
+                            .ok_or_else(|| anyhow!("--mode needs value"))?
+                            .clone();
                     }
                     "--hook" => {
                         i += 1;
@@ -150,6 +158,8 @@ pub fn run_plugin_cmd(args: &[String]) -> Result<Value> {
                 "plugins": reports,
             }))
         }
-        other => bail!("unknown plugin subcommand '{other}'; expected search, list, install, remove, or run"),
+        other => bail!(
+            "unknown plugin subcommand '{other}'; expected search, list, install, remove, or run"
+        ),
     }
 }

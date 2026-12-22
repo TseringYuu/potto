@@ -36,7 +36,15 @@ pub fn pack_web(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> R
     let mut ts_rewrites: Vec<(String, String)> = Vec::new();
     let reach = pack_graph::collect_reachable_files_with_warnings(app_dir, manifest)?;
     let reachable = reach.files;
-    export_reachable_files(app_dir, &out_dir, manifest, &cfg, &reachable, &mut exported, &mut ts_rewrites)?;
+    export_reachable_files(
+        app_dir,
+        &out_dir,
+        manifest,
+        &cfg,
+        &reachable,
+        &mut exported,
+        &mut ts_rewrites,
+    )?;
 
     // Copy mirrored offline packages into `__pkg__/`
     let mut web_imports = BTreeMap::new();
@@ -73,7 +81,13 @@ pub fn pack_web(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> R
     // across BOTH user exported JS AND mirrored `__pkg__/*.mjs` modules (e.g. Semi UI),
     // and rewrite bare CSS `@import "pkg/file.css"` in exported user CSS files.
     let mut created_shims = BTreeMap::<String, String>::new();
-    walk_and_finalize_js(&out_dir, &out_dir, &ts_rewrites, &web_imports, &mut created_shims)?;
+    walk_and_finalize_js(
+        &out_dir,
+        &out_dir,
+        &ts_rewrites,
+        &web_imports,
+        &mut created_shims,
+    )?;
     let pkg_out_dir = out_dir.join("__pkg__");
     if pkg_out_dir.is_dir() {
         finalize_pkg_css_imports(&out_dir, &pkg_out_dir, &web_imports, &mut created_shims)?;
@@ -81,14 +95,21 @@ pub fn pack_web(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> R
     let css_shims = created_shims.len();
     exported += css_shims;
 
-    let entry_norm = manifest.entry.trim_start_matches("./").trim_start_matches('/');
+    let entry_norm = manifest
+        .entry
+        .trim_start_matches("./")
+        .trim_start_matches('/');
     let web_entry = rewrite_script_ext(entry_norm);
     let mut index_html = if manifest.is_js_entry() {
         synthesize_js_entry_html(&manifest.name, &web_entry, ".", &web_imports)
     } else {
         let raw = fs::read_to_string(app_dir.join(entry_norm))?;
         let rebased = rebase_nested_html_relative_attrs(&raw, entry_norm);
-        inject_runtime_head(&rewrite_specifiers(&rebased, &ts_rewrites), ".", &web_imports)
+        inject_runtime_head(
+            &rewrite_specifiers(&rebased, &ts_rewrites),
+            ".",
+            &web_imports,
+        )
     };
     if let Some(ref icon_rel) = manifest.icon {
         let lower_html = index_html.to_ascii_lowercase();
@@ -105,7 +126,9 @@ pub fn pack_web(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> R
 
     let mut warnings: Vec<String> = reach.warnings;
     if !manifest.permissions.exec.is_empty() {
-        warnings.push("app.toml declares [permissions].exec (unavailable in browser web builds)".into());
+        warnings.push(
+            "app.toml declares [permissions].exec (unavailable in browser web builds)".into(),
+        );
     }
     if manifest.permissions.db {
         warnings.push("app.toml declares [permissions].db (SQLite is desktop-only; check potto.env === 'web' for browser fallback)".into());
@@ -189,13 +212,8 @@ fn finalize_pkg_css_imports(
         {
             if let Ok(raw) = fs::read_to_string(&path) {
                 if raw.contains("/__potto__/css?href=") {
-                    let updated = materialize_css_imports(
-                        &raw,
-                        "../",
-                        out_root,
-                        web_imports,
-                        created_shims,
-                    )?;
+                    let updated =
+                        materialize_css_imports(&raw, "../", out_root, web_imports, created_shims)?;
                     if updated != raw {
                         fs::write(&path, updated)?;
                     }
@@ -293,10 +311,7 @@ fn walk_and_finalize_js(
                 continue;
             }
             walk_and_finalize_js(out_root, &path, ts_rewrites, web_imports, created_shims)?;
-        } else if matches!(
-            path.extension().and_then(|e| e.to_str()),
-            Some("css")
-        ) {
+        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("css")) {
             if let Ok(raw) = fs::read_to_string(&path) {
                 let rel = path.strip_prefix(out_root).unwrap_or(Path::new(""));
                 let depth = rel.components().count().saturating_sub(1);
@@ -324,13 +339,8 @@ fn walk_and_finalize_js(
             };
             let mut updated = rewrite_js_module_specifiers_ast(&raw, &up, ts_rewrites);
             if updated.contains("/__potto__/css?href=") {
-                updated = materialize_css_imports(
-                    &updated,
-                    &up,
-                    out_root,
-                    web_imports,
-                    created_shims,
-                )?;
+                updated =
+                    materialize_css_imports(&updated, &up, out_root, web_imports, created_shims)?;
             }
             if updated != raw {
                 fs::write(&path, updated)?;
@@ -353,9 +363,7 @@ fn materialize_css_imports(
     while let Some(idx) = rest.find(PREFIX) {
         out.push_str(&rest[..idx]);
         let after = &rest[idx + PREFIX.len()..];
-        let end_rel = after
-            .find(['"', '\'', '`'])
-            .unwrap_or(after.len());
+        let end_rel = after.find(['"', '\'', '`']).unwrap_or(after.len());
         let encoded = &after[..end_rel];
         let decoded = percent_decode_str(encoded).decode_utf8_lossy().into_owned();
 
@@ -363,7 +371,10 @@ fn materialize_css_imports(
         let css_from_root = if let Some(pkg_rel) = web_imports.get(&decoded) {
             pkg_rel.trim_start_matches("./").to_string()
         } else {
-            decoded.trim_start_matches('/').trim_start_matches("./").to_string()
+            decoded
+                .trim_start_matches('/')
+                .trim_start_matches("./")
+                .to_string()
         };
 
         let shim_name = created_shims
@@ -373,7 +384,8 @@ fn materialize_css_imports(
                 let fname = format!("css_{}.js", &hash[..10]);
                 // Inside `__potto__/css_xxx.js`, `../<css_from_root>` resolves cleanly even under subpath hosting.
                 let rel_from_potto = format!("../{css_from_root}");
-                let rel_json = serde_json::to_string(&rel_from_potto).unwrap_or_else(|_| "\"\"".into());
+                let rel_json =
+                    serde_json::to_string(&rel_from_potto).unwrap_or_else(|_| "\"\"".into());
                 let shim_src = format!(
                     "const href = new URL({rel_json}, import.meta.url).href;\n\
                      if (!document.querySelector(`link[data-potto-css=\"${{href}}\"]`)) {{\n\
@@ -419,10 +431,16 @@ fn slugify_web_folder(raw: &str) -> String {
 }
 
 fn make_html_paths_relative(html: &str, web_entry: &str) -> String {
-    html.replace("src=\"/__potto__/bridge.js\"", "src=\"./__potto__/bridge.js\"")
-        .replace(&format!("src=\"/{web_entry}\""), &format!("src=\"./{web_entry}\""))
-        .replace("href=\"/", "href=\"./")
-        .replace("src=\"/", "src=\"./")
+    html.replace(
+        "src=\"/__potto__/bridge.js\"",
+        "src=\"./__potto__/bridge.js\"",
+    )
+    .replace(
+        &format!("src=\"/{web_entry}\""),
+        &format!("src=\"./{web_entry}\""),
+    )
+    .replace("href=\"/", "href=\"./")
+    .replace("src=\"/", "src=\"./")
 }
 
 fn rewrite_script_ext(path: &str) -> String {
@@ -551,34 +569,53 @@ mod tests {
 
     #[test]
     fn pack_web_materializes_css_imports_and_embeds_web_bridge() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("potto-web-test-{nanos}"));
         let out = dir.join("out");
         fs::create_dir_all(dir.join("src")).unwrap();
-        fs::write(dir.join("app.toml"), "id = \"dev.test.web\"\nname = \"Web Demo\"\nentry = \"src/main.ts\"\n").unwrap();
+        fs::write(
+            dir.join("app.toml"),
+            "id = \"dev.test.web\"\nname = \"Web Demo\"\nentry = \"src/main.ts\"\n",
+        )
+        .unwrap();
         fs::write(dir.join("src/style.css"), "body { color: green; }\n").unwrap();
-        fs::write(dir.join("src/helper.ts"), "export const msg: string = 'hi';\n").unwrap();
+        fs::write(
+            dir.join("src/helper.ts"),
+            "export const msg: string = 'hi';\n",
+        )
+        .unwrap();
         fs::write(dir.join("src/main.ts"), "import \"./style.css\";\nimport { msg } from \"./helper\";\nexport const x: string = msg;\n").unwrap();
 
         let manifest = AppManifest::load_from_dir(&dir).unwrap();
-        let res = pack_web(&dir, &manifest, &PackOptions {
-            app_dir: dir.clone(),
-            target: "web".into(),
-            out_dir: out.clone(),
-            runtime_bin: None,
-            sign_identity: None,
-            dmg: false,
-            notarize_profile: None,
-            installer: false,
-            download_runtime: false,
-        }).unwrap();
+        let res = pack_web(
+            &dir,
+            &manifest,
+            &PackOptions {
+                app_dir: dir.clone(),
+                target: "web".into(),
+                out_dir: out.clone(),
+                runtime_bin: None,
+                sign_identity: None,
+                dmg: false,
+                notarize_profile: None,
+                installer: false,
+                download_runtime: false,
+            },
+        )
+        .unwrap();
         assert_eq!(res["ok"], true);
         assert_eq!(res["css_shims"], 1);
         let web_dir = out.join("web-demo-web");
         let main_js = fs::read_to_string(web_dir.join("src/main.js")).unwrap();
         assert!(!main_js.contains("/__potto__/css?href="));
         assert!(main_js.contains("../__potto__/css_"));
-        assert!(main_js.contains("\"./helper.js\""), "extensionless import should become .js: {main_js}");
+        assert!(
+            main_js.contains("\"./helper.js\""),
+            "extensionless import should become .js: {main_js}"
+        );
         let bridge = fs::read_to_string(web_dir.join("__potto__/bridge.js")).unwrap();
         assert!(bridge.contains("env: \"web\""));
         let _ = fs::remove_dir_all(&dir);
@@ -593,6 +630,9 @@ console.log(opt, w);
 "#;
         let out = rewrite_js_module_specifiers_ast(js, "../", &[]);
         assert!(out.contains("\"../__pkg__/aaa-svgo.mjs\""), "got: {out}");
-        assert!(out.contains("new URL(\"./workers/calc.js\", import.meta.url)"), "got: {out}");
+        assert!(
+            out.contains("new URL(\"./workers/calc.js\", import.meta.url)"),
+            "got: {out}"
+        );
     }
 }

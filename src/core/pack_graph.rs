@@ -36,11 +36,10 @@ const PACK_HARD_EXCLUDED_DIRS: &[&str] = &[
 ];
 
 const BARE_ASSET_LITERAL_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "avif", "bmp",
-    "mp3", "wav", "ogg", "oga", "flac", "m4a", "aac", "mp4", "m4v", "webm",
-    "woff", "woff2", "ttf", "otf", "eot",
-    "wasm", "glb", "gltf", "bin", "json", "csv", "xml",
-    "glsl", "vert", "frag", "obj", "mtl", "hdr", "exr", "ktx2", "dds", "pdf", "txt", "md",
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "avif", "bmp", "mp3", "wav", "ogg", "oga",
+    "flac", "m4a", "aac", "mp4", "m4v", "webm", "woff", "woff2", "ttf", "otf", "eot", "wasm",
+    "glb", "gltf", "bin", "json", "csv", "xml", "glsl", "vert", "frag", "obj", "mtl", "hdr", "exr",
+    "ktx2", "dds", "pdf", "txt", "md",
 ];
 
 const EXCLUDED_BASENAMES: &[&str] = &[
@@ -138,26 +137,35 @@ pub fn collect_reachable_files_with_warnings(
             "html" | "htm" => {
                 if let Ok(html) = fs::read_to_string(&full) {
                     for candidate in extract_html_refs(&html) {
-                        if let Some(target) = resolve_asset_candidate(app_dir, Path::new(&rel), &candidate, false) {
+                        if let Some(target) =
+                            resolve_asset_candidate(app_dir, Path::new(&rel), &candidate, false)
+                        {
                             enqueue(target, &mut visited, &mut queue);
                         }
                     }
                     for style_block in extract_html_inline_styles(&html) {
                         for candidate in extract_css_refs(&style_block) {
-                            if let Some(target) = resolve_asset_candidate(app_dir, Path::new(&rel), &candidate, false) {
+                            if let Some(target) =
+                                resolve_asset_candidate(app_dir, Path::new(&rel), &candidate, false)
+                            {
                                 enqueue(target, &mut visited, &mut queue);
                             }
                         }
                     }
                     for block in extract_html_inline_scripts(&html) {
-                        let (refs, bare_assets, dyn_prefixes, has_dyn_tpl) = extract_script_refs(Path::new("inline.mjs"), &block);
+                        let (refs, bare_assets, dyn_prefixes, has_dyn_tpl) =
+                            extract_script_refs(Path::new("inline.mjs"), &block);
                         for candidate in refs {
-                            if let Some(target) = resolve_asset_candidate(app_dir, Path::new(&rel), &candidate, true) {
+                            if let Some(target) =
+                                resolve_asset_candidate(app_dir, Path::new(&rel), &candidate, true)
+                            {
                                 enqueue(target, &mut visited, &mut queue);
                             }
                         }
                         for bare in bare_assets {
-                            if let Some(target) = resolve_bare_asset_literal(app_dir, Path::new(&rel), &bare) {
+                            if let Some(target) =
+                                resolve_bare_asset_literal(app_dir, Path::new(&rel), &bare)
+                            {
                                 enqueue(target, &mut visited, &mut queue);
                             }
                         }
@@ -175,7 +183,9 @@ pub fn collect_reachable_files_with_warnings(
             "css" => {
                 if let Ok(css) = fs::read_to_string(&full) {
                     for candidate in extract_css_refs(&css) {
-                        if let Some(target) = resolve_asset_candidate(app_dir, Path::new(&rel), &candidate, false) {
+                        if let Some(target) =
+                            resolve_asset_candidate(app_dir, Path::new(&rel), &candidate, false)
+                        {
                             enqueue(target, &mut visited, &mut queue);
                         }
                     }
@@ -183,14 +193,19 @@ pub fn collect_reachable_files_with_warnings(
             }
             "js" | "mjs" | "jsx" | "ts" | "mts" | "tsx" => {
                 if let Ok(src) = fs::read_to_string(&full) {
-                    let (refs, bare_assets, dyn_prefixes, has_dyn_tpl) = extract_script_refs(Path::new(&rel), &src);
+                    let (refs, bare_assets, dyn_prefixes, has_dyn_tpl) =
+                        extract_script_refs(Path::new(&rel), &src);
                     for candidate in refs {
-                        if let Some(target) = resolve_asset_candidate(app_dir, Path::new(&rel), &candidate, true) {
+                        if let Some(target) =
+                            resolve_asset_candidate(app_dir, Path::new(&rel), &candidate, true)
+                        {
                             enqueue(target, &mut visited, &mut queue);
                         }
                     }
                     for bare in bare_assets {
-                        if let Some(target) = resolve_bare_asset_literal(app_dir, Path::new(&rel), &bare) {
+                        if let Some(target) =
+                            resolve_bare_asset_literal(app_dir, Path::new(&rel), &bare)
+                        {
                             enqueue(target, &mut visited, &mut queue);
                         }
                     }
@@ -357,7 +372,10 @@ fn walk_dir_enqueue(
     }
 }
 
-fn extract_script_refs(rel_path: &Path, source: &str) -> (Vec<String>, Vec<String>, Vec<String>, bool) {
+fn extract_script_refs(
+    rel_path: &Path,
+    source: &str,
+) -> (Vec<String>, Vec<String>, Vec<String>, bool) {
     let mut out = Vec::new();
     let mut bare_assets = Vec::new();
     let mut dynamic_prefixes = Vec::new();
@@ -478,7 +496,11 @@ fn looks_like_bare_asset_literal(s: &str) -> bool {
     }
 }
 
-fn resolve_bare_asset_literal(app_dir: &Path, importer_rel: &Path, raw_ref: &str) -> Option<String> {
+fn resolve_bare_asset_literal(
+    app_dir: &Path,
+    importer_rel: &Path,
+    raw_ref: &str,
+) -> Option<String> {
     let clean = strip_query_hash(raw_ref.trim());
     // Probe relative to importer directory first, then relative to app root (document base).
     let base = importer_rel.parent().unwrap_or_else(|| Path::new(""));
@@ -674,11 +696,7 @@ fn resolve_asset_candidate(
     let clean = strip_query_hash(trimmed);
     let candidate_rel = if let Some(from_root) = clean.strip_prefix('/') {
         clean_components_allow_root(Path::new(from_root))?
-    } else if clean == "."
-        || clean == ".."
-        || clean.starts_with("./")
-        || clean.starts_with("../")
-    {
+    } else if clean == "." || clean == ".." || clean.starts_with("./") || clean.starts_with("../") {
         let base = importer_rel.parent().unwrap_or_else(|| Path::new(""));
         clean_components_allow_root(&base.join(clean))?
     } else if !allow_script_ext_probe {
@@ -752,7 +770,13 @@ fn resolve_asset_candidate(
                 }
             }
         }
-        for idx in ["index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs"] {
+        for idx in [
+            "index.ts",
+            "index.tsx",
+            "index.js",
+            "index.jsx",
+            "index.mjs",
+        ] {
             let with_idx = if candidate_rel.is_empty() {
                 idx.to_string()
             } else {
@@ -776,8 +800,10 @@ fn strip_query_hash(s: &str) -> &str {
 
 fn normalize_rel_str(raw: &str) -> String {
     let norm = raw.trim().replace('\\', "/");
-    clean_components(Path::new(norm.trim_start_matches("./").trim_start_matches('/')))
-        .unwrap_or_default()
+    clean_components(Path::new(
+        norm.trim_start_matches("./").trim_start_matches('/'),
+    ))
+    .unwrap_or_default()
 }
 
 fn normalize_path_to_posix(p: &Path) -> String {
@@ -872,7 +898,11 @@ raw_dirs = ["resources"]
         fs::write(dir.join("README.md"), "# unreferenced readme").unwrap();
         fs::write(dir.join("docs/assets/huge-preview.png"), vec![0u8; 4096]).unwrap();
         fs::write(dir.join("scripts/release.sh"), "#!/bin/sh").unwrap();
-        fs::write(dir.join("resources/helper.mjs"), "import fs from 'node:fs';").unwrap();
+        fs::write(
+            dir.join("resources/helper.mjs"),
+            "import fs from 'node:fs';",
+        )
+        .unwrap();
         fs::write(
             dir.join("index.html"),
             r#"<!doctype html><html><head><script src="/theme-init.js"></script></head><body><script type="module" src="./src/main.tsx"></script></body></html>"#,
@@ -950,12 +980,37 @@ raw_dirs = ["resources"]
 
         let manifest = AppManifest::load_from_dir(&dir).unwrap();
         let report = collect_reachable_files_with_warnings(&dir, &manifest).unwrap();
-        assert!(report.files.contains(&"dist/vendor.js".to_string()), "got: {:?}", report.files);
-        assert!(!report.files.contains(&"dist/unreferenced.js".to_string()), "got: {:?}", report.files);
-        assert!(report.files.contains(&"fonts/display.woff2".to_string()), "got: {:?}", report.files);
-        assert!(report.files.contains(&"LDR_LLL1_0.png".to_string()), "got: {:?}", report.files);
-        assert!(report.files.contains(&"music.mp3".to_string()), "got: {:?}", report.files);
-        assert_eq!(report.warnings.len(), 1, "expected dynamic import warning: {:?}", report.warnings);
+        assert!(
+            report.files.contains(&"dist/vendor.js".to_string()),
+            "got: {:?}",
+            report.files
+        );
+        assert!(
+            !report.files.contains(&"dist/unreferenced.js".to_string()),
+            "got: {:?}",
+            report.files
+        );
+        assert!(
+            report.files.contains(&"fonts/display.woff2".to_string()),
+            "got: {:?}",
+            report.files
+        );
+        assert!(
+            report.files.contains(&"LDR_LLL1_0.png".to_string()),
+            "got: {:?}",
+            report.files
+        );
+        assert!(
+            report.files.contains(&"music.mp3".to_string()),
+            "got: {:?}",
+            report.files
+        );
+        assert_eq!(
+            report.warnings.len(),
+            1,
+            "expected dynamic import warning: {:?}",
+            report.warnings
+        );
         assert!(report.warnings[0].contains("main.js"));
 
         let _ = fs::remove_dir_all(&dir);

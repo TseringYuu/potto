@@ -165,14 +165,21 @@ fn e2e_01_static_syntax_error_blocks() {
     let app = TempApp::new("syntax");
     app.write(
         "index.html",
-        &base_html(r#"<div id="app">hi</div><script type="module" src="./src/main.ts"></script>"#, ""),
+        &base_html(
+            r#"<div id="app">hi</div><script type="module" src="./src/main.ts"></script>"#,
+            "",
+        ),
     );
     app.write("src/main.ts", "export const broken = (((;\n");
 
     let (ok, verdict, _) = app.verify_json(&["--static-only"]);
     assert!(!ok, "expected failure, verdict={verdict}");
     assert_eq!(verdict["ok"], false);
-    assert!(has_blocker(&verdict, "syntax.oxc"), "blockers={:?}", blocker_rules(&verdict));
+    assert!(
+        has_blocker(&verdict, "syntax.oxc"),
+        "blockers={:?}",
+        blocker_rules(&verdict)
+    );
 }
 
 #[test]
@@ -193,14 +200,23 @@ fn e2e_02_static_missing_local_import_and_html_asset() {
     let (ok, verdict, _) = app.verify_json(&["--static-only"]);
     assert!(!ok, "expected failure, verdict={verdict}");
     let rules = blocker_rules(&verdict);
-    assert!(rules.iter().any(|r| r == "static.missing_local_import"), "rules={rules:?}");
-    assert!(rules.iter().any(|r| r == "static.missing_html_asset"), "rules={rules:?}");
+    assert!(
+        rules.iter().any(|r| r == "static.missing_local_import"),
+        "rules={rules:?}"
+    );
+    assert!(
+        rules.iter().any(|r| r == "static.missing_html_asset"),
+        "rules={rules:?}"
+    );
 }
 
 #[test]
 fn e2e_03_static_invalid_verify_spec_caught_in_static_only() {
     let app = TempApp::new("invalid-spec");
-    app.write("index.html", &base_html(r#"<main><h1>Healthy App</h1></main>"#, ""));
+    app.write(
+        "index.html",
+        &base_html(r#"<main><h1>Healthy App</h1></main>"#, ""),
+    );
     app.write(
         "potto.verify.toml",
         r#"
@@ -223,8 +239,14 @@ ensures = ["exists('h1')"]
     let (ok, verdict, _) = app.verify_json(&["--static-only"]);
     assert!(!ok, "expected spec failure, verdict={verdict}");
     let rules = blocker_rules(&verdict);
-    let spec_err_count = rules.iter().filter(|r| r.as_str() == "spec.invalid_contract").count();
-    assert!(spec_err_count >= 4, "expected >=4 spec.invalid_contract errors, got {rules:?}");
+    let spec_err_count = rules
+        .iter()
+        .filter(|r| r.as_str() == "spec.invalid_contract")
+        .count();
+    assert!(
+        spec_err_count >= 4,
+        "expected >=4 spec.invalid_contract errors, got {rules:?}"
+    );
 }
 
 #[test]
@@ -239,7 +261,10 @@ net = ["api.example.com"]
     );
     app.write(
         "index.html",
-        &base_html(r#"<div id="app">hi</div><script type="module" src="./main.ts"></script>"#, ""),
+        &base_html(
+            r#"<div id="app">hi</div><script type="module" src="./main.ts"></script>"#,
+            "",
+        ),
     );
     app.write(
         "main.ts",
@@ -260,7 +285,10 @@ export async function run() {
         .iter()
         .filter(|b| b["rule"] == "permissions.undeclared_api")
         .collect();
-    assert!(perm_errs.len() >= 2, "expected exec + net policy errors, got {perm_errs:?}");
+    assert!(
+        perm_errs.len() >= 2,
+        "expected exec + net policy errors, got {perm_errs:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -336,9 +364,16 @@ fn e2e_07_ui_broken_image_with_forced_css_dimensions() {
 
     let (ok, verdict, _) = app.verify_json(&["--wait-ms", "200"]);
     assert!(!ok, "expected broken image failure, verdict={verdict}");
-    assert!(has_blocker(&verdict, "ui.broken_image"), "blockers={:?}", blocker_rules(&verdict));
     assert!(
-        verdict["viewports"][0]["broken_images"].as_u64().unwrap_or(0) >= 1,
+        has_blocker(&verdict, "ui.broken_image"),
+        "blockers={:?}",
+        blocker_rules(&verdict)
+    );
+    assert!(
+        verdict["viewports"][0]["broken_images"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
         "expected viewports[0].broken_images >= 1, got {}",
         verdict["viewports"]
     );
@@ -354,7 +389,11 @@ fn e2e_08_ui_empty_root_white_screen() {
 
     let (ok, verdict, _) = app.verify_json(&[]);
     assert!(!ok, "expected empty root failure, verdict={verdict}");
-    assert!(has_blocker(&verdict, "ui.empty_root"), "blockers={:?}", blocker_rules(&verdict));
+    assert!(
+        has_blocker(&verdict, "ui.empty_root"),
+        "blockers={:?}",
+        blocker_rules(&verdict)
+    );
 }
 
 #[test]
@@ -377,7 +416,10 @@ fn e2e_09_ui_blank_solid_screenshot_trap_without_screenshot_flag() {
 
     // Note: NO --screenshot flag passed! Blank-screenshot guard must still catch it automatically.
     let (ok, verdict, _) = app.verify_json(&["--wait-ms", "150"]);
-    assert!(!ok, "expected ui.blank_screenshot failure, verdict={verdict}");
+    assert!(
+        !ok,
+        "expected ui.blank_screenshot failure, verdict={verdict}"
+    );
     assert!(
         has_blocker(&verdict, "ui.blank_screenshot"),
         "blockers={:?}",
@@ -413,7 +455,11 @@ fn e2e_10_ui_overlap_caught_past_200_dom_nodes() {
 
     let (ok, verdict, _) = app.verify_json(&["--wait-ms", "150"]);
     assert!(!ok, "expected deep overlap failure, verdict={verdict}");
-    assert!(has_blocker(&verdict, "ui.no_overlap"), "blockers={:?}", blocker_rules(&verdict));
+    assert!(
+        has_blocker(&verdict, "ui.no_overlap"),
+        "blockers={:?}",
+        blocker_rules(&verdict)
+    );
 }
 
 #[test]
@@ -441,7 +487,10 @@ fn e2e_11_ui_placeholder_leak_catches_nan_and_object_object() {
         .iter()
         .filter(|b| b["rule"] == "ui.placeholder_leak")
         .count();
-    assert!(leak_count >= 2, "expected >=2 ui.placeholder_leak blockers, verdict={verdict}");
+    assert!(
+        leak_count >= 2,
+        "expected >=2 ui.placeholder_leak blockers, verdict={verdict}"
+    );
 }
 
 #[test]
@@ -464,9 +513,18 @@ fn e2e_12_strict_catches_mobile_overflow_blank_canvas_and_truncation() {
     let (ok, verdict, _) = app.verify_json(&["--profile", "strict", "--viewport", "375x812"]);
     assert!(!ok, "expected strict layout failures, verdict={verdict}");
     let rules = blocker_rules(&verdict);
-    assert!(rules.iter().any(|r| r == "ui.viewport_overflow_x"), "rules={rules:?}");
-    assert!(rules.iter().any(|r| r == "ui.blank_canvas"), "rules={rules:?}");
-    assert!(rules.iter().any(|r| r == "ui.no_text_truncation"), "rules={rules:?}");
+    assert!(
+        rules.iter().any(|r| r == "ui.viewport_overflow_x"),
+        "rules={rules:?}"
+    );
+    assert!(
+        rules.iter().any(|r| r == "ui.blank_canvas"),
+        "rules={rules:?}"
+    );
+    assert!(
+        rules.iter().any(|r| r == "ui.no_text_truncation"),
+        "rules={rules:?}"
+    );
 }
 
 #[test]
@@ -491,7 +549,10 @@ fn e2e_13_runtime_stylesheet_load_failure_caught() {
     let (ok, verdict, _) = app.verify_json(&["--wait-ms", "200"]);
     assert!(!ok, "expected stylesheet failure, verdict={verdict}");
     let rules = blocker_rules(&verdict);
-    assert!(rules.iter().any(|r| r == "runtime.stylesheet_failed"), "rules={rules:?}");
+    assert!(
+        rules.iter().any(|r| r == "runtime.stylesheet_failed"),
+        "rules={rules:?}"
+    );
 }
 
 #[test]
@@ -514,15 +575,22 @@ fn e2e_14_migrated_profile_blocks_blank_screen_typeerror() {
     );
 
     let (ok, verdict, _) = app.verify_json(&["--profile", "migrated", "--wait-ms", "150"]);
-    assert!(!ok, "migrated profile must still block blank-screen crash, verdict={verdict}");
+    assert!(
+        !ok,
+        "migrated profile must still block blank-screen crash, verdict={verdict}"
+    );
     let rules = blocker_rules(&verdict);
     assert!(
-        rules.iter().any(|r| r == "ui.empty_root" || r == "runtime.uncaught_error"),
+        rules
+            .iter()
+            .any(|r| r == "ui.empty_root" || r == "runtime.uncaught_error"),
         "rules={rules:?}"
     );
     // Static eval should be advisory in migrated, not blocker
     assert!(
-        advisory_rules(&verdict).iter().any(|r| r == "csp.no_dynamic_eval"),
+        advisory_rules(&verdict)
+            .iter()
+            .any(|r| r == "csp.no_dynamic_eval"),
         "advisories={:?}",
         advisory_rules(&verdict)
     );
@@ -568,14 +636,20 @@ ensures = ["clickable('#covered-btn')"]
     );
 
     let (ok, verdict, _) = app.verify_json(&[]);
-    assert!(!ok, "expected occluded clickable() contract to fail, verdict={verdict}");
+    assert!(
+        !ok,
+        "expected occluded clickable() contract to fail, verdict={verdict}"
+    );
     let contracts = verdict["contracts"].as_array().unwrap();
     assert_eq!(contracts[0]["name"], "ancestor_opacity_is_not_visible");
     assert_eq!(contracts[0]["ok"], true, "contract 0={}", contracts[0]);
     assert_eq!(contracts[1]["name"], "occluded_button_must_fail_clickable");
     assert_eq!(contracts[1]["ok"], false);
     let err = contracts[1]["error"].as_str().unwrap_or("");
-    assert!(err.contains("occluded"), "expected 'occluded' diagnostic, got: {err}");
+    assert!(
+        err.contains("occluded"),
+        "expected 'occluded' diagnostic, got: {err}"
+    );
 }
 
 #[test]
@@ -610,7 +684,11 @@ fn e2e_16_visual_diff_detects_regression_and_mask_selectors_isolates_clock() {
     app.write("index.html", &make_page("23:59:59", "#1d4ed8"));
     let (ok2, v2, _) = app.verify_json(&["--baseline", &baseline_str, "--max-diff-pct", "0.01"]);
     assert!(!ok2, "unmasked clock change should fail visual diff: {v2}");
-    assert!(has_blocker(&v2, "ui.visual_regression"), "blockers={:?}", blocker_rules(&v2));
+    assert!(
+        has_blocker(&v2, "ui.visual_regression"),
+        "blockers={:?}",
+        blocker_rules(&v2)
+    );
 
     // 3. Add `mask_selectors = [".live-clock"]` -> same clock diff MUST PASS
     app.write(
@@ -636,7 +714,10 @@ max_diff_pct = 0.05
     let (ok4, v4, _) = app.verify_json(&["--baseline", &baseline_str, "--diff-out", &diff_out_str]);
     assert!(!ok4, "unmasked banner color regression must fail: {v4}");
     assert!(has_blocker(&v4, "ui.visual_regression"));
-    assert!(diff_out.is_file(), "expected diff highlight PNG to be generated");
+    assert!(
+        diff_out.is_file(),
+        "expected diff highlight PNG to be generated"
+    );
 }
 
 #[test]
@@ -662,11 +743,17 @@ fn e2e_17_fuzz_catches_hidden_secondary_tab_crash() {
 
     // Without fuzzing, Layer 2 passes because the bug is behind an unclicked button
     let (ok_no_fuzz, v_plain, _) = app.verify_json(&[]);
-    assert!(ok_no_fuzz, "landing page should pass without fuzz: {v_plain}");
+    assert!(
+        ok_no_fuzz,
+        "landing page should pass without fuzz: {v_plain}"
+    );
 
     // With fuzzing, the hidden button crash is caught deterministically!
     let (ok_fuzz, v_fuzz, _) = app.verify_json(&["--fuzz", "6", "--fuzz-seed", "42"]);
-    assert!(!ok_fuzz, "fuzzing should catch hidden button crash: {v_fuzz}");
+    assert!(
+        !ok_fuzz,
+        "fuzzing should catch hidden button crash: {v_fuzz}"
+    );
     assert!(
         has_blocker(&v_fuzz, "fuzz.runtime_exception"),
         "blockers={:?}",
@@ -766,7 +853,10 @@ ensures = [
 #[test]
 fn e2e_19_regression_flag_and_pack_verified_stale_gate() {
     let app = TempApp::new("regression-pack");
-    app.write("index.html", &base_html(r#"<main><h1>Healthy v1</h1></main>"#, ""));
+    app.write(
+        "index.html",
+        &base_html(r#"<main><h1>Healthy v1</h1></main>"#, ""),
+    );
 
     // 1. Passing verify -> regression: false
     let (ok1, v1, _) = app.verify_json(&[]);
@@ -783,20 +873,38 @@ fn e2e_19_regression_flag_and_pack_verified_stale_gate() {
     );
 
     // 3. Edit source without re-verifying -> `pack --verified` MUST reject stale verdict!
-    app.write("index.html", &base_html(r#"<main><h1>Edited v2</h1></main>"#, ""));
+    app.write(
+        "index.html",
+        &base_html(r#"<main><h1>Edited v2</h1></main>"#, ""),
+    );
     let pack_stale = app.run_potto(&["pack", ".", "--target", "web", "--verified"]);
-    assert!(!pack_stale.status.success(), "pack --verified must reject stale source edits");
+    assert!(
+        !pack_stale.status.success(),
+        "pack --verified must reject stale source edits"
+    );
 
     // 4. Introduce a breaking bug -> verify reports `regression: true` + `rollback_hint`
-    app.write("index.html", &base_html(r#"<main><h1>Broken: $NaN</h1></main>"#, ""));
+    app.write(
+        "index.html",
+        &base_html(r#"<main><h1>Broken: $NaN</h1></main>"#, ""),
+    );
     let (ok_reg, v_reg, _) = app.verify_json(&[]);
     assert!(!ok_reg);
-    assert_eq!(v_reg["regression"], true, "expected regression=true, verdict={v_reg}");
-    assert!(v_reg["rollback_hint"].is_string(), "expected rollback_hint, verdict={v_reg}");
+    assert_eq!(
+        v_reg["regression"], true,
+        "expected regression=true, verdict={v_reg}"
+    );
+    assert!(
+        v_reg["rollback_hint"].is_string(),
+        "expected rollback_hint, verdict={v_reg}"
+    );
 
     // 5. `pack --verified` rejects failed verdict
     let pack_fail = app.run_potto(&["pack", ".", "--target", "web", "--verified"]);
-    assert!(!pack_fail.status.success(), "pack --verified must reject failed verdict");
+    assert!(
+        !pack_fail.status.success(),
+        "pack --verified must reject failed verdict"
+    );
 }
 
 #[test]
@@ -917,7 +1025,10 @@ ensures = [
     assert_eq!(verdict["viewports"].as_array().unwrap().len(), 2);
     assert!(init_shot.is_file(), "initial screenshot missing");
     assert!(final_shot.is_file(), "final screenshot missing");
-    assert!(app.path().join("contract_theme.png").is_file(), "per-contract screenshot missing");
+    assert!(
+        app.path().join("contract_theme.png").is_file(),
+        "per-contract screenshot missing"
+    );
     // Source hash must remain fresh for `pack --verified` even though screenshots were written inside app_dir!
     let pack = app.run_potto(&["pack", ".", "--target", "web", "--verified"]);
     assert!(
@@ -930,7 +1041,10 @@ ensures = [
 #[test]
 fn e2e_21_zero_orphan_host_processes_after_ephemeral_verify() {
     let app = TempApp::new("zero-orphan");
-    app.write("index.html", &base_html(r#"<main><h1>Clean Exit</h1></main>"#, ""));
+    app.write(
+        "index.html",
+        &base_html(r#"<main><h1>Clean Exit</h1></main>"#, ""),
+    );
 
     let (ok, verdict, _) = app.verify_json(&[]);
     assert!(ok, "verify failed: {verdict}");
@@ -939,14 +1053,20 @@ fn e2e_21_zero_orphan_host_processes_after_ephemeral_verify() {
     {
         // Give the OS a brief moment to reap the terminated child
         std::thread::sleep(std::time::Duration::from_millis(120));
-        let ps = Command::new("ps").args(["-ax", "-o", "command="]).output().unwrap();
+        let ps = Command::new("ps")
+            .args(["-ax", "-o", "command="])
+            .output()
+            .unwrap();
         let out = String::from_utf8_lossy(&ps.stdout);
         let needle = app.path().to_string_lossy();
         let leaked: Vec<&str> = out
             .lines()
             .filter(|l| l.contains("__host") && l.contains(needle.as_ref()))
             .collect();
-        assert!(leaked.is_empty(), "found leaked potto __host process: {leaked:?}");
+        assert!(
+            leaked.is_empty(),
+            "found leaked potto __host process: {leaked:?}"
+        );
     }
 }
 
@@ -978,7 +1098,10 @@ fn e2e_22_true_negative_fixed_overlay_and_pointer_none_badge_no_false_overlap() 
     );
 
     let (ok, verdict, _) = app.verify_json(&[]);
-    assert!(ok, "intentional overlay/badge triggered false positive: {verdict}");
+    assert!(
+        ok,
+        "intentional overlay/badge triggered false positive: {verdict}"
+    );
     assert_eq!(verdict["summary"]["blockers"], 0);
 }
 
@@ -1006,7 +1129,10 @@ fn e2e_23_true_negative_code_blocks_and_sql_null_no_placeholder_false_positive()
     );
 
     let (ok, verdict, _) = app.verify_json(&["--profile", "strict"]);
-    assert!(ok, "code/SQL NULL triggered placeholder false positive: {verdict}");
+    assert!(
+        ok,
+        "code/SQL NULL triggered placeholder false positive: {verdict}"
+    );
     assert_eq!(verdict["summary"]["blockers"], 0);
 }
 
@@ -1045,7 +1171,10 @@ ensures = ["canvas_non_blank('#chart')"]
     );
 
     let (ok, verdict, _) = app.verify_json(&["--profile", "strict"]);
-    assert!(ok, "thin 2px canvas line triggered false blank_canvas: {verdict}");
+    assert!(
+        ok,
+        "thin 2px canvas line triggered false blank_canvas: {verdict}"
+    );
     assert_eq!(verdict["summary"]["blockers"], 0);
 }
 
@@ -1125,7 +1254,10 @@ reason = "Optional avatar may not exist locally"
     );
 
     let (ok, verdict, _) = app.verify_json(&["--wait-ms", "150"]);
-    assert!(ok, "targeted allow + data-potto-ignore-image should pass: {verdict}");
+    assert!(
+        ok,
+        "targeted allow + data-potto-ignore-image should pass: {verdict}"
+    );
     assert_eq!(verdict["summary"]["blockers"], 0);
     assert!(
         verdict["summary"]["exempted"].as_u64().unwrap_or(0) >= 1,
@@ -1194,7 +1326,9 @@ fn e2e_28_ui_font_load_failure_caught() {
     assert!(!ok, "strict verify should catch missing font: {verdict}");
     let rules = blocker_rules(&verdict);
     assert!(
-        rules.iter().any(|r| r == "ui.font_load_failed" || r == "runtime.missing_local_resource"),
+        rules
+            .iter()
+            .any(|r| r == "ui.font_load_failed" || r == "runtime.missing_local_resource"),
         "rules={rules:?}"
     );
 }
@@ -1281,7 +1415,7 @@ fn e2e_30_contract_type_fill_key_scroll_and_eval_js_actions() {
 name = "form_type_enter_fill_scroll_and_eval"
 requires = [
   "count('.task-item') == 0",
-  "js(location.href.startsWith('potto://'))",
+  "js(location.href.startsWith('potto://') || location.href.startsWith('https://potto.'))",
 ]
 actions = [
   { op = "fill", target = "#task-input", value = "Buy milk" },
@@ -1353,7 +1487,10 @@ ensures = ["text('#counter') == '8'"]
     assert_eq!(contracts[0]["stage"], "requires");
     assert_eq!(contracts[0]["requires"][0]["actual"], "7");
     assert_eq!(contracts[1]["stage"], "actions");
-    assert!(contracts[1]["error"].as_str().unwrap_or("").contains("does-not-exist"));
+    assert!(contracts[1]["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("does-not-exist"));
     assert_eq!(contracts[2]["stage"], "ensures");
     assert_eq!(contracts[2]["ensures"][0]["actual"], "7");
 }
@@ -1375,8 +1512,12 @@ fn e2e_32_multi_viewport_cli_override_reports_per_viewport_overflow_accurately()
         ),
     );
 
-    let (ok, verdict, _) = app.verify_json(&["--profile", "strict", "--viewport", "1280x800,375x812"]);
-    assert!(!ok, "expected 375x812 overflow blocker in strict: {verdict}");
+    let (ok, verdict, _) =
+        app.verify_json(&["--profile", "strict", "--viewport", "1280x800,375x812"]);
+    assert!(
+        !ok,
+        "expected 375x812 overflow blocker in strict: {verdict}"
+    );
     let vps = verdict["viewports"].as_array().unwrap();
     assert_eq!(vps.len(), 2, "viewports={vps:?}");
     assert_eq!(vps[0]["viewport"], "1280x800");

@@ -12,22 +12,54 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             runtime_bin: potto-runtime
             pack_target: macos
+            max_runtime_bytes: 2097152
           - os: windows-latest
             runtime_bin: potto-runtime.exe
             pack_target: windows
+            max_runtime_bytes: 3670016
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run unit tests
-        run: cargo test --locked
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --check
+
+      - name: Verify skills sync & manifest version consistency
+        shell: bash
+        run: |
+          set -euo pipefail
+          diff -rq skills .agents/skills
+          PY=$(command -v python3 >/dev/null 2>&1 && echo python3 || echo python)
+          "$PY" - <<'PY'
+          import json, re, pathlib
+          cargo = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          ver = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M).group(1)
+          checks = [
+              (".claude-plugin/plugin.json", json.loads(pathlib.Path(".claude-plugin/plugin.json").read_text())["version"]),
+              (".claude-plugin/marketplace.json (meta)", json.loads(pathlib.Path(".claude-plugin/marketplace.json").read_text())["metadata"]["version"]),
+              (".claude-plugin/marketplace.json (plugin)", json.loads(pathlib.Path(".claude-plugin/marketplace.json").read_text())["plugins"][0]["version"]),
+              ("packaging/mcp-server.json", json.loads(pathlib.Path("packaging/mcp-server.json").read_text())["version"]),
+              ("packaging/homebrew/potto.rb", re.search(r'version\s+"([^"]+)"', pathlib.Path("packaging/homebrew/potto.rb").read_text()).group(1)),
+              ("llms.txt", re.search(r'^Current version:\s*(\S+)', pathlib.Path("llms.txt").read_text(), re.M).group(1)),
+          ]
+          bad = [(k, v) for k, v in checks if v != ver]
+          if bad:
+              raise SystemExit(f"Version mismatch against Cargo.toml ({ver}): {bad}")
+          print(f"All manifests aligned at v{ver}")
+          PY
+
+      - name: Run unit tests (bins)
+        run: cargo test --locked --bins
+
+      - name: Run live WebView E2E tests (verify_e2e)
+        run: cargo test --locked --test verify_e2e -- --test-threads=2
 
       - name: Run clippy (-D warnings)
         run: cargo clippy --all-targets -- -D warnings
@@ -35,17 +67,27 @@ jobs:
       - name: Build dev CLI & standalone runtime stub
         shell: bash
         run: |
-          cargo build --release --bin potto
+          set -euo pipefail
+          cargo build --release --locked --bin potto
           if [[ "${{ matrix.os }}" == windows-* ]]; then
-            cargo build --release --bin potto-runtime --no-default-features --features sqlite-bundled
+            cargo build --release --locked --bin potto-runtime --no-default-features --features sqlite-bundled
           else
-            cargo build --release --bin potto-runtime --no-default-features
+            cargo build --release --locked --bin potto-runtime --no-default-features
           fi
 
-      - name: Stage binaries side-by-side
+      - name: Check potto-runtime binary size budget
         shell: bash
         run: |
+          set -euo pipefail
           ls -lh target/release/potto* || true
+          RT="target/release/${{ matrix.runtime_bin }}"
+          SIZE=$(wc -c < "$RT" | tr -d ' ')
+          LIMIT="${{ matrix.max_runtime_bytes }}"
+          echo "potto-runtime size: ${SIZE} bytes (limit: ${LIMIT} bytes)"
+          if [ "$SIZE" -gt "$LIMIT" ]; then
+            echo "::error::potto-runtime (${SIZE} B) exceeded size budget (${LIMIT} B)"
+            exit 1
+          fi
 
       - name: Headless WebView E2E verify & verified pack
         shell: bash

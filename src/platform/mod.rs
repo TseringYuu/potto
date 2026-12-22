@@ -17,5 +17,7 @@ pub fn capture_png(
     _webview: &wry::WebView,
     tx: tokio::sync::oneshot::Sender<Result<Vec<u8>, String>>,
 ) {
-    let _ = tx.send(Err("native screenshot is not yet implemented on this OS".into()));
+    let _ = tx.send(Err(
+        "native screenshot is not yet implemented on this OS".into()
+    ));
 }

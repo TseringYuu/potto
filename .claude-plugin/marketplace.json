@@ -6,14 +6,14 @@
   },
   "metadata": {
     "description": "A minimal app builder and runtime (macOS, Windows & Web) — zero Node.js, headless verification, and Vite migration.",
-    "version": "0.7.0"
+    "version": "0.8.0"
   },
   "plugins": [
     {
       "name": "potto",
       "source": "./",
       "description": "Build, headlessly verify, migrate (Node+Vite+React), and package cross-platform macOS, Windows, and static Web apps with zero Node.js.",
-      "version": "0.7.0",
+      "version": "0.8.0",
       "keywords": ["desktop", "webview", "zero-node", "vite-migration", "macos", "windows", "web", "mcp"],
       "license": "MIT"
     }

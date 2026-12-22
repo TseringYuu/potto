@@ -363,7 +363,10 @@ mod tests {
 
     #[test]
     fn writes_and_dedups_potto_sys_dts() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("potto-dts-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
 
@@ -371,7 +374,8 @@ mod tests {
         assert!(p.is_file());
         let txt = fs::read_to_string(&p).unwrap();
         assert!(txt.contains("declare module \"potto:sys\""));
-        assert!(txt.contains("which(program: string): Promise<{ found: boolean; path: string | null }>"));
+        assert!(txt
+            .contains("which(program: string): Promise<{ found: boolean; path: string | null }>"));
         assert!(txt.contains("exists(path: string): Promise<PottoFsExists>"));
 
         // Second call is idempotent

@@ -65,7 +65,10 @@ define_class!(
     }
 );
 
-fn ensure_action_target(mtm: MainThreadMarker, proxy: &EventLoopProxy<HostEvent>) -> Retained<PottoActionTarget> {
+fn ensure_action_target(
+    mtm: MainThreadMarker,
+    proxy: &EventLoopProxy<HostEvent>,
+) -> Retained<PottoActionTarget> {
     ACTION_PROXY.with(|p| {
         *p.borrow_mut() = Some(proxy.clone());
     });
@@ -238,7 +241,10 @@ fn populate_menu_items(
     next_tag: &mut isize,
 ) {
     for raw in items {
-        let is_sep = raw.get("separator").and_then(Value::as_bool).unwrap_or(false)
+        let is_sep = raw
+            .get("separator")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
             || raw.get("type").and_then(Value::as_str) == Some("separator");
         if is_sep {
             menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -255,7 +261,11 @@ fn populate_menu_items(
         // Built-in macOS responder roles (undo/redo/cut/copy/paste/selectAll/minimize/close/quit)
         if let Some(role) = raw.get("role").and_then(Value::as_str) {
             if let Some((sel_role, def_key, def_mod)) = macos_role_selector(role) {
-                let k = if key_equiv.is_empty() { def_key } else { key_equiv.as_str() };
+                let k = if key_equiv.is_empty() {
+                    def_key
+                } else {
+                    key_equiv.as_str()
+                };
                 let m = if key_equiv.is_empty() { def_mod } else { mods };
                 add_item(mtm, menu, label, sel_role, k, m);
                 continue;
@@ -314,7 +324,9 @@ fn populate_menu_items(
     }
 }
 
-fn macos_role_selector(role: &str) -> Option<(objc2::runtime::Sel, &'static str, NSEventModifierFlags)> {
+fn macos_role_selector(
+    role: &str,
+) -> Option<(objc2::runtime::Sel, &'static str, NSEventModifierFlags)> {
     match role.to_ascii_lowercase().as_str() {
         "undo" => Some((sel!(undo:), "z", NSEventModifierFlags::Command)),
         "redo" => Some((
@@ -326,7 +338,11 @@ fn macos_role_selector(role: &str) -> Option<(objc2::runtime::Sel, &'static str,
         "copy" => Some((sel!(copy:), "c", NSEventModifierFlags::Command)),
         "paste" => Some((sel!(paste:), "v", NSEventModifierFlags::Command)),
         "selectall" | "select_all" => Some((sel!(selectAll:), "a", NSEventModifierFlags::Command)),
-        "minimize" => Some((sel!(performMiniaturize:), "m", NSEventModifierFlags::Command)),
+        "minimize" => Some((
+            sel!(performMiniaturize:),
+            "m",
+            NSEventModifierFlags::Command,
+        )),
         "close" => Some((sel!(performClose:), "w", NSEventModifierFlags::Command)),
         "quit" => Some((sel!(terminate:), "q", NSEventModifierFlags::Command)),
         "hide" => Some((sel!(hide:), "h", NSEventModifierFlags::Command)),
@@ -411,7 +427,14 @@ fn append_default_app_menu(mtm: MainThreadMarker, main_menu: &NSMenu, app_name: 
 fn append_default_edit_menu(mtm: MainThreadMarker, main_menu: &NSMenu) {
     let edit_menu_item = NSMenuItem::new(mtm);
     let edit_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Edit"));
-    add_item(mtm, &edit_menu, "Undo", sel!(undo:), "z", NSEventModifierFlags::Command);
+    add_item(
+        mtm,
+        &edit_menu,
+        "Undo",
+        sel!(undo:),
+        "z",
+        NSEventModifierFlags::Command,
+    );
     add_item(
         mtm,
         &edit_menu,
@@ -421,9 +444,30 @@ fn append_default_edit_menu(mtm: MainThreadMarker, main_menu: &NSMenu) {
         NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
     );
     edit_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add_item(mtm, &edit_menu, "Cut", sel!(cut:), "x", NSEventModifierFlags::Command);
-    add_item(mtm, &edit_menu, "Copy", sel!(copy:), "c", NSEventModifierFlags::Command);
-    add_item(mtm, &edit_menu, "Paste", sel!(paste:), "v", NSEventModifierFlags::Command);
+    add_item(
+        mtm,
+        &edit_menu,
+        "Cut",
+        sel!(cut:),
+        "x",
+        NSEventModifierFlags::Command,
+    );
+    add_item(
+        mtm,
+        &edit_menu,
+        "Copy",
+        sel!(copy:),
+        "c",
+        NSEventModifierFlags::Command,
+    );
+    add_item(
+        mtm,
+        &edit_menu,
+        "Paste",
+        sel!(paste:),
+        "v",
+        NSEventModifierFlags::Command,
+    );
     add_item(
         mtm,
         &edit_menu,

@@ -177,7 +177,9 @@ fn peer_pins_for_spec(
                 }
                 "pinia" | "vue-router" => spec_pkg.contains("vue") || spec_pkg.contains("pinia"),
                 "markdown-it" => spec_pkg.starts_with("markdown-it-"),
-                "codemirror" => spec_pkg.starts_with("@codemirror/") || spec_pkg.starts_with("codemirror-"),
+                "codemirror" => {
+                    spec_pkg.starts_with("@codemirror/") || spec_pkg.starts_with("codemirror-")
+                }
                 "prosemirror-state" | "prosemirror-view" | "prosemirror-model" => {
                     spec_pkg.starts_with("prosemirror-") || spec_pkg.starts_with("@tiptap/")
                 }
@@ -188,7 +190,8 @@ fn peer_pins_for_spec(
                 }
                 "chart.js" => spec_pkg.contains("chartjs") || spec_pkg.contains("chart.js"),
                 "echarts" => spec_pkg.contains("echarts"),
-                "react" | "react-dom" | "preact" | "vue" | "zustand" | "framer-motion" | "motion" => true,
+                "react" | "react-dom" | "preact" | "vue" | "zustand" | "framer-motion"
+                | "motion" => true,
                 _ => false,
             }
         })
@@ -291,7 +294,10 @@ fn is_shared_family_core(dep_key: &str, deps: &BTreeMap<String, String>) -> bool
     false
 }
 
-pub(super) fn build_on_demand_roots(manifest: &AppManifest, scan: &AppImportScan) -> Vec<RootEntry> {
+pub(super) fn build_on_demand_roots(
+    manifest: &AppManifest,
+    scan: &AppImportScan,
+) -> Vec<RootEntry> {
     let registry = manifest.effective_registry();
     let all_ext = collect_externals(manifest);
     let all_pins = collect_peer_pins(manifest);
@@ -455,7 +461,13 @@ pub(super) async fn mirror_all(
                         _ => seg.to_string(),
                     }
                 } else {
-                    seg.split('/').next().unwrap_or(seg).split('@').next().unwrap_or(seg).to_string()
+                    seg.split('/')
+                        .next()
+                        .unwrap_or(seg)
+                        .split('@')
+                        .next()
+                        .unwrap_or(seg)
+                        .to_string()
                 };
                 *pkg_counts.entry(pkg).or_default() += 1;
             }
@@ -548,7 +560,9 @@ pub(super) async fn mirror_all(
                         if let Some(child_url) =
                             resolve_css_remote_url(&final_url, &raw_ref, &registry, &manifest.deps)
                         {
-                            if !url_to_local.contains_key(&child_url) && enqueued.insert(child_url.clone()) {
+                            if !url_to_local.contains_key(&child_url)
+                                && enqueued.insert(child_url.clone())
+                            {
                                 queue.push_back(child_url);
                             }
                         }
@@ -584,11 +598,16 @@ pub(super) async fn mirror_all(
                     if let Some(ref wanted_set) = wanted {
                         match analyze_and_prune_barrel(text, wanted_set) {
                             BarrelAction::Passthrough(target_spec) => {
-                                if let Some(child_url) = resolve_remote_spec(&final_url, &target_spec) {
+                                if let Some(child_url) =
+                                    resolve_remote_spec(&final_url, &target_spec)
+                                {
                                     forwarded_target = Some((child_url, wanted_set.clone()));
                                 }
                             }
-                            BarrelAction::StripPreloadsAndPassthrough { target, stripped_js } => {
+                            BarrelAction::StripPreloadsAndPassthrough {
+                                target,
+                                stripped_js,
+                            } => {
                                 if let Some(child_url) = resolve_remote_spec(&final_url, &target) {
                                     forwarded_target = Some((child_url, wanted_set.clone()));
                                 }
@@ -618,7 +637,11 @@ pub(super) async fn mirror_all(
                                     final_url = tfu;
                                     bytes = tbytes;
                                     content_type = tct;
-                                    local_name = local_filename_for(&final_url, &content_type, Some(wanted_set));
+                                    local_name = local_filename_for(
+                                        &final_url,
+                                        &content_type,
+                                        Some(wanted_set),
+                                    );
                                     stats.pruned_barrels += 1;
                                 }
                             }
@@ -675,14 +698,20 @@ pub(super) async fn mirror_all(
                             js_imported_urls.insert(child_url.clone());
                             if let Some((ref f_url, ref f_wanted)) = forwarded_target {
                                 if &child_url == f_url {
-                                    merge_wanted(&mut wanted_by_url, &child_url, Some(f_wanted.clone()));
+                                    merge_wanted(
+                                        &mut wanted_by_url,
+                                        &child_url,
+                                        Some(f_wanted.clone()),
+                                    );
                                 } else {
                                     merge_wanted(&mut wanted_by_url, &child_url, None);
                                 }
                             } else {
                                 merge_wanted(&mut wanted_by_url, &child_url, None);
                             }
-                            if !url_to_local.contains_key(&child_url) && enqueued.insert(child_url.clone()) {
+                            if !url_to_local.contains_key(&child_url)
+                                && enqueued.insert(child_url.clone())
+                            {
                                 queue.push_back(child_url);
                             }
                         } else if is_bare_specifier(&spec)
@@ -706,18 +735,22 @@ pub(super) async fn mirror_all(
                                 let ext = externals_for_spec(&spec, &all_ext);
                                 let pins = peer_pins_for_spec(&spec, &ext, &all_pins);
                                 let lower_s = spec.to_ascii_lowercase();
-                                let raw_u = if lower_s.ends_with(".css") || lower_s.ends_with(".json") {
-                                    build_raw_asset_url(&registry, &spec, &dep_ver)
-                                } else {
-                                    build_esm_url(&registry, &spec, &dep_ver, &ext, &pins)
-                                };
-                                let norm_u = Url::parse(&raw_u).map(|u| u.to_string()).unwrap_or(raw_u);
+                                let raw_u =
+                                    if lower_s.ends_with(".css") || lower_s.ends_with(".json") {
+                                        build_raw_asset_url(&registry, &spec, &dep_ver)
+                                    } else {
+                                        build_esm_url(&registry, &spec, &dep_ver, &ext, &pins)
+                                    };
+                                let norm_u =
+                                    Url::parse(&raw_u).map(|u| u.to_string()).unwrap_or(raw_u);
                                 if !lower_s.ends_with(".css") {
                                     js_imported_urls.insert(norm_u.clone());
                                 }
                                 root_urls.push((spec, norm_u.clone()));
                                 merge_wanted(&mut wanted_by_url, &norm_u, None);
-                                if !url_to_local.contains_key(&norm_u) && enqueued.insert(norm_u.clone()) {
+                                if !url_to_local.contains_key(&norm_u)
+                                    && enqueued.insert(norm_u.clone())
+                                {
                                     queue.push_back(norm_u);
                                 }
                             }
@@ -730,7 +763,9 @@ pub(super) async fn mirror_all(
                         if let Some(child_url) =
                             resolve_css_remote_url(&final_url, &raw_ref, &registry, &manifest.deps)
                         {
-                            if !url_to_local.contains_key(&child_url) && enqueued.insert(child_url.clone()) {
+                            if !url_to_local.contains_key(&child_url)
+                                && enqueued.insert(child_url.clone())
+                            {
                                 queue.push_back(child_url);
                             }
                         }
@@ -803,7 +838,10 @@ pub(super) async fn mirror_all(
         }
         let final_bytes = match raw_opt {
             Some(b) => b,
-            None => rewritten_js.remove(&local_name).unwrap_or_default().into_bytes(),
+            None => rewritten_js
+                .remove(&local_name)
+                .unwrap_or_default()
+                .into_bytes(),
         };
         let sha256 = hex::encode(Sha256::digest(&final_bytes));
         let len = final_bytes.len();
@@ -1001,7 +1039,9 @@ async fn resolve_pkg_exports_404_fallback(client: &reqwest::Client, url: &str) -
     let (_, raw_bytes, _) = fetch_with_retry(client, &pkg_json_url).await.ok()?;
     let pkg_json: serde_json::Value = serde_json::from_slice(&raw_bytes).ok()?;
     let resolved_rel = resolve_exports_subpath_from_pkg_json(&pkg_json, subpath)?;
-    let clean_rel = resolved_rel.trim_start_matches("./").trim_start_matches('/');
+    let clean_rel = resolved_rel
+        .trim_start_matches("./")
+        .trim_start_matches('/');
     let mut out = format!("{origin}/{pkg_ver}/{clean_rel}");
     if let Some(q) = parsed.query() {
         out.push('?');
@@ -1010,7 +1050,10 @@ async fn resolve_pkg_exports_404_fallback(client: &reqwest::Client, url: &str) -
     Some(out)
 }
 
-fn resolve_exports_subpath_from_pkg_json(pkg_json: &serde_json::Value, subpath: &str) -> Option<String> {
+fn resolve_exports_subpath_from_pkg_json(
+    pkg_json: &serde_json::Value,
+    subpath: &str,
+) -> Option<String> {
     let exports = pkg_json.get("exports")?.as_object()?;
     let key_dot = format!("./{}", subpath.trim_start_matches("./"));
     let target = exports.get(&key_dot).or_else(|| exports.get(subpath))?;
@@ -1021,7 +1064,14 @@ fn extract_export_target_string(val: &serde_json::Value) -> Option<String> {
     match val {
         serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
         serde_json::Value::Object(map) => {
-            for key in ["production", "style", "default", "import", "browser", "development"] {
+            for key in [
+                "production",
+                "style",
+                "default",
+                "import",
+                "browser",
+                "development",
+            ] {
                 if let Some(v) = map.get(key) {
                     if let Some(found) = extract_export_target_string(v) {
                         return Some(found);
@@ -1083,10 +1133,12 @@ async fn fetch_cached(
             }
             if let Some(ok) = recovered {
                 ok
-            } else if let Some(fb_url) = rewrite_to_fallback_registry(url, primary_registry, fallback_registry) {
-                fetch_with_retry(client, &fb_url)
-                    .await
-                    .with_context(|| format!("primary fetch failed ({primary_err}); fallback {fb_url} also failed"))?
+            } else if let Some(fb_url) =
+                rewrite_to_fallback_registry(url, primary_registry, fallback_registry)
+            {
+                fetch_with_retry(client, &fb_url).await.with_context(|| {
+                    format!("primary fetch failed ({primary_err}); fallback {fb_url} also failed")
+                })?
             } else {
                 return Err(primary_err);
             }
@@ -1136,10 +1188,16 @@ async fn fetch_with_retry(client: &reqwest::Client, url: &str) -> Result<(Url, V
                     match resp.bytes().await {
                         Ok(b) => return Ok((final_url, b.to_vec(), content_type)),
                         Err(e) => {
-                            last_err = Some(anyhow::Error::new(e).context(format!("failed reading body of {url}")));
+                            last_err = Some(
+                                anyhow::Error::new(e)
+                                    .context(format!("failed reading body of {url}")),
+                            );
                         }
                     }
-                } else if status.as_u16() == 408 || status.as_u16() == 429 || status.is_server_error() {
+                } else if status.as_u16() == 408
+                    || status.as_u16() == 429
+                    || status.is_server_error()
+                {
                     last_err = Some(anyhow::anyhow!("HTTP {status} fetching dependency {url}"));
                 } else {
                     bail!("HTTP {status} fetching dependency {url}");
@@ -1174,7 +1232,10 @@ fn esm_sh_404_compat_fallbacks(url: &str) -> Vec<String> {
             let after_marker = &base[idx + marker.len()..];
             let range_end = after_marker.find('/').unwrap_or(after_marker.len());
             let range_str = &after_marker[..range_end];
-            let major: String = range_str.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let major: String = range_str
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
             if !major.is_empty() {
                 let tail = &after_marker[range_end..];
                 let pinned = format!("{}@{major}{tail}", &base[..idx]);
@@ -1249,7 +1310,11 @@ async fn resolve_latest_from_registry(
             Ok(resp) => {
                 let status = resp.status();
                 if status.is_success() {
-                    if let Some(esm_path) = resp.headers().get("x-esm-path").and_then(|v| v.to_str().ok()) {
+                    if let Some(esm_path) = resp
+                        .headers()
+                        .get("x-esm-path")
+                        .and_then(|v| v.to_str().ok())
+                    {
                         if let Some(ver) = parse_version_from_esm_path(esm_path, pkg) {
                             return Ok(ver);
                         }
@@ -1261,7 +1326,10 @@ async fn resolve_latest_from_registry(
                         }
                     }
                     return Ok("latest".into());
-                } else if status.as_u16() == 408 || status.as_u16() == 429 || status.is_server_error() {
+                } else if status.as_u16() == 408
+                    || status.as_u16() == 429
+                    || status.is_server_error()
+                {
                     last_err = Some(anyhow::anyhow!(
                         "failed to resolve latest version for '{pkg}' (HTTP {status})"
                     ));
@@ -1270,7 +1338,8 @@ async fn resolve_latest_from_registry(
                 }
             }
             Err(e) => {
-                last_err = Some(anyhow::Error::new(e).context(format!("failed to resolve '{pkg}'")));
+                last_err =
+                    Some(anyhow::Error::new(e).context(format!("failed to resolve '{pkg}'")));
             }
         }
     }
@@ -1285,7 +1354,11 @@ fn parse_version_from_esm_path(text: &str, pkg: &str) -> Option<String> {
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
         .collect();
-    if ver.is_empty() { None } else { Some(ver) }
+    if ver.is_empty() {
+        None
+    } else {
+        Some(ver)
+    }
 }
 
 pub(super) fn split_pkg_spec(spec: &str) -> (String, Option<String>) {
@@ -1326,10 +1399,7 @@ fn build_esm_url(
     }
     if !peer_pins.is_empty() {
         url.push_str("&deps=");
-        let joined: Vec<String> = peer_pins
-            .iter()
-            .map(|(p, v)| format!("{p}@{v}"))
-            .collect();
+        let joined: Vec<String> = peer_pins.iter().map(|(p, v)| format!("{p}@{v}")).collect();
         url.push_str(&joined.join(","));
     }
     url
@@ -1381,7 +1451,11 @@ fn extract_pkg_version_from_url(url: &Url) -> Option<(String, String)> {
     let clean = ver.trim().trim_start_matches(['^', '~']);
     if !pkg.is_empty()
         && !clean.is_empty()
-        && clean.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+        && clean
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false)
     {
         Some((pkg, clean.to_string()))
     } else {
@@ -1393,9 +1467,27 @@ fn is_node_builtin_spec(spec: &str) -> bool {
     spec.starts_with("node:")
         || matches!(
             spec,
-            "fs" | "fs/promises" | "path" | "os" | "crypto" | "child_process" | "http" | "https"
-                | "net" | "tls" | "url" | "stream" | "buffer" | "util" | "events" | "zlib"
-                | "worker_threads" | "readline" | "process" | "vm" | "module" | "assert"
+            "fs" | "fs/promises"
+                | "path"
+                | "os"
+                | "crypto"
+                | "child_process"
+                | "http"
+                | "https"
+                | "net"
+                | "tls"
+                | "url"
+                | "stream"
+                | "buffer"
+                | "util"
+                | "events"
+                | "zlib"
+                | "worker_threads"
+                | "readline"
+                | "process"
+                | "vm"
+                | "module"
+                | "assert"
         )
 }
 
@@ -1545,7 +1637,13 @@ fn local_filename_for(url: &Url, content_type: &str, wanted: Option<&BTreeSet<St
         .unwrap_or("index");
     let clean: String = base_raw
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let known_ext = matches!(
         Path::new(&clean)
@@ -1554,7 +1652,20 @@ fn local_filename_for(url: &Url, content_type: &str, wanted: Option<&BTreeSet<St
             .unwrap_or("")
             .to_ascii_lowercase()
             .as_str(),
-        "mjs" | "js" | "css" | "wasm" | "json" | "svg" | "png" | "jpg" | "webp" | "woff" | "woff2" | "ttf" | "eot" | "map"
+        "mjs"
+            | "js"
+            | "css"
+            | "wasm"
+            | "json"
+            | "svg"
+            | "png"
+            | "jpg"
+            | "webp"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "eot"
+            | "map"
     );
     if known_ext {
         format!("{short}-{clean}")
@@ -1598,16 +1709,50 @@ fn wrap_json_as_esm(json_text: &str) -> Option<String> {
 fn is_safe_js_export_ident(s: &str) -> bool {
     if matches!(
         s,
-        "default" | "class" | "function" | "var" | "let" | "const" | "return" | "import" | "export"
-            | "new" | "delete" | "in" | "instanceof" | "typeof" | "void" | "with" | "yield"
-            | "await" | "break" | "case" | "catch" | "continue" | "debugger" | "do" | "else"
-            | "finally" | "for" | "if" | "switch" | "this" | "throw" | "try" | "while" | "enum"
-            | "null" | "true" | "false"
+        "default"
+            | "class"
+            | "function"
+            | "var"
+            | "let"
+            | "const"
+            | "return"
+            | "import"
+            | "export"
+            | "new"
+            | "delete"
+            | "in"
+            | "instanceof"
+            | "typeof"
+            | "void"
+            | "with"
+            | "yield"
+            | "await"
+            | "break"
+            | "case"
+            | "catch"
+            | "continue"
+            | "debugger"
+            | "do"
+            | "else"
+            | "finally"
+            | "for"
+            | "if"
+            | "switch"
+            | "this"
+            | "throw"
+            | "try"
+            | "while"
+            | "enum"
+            | "null"
+            | "true"
+            | "false"
     ) {
         return false;
     }
     let mut chars = s.chars();
-    let Some(first) = chars.next() else { return false };
+    let Some(first) = chars.next() else {
+        return false;
+    };
     (first.is_ascii_alphabetic() || first == '_' || first == '$')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
@@ -1639,7 +1784,10 @@ mod tests {
 
     #[test]
     fn splits_scoped_and_unscoped_specs() {
-        assert_eq!(split_pkg_spec("three@0.172.0"), ("three".into(), Some("0.172.0".into())));
+        assert_eq!(
+            split_pkg_spec("three@0.172.0"),
+            ("three".into(), Some("0.172.0".into()))
+        );
         assert_eq!(split_pkg_spec("preact"), ("preact".into(), None));
         assert_eq!(
             split_pkg_spec("@shoelace-style/shoelace@2.20.0"),
@@ -1664,11 +1812,15 @@ export * from "/react-dom@19.0.0/es2022/client.mjs";
         let base = Url::parse("https://esm.sh/react-dom@19.0.0/client?target=es2022").unwrap();
         let mut map = HashMap::new();
         map.insert(
-            Url::parse("https://esm.sh/scheduler@^0.25.0?target=es2022").unwrap().to_string(),
+            Url::parse("https://esm.sh/scheduler@^0.25.0?target=es2022")
+                .unwrap()
+                .to_string(),
             "aaa-sched.mjs".into(),
         );
         map.insert(
-            Url::parse("https://esm.sh/react-dom@19.0.0/es2022/client.mjs").unwrap().to_string(),
+            Url::parse("https://esm.sh/react-dom@19.0.0/es2022/client.mjs")
+                .unwrap()
+                .to_string(),
             "bbb-client.mjs".into(),
         );
         let out = rewrite_js_specifiers(src, &base, &map);
@@ -1704,13 +1856,17 @@ export * from "/react-dom@19.0.0/es2022/client.mjs";
             &["react".into(), "react-dom".into(), "@mantine/core".into()],
         );
         assert!(ext.contains(&"@mantine/core".to_string()));
-        assert!(!externals_for_spec("lodash-es", &["react".into(), "@mantine/core".into()]).contains(&"@mantine/core".to_string()));
+        assert!(
+            !externals_for_spec("lodash-es", &["react".into(), "@mantine/core".into()])
+                .contains(&"@mantine/core".to_string())
+        );
     }
 
     #[test]
     fn on_demand_roots_skip_unused_monolithic_root_when_subpaths_imported() {
         let mut manifest: AppManifest =
-            toml::from_str("id = \"dev.test.od\"\nname = \"OD\"\n[deps]\necharts = \"5.6.0\"\n").unwrap();
+            toml::from_str("id = \"dev.test.od\"\nname = \"OD\"\n[deps]\necharts = \"5.6.0\"\n")
+                .unwrap();
         manifest.deps.insert("katex".into(), "0.16.21".into());
         let mut scan = AppImportScan::default();
         crate::core::import_scan::scan_script(
@@ -1730,7 +1886,10 @@ import "katex/dist/katex.min.css";
         assert!(specs.contains(&"echarts/charts"));
         assert!(specs.contains(&"katex/dist/katex.min.css"));
         let charts = roots.iter().find(|r| r.spec == "echarts/charts").unwrap();
-        assert_eq!(charts.wanted.as_ref().unwrap(), &BTreeSet::from(["BarChart".into()]));
+        assert_eq!(
+            charts.wanted.as_ref().unwrap(),
+            &BTreeSet::from(["BarChart".into()])
+        );
     }
 
     #[test]
@@ -1770,20 +1929,35 @@ import "katex/dist/katex.min.css";
     #[test]
     fn dedups_identical_mirrored_js_modules_and_rewrites_transitive_importers() {
         let mut js = HashMap::new();
-        js.insert("aaa-chart.mjs".into(), "export const REGISTRY = new Map();".into());
-        js.insert("zzz-chart.mjs".into(), "export const REGISTRY = new Map();".into());
+        js.insert(
+            "aaa-chart.mjs".into(),
+            "export const REGISTRY = new Map();".into(),
+        );
+        js.insert(
+            "zzz-chart.mjs".into(),
+            "export const REGISTRY = new Map();".into(),
+        );
         js.insert(
             "adapter.mjs".into(),
             "import { REGISTRY } from \"/__pkg__/zzz-chart.mjs\"; export default REGISTRY;".into(),
         );
         let mut url_to_local = HashMap::new();
-        url_to_local.insert("https://esm.sh/chart.js@4.6.3".into(), "aaa-chart.mjs".into());
-        url_to_local.insert("https://esm.sh/chart.js@^4.1.1".into(), "zzz-chart.mjs".into());
+        url_to_local.insert(
+            "https://esm.sh/chart.js@4.6.3".into(),
+            "aaa-chart.mjs".into(),
+        );
+        url_to_local.insert(
+            "https://esm.sh/chart.js@^4.1.1".into(),
+            "zzz-chart.mjs".into(),
+        );
 
         let removed = dedup_identical_js_modules(&mut js, &mut url_to_local);
         assert!(removed.contains("zzz-chart.mjs"));
         assert!(!js.contains_key("zzz-chart.mjs"));
-        assert_eq!(url_to_local["https://esm.sh/chart.js@^4.1.1"], "aaa-chart.mjs");
+        assert_eq!(
+            url_to_local["https://esm.sh/chart.js@^4.1.1"],
+            "aaa-chart.mjs"
+        );
         assert!(js["adapter.mjs"].contains("/__pkg__/aaa-chart.mjs"));
     }
 
@@ -1841,9 +2015,18 @@ three = "0.160.0"
         };
         let roots = build_on_demand_roots(&manifest, &scan);
         let rdc = roots.iter().find(|r| r.spec == "react-dom/client").unwrap();
-        assert!(rdc.is_fallback_root, "implicit react-dom/client must be fallback root");
-        let jsx_rt = roots.iter().find(|r| r.spec == "react/jsx-runtime").unwrap();
-        assert!(jsx_rt.is_fallback_root, "implicit react/jsx-runtime must be fallback root");
+        assert!(
+            rdc.is_fallback_root,
+            "implicit react-dom/client must be fallback root"
+        );
+        let jsx_rt = roots
+            .iter()
+            .find(|r| r.spec == "react/jsx-runtime")
+            .unwrap();
+        assert!(
+            jsx_rt.is_fallback_root,
+            "implicit react/jsx-runtime must be fallback root"
+        );
 
         let exts = collect_externals(&manifest);
         let pins = collect_peer_pins(&manifest);
@@ -1852,7 +2035,9 @@ three = "0.160.0"
         assert!(drei_ext.contains(&"three".to_string()));
         let drei_pins = peer_pins_for_spec("@react-three/drei", &drei_ext, &pins);
         assert!(
-            drei_pins.iter().any(|(p, v)| p == "@react-three/cannon" && v == "6.6.0"),
+            drei_pins
+                .iter()
+                .any(|(p, v)| p == "@react-three/cannon" && v == "6.6.0"),
             "expected same-scope sibling pin, got: {drei_pins:?}"
         );
     }
@@ -1878,11 +2063,17 @@ three = "0.160.0"
             Some("./dist/theme.css")
         );
         assert_eq!(
-            append_no_bundle_query("https://esm.sh/lucide-react@0.468.0?target=es2022&external=react").as_deref(),
+            append_no_bundle_query(
+                "https://esm.sh/lucide-react@0.468.0?target=es2022&external=react"
+            )
+            .as_deref(),
             Some("https://esm.sh/lucide-react@0.468.0?target=es2022&external=react&bundle=false")
         );
         assert_eq!(
-            append_no_bundle_query("https://esm.sh/lucide-react@0.468.0/X-ZXJlYWN0/es2022/lucide-react.mjs").as_deref(),
+            append_no_bundle_query(
+                "https://esm.sh/lucide-react@0.468.0/X-ZXJlYWN0/es2022/lucide-react.mjs"
+            )
+            .as_deref(),
             Some("https://esm.sh/lucide-react@0.468.0/X-ZXJlYWN0/es2022/lucide-react.nobundle.mjs")
         );
     }

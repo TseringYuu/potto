@@ -88,19 +88,22 @@ async fn handle_run(state: &Arc<RwLock<SharedAppState>>, params: &Value) -> SysR
 
     let output = tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output())
         .await
-        .map_err(|_| ("TIMEOUT", format!("exec '{program}' timed out after {timeout_ms}ms")))?
+        .map_err(|_| {
+            (
+                "TIMEOUT",
+                format!("exec '{program}' timed out after {timeout_ms}ms"),
+            )
+        })?
         .map_err(|e| ("IO_ERROR", format!("failed to spawn '{program}': {e}")))?;
 
     let stdout_truncated = output.stdout.len() > MAX_OUTPUT_BYTES;
     let stderr_truncated = output.stderr.len() > MAX_OUTPUT_BYTES;
-    let stdout = String::from_utf8_lossy(
-        &output.stdout[..output.stdout.len().min(MAX_OUTPUT_BYTES)],
-    )
-    .into_owned();
-    let stderr = String::from_utf8_lossy(
-        &output.stderr[..output.stderr.len().min(MAX_OUTPUT_BYTES)],
-    )
-    .into_owned();
+    let stdout =
+        String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(MAX_OUTPUT_BYTES)])
+            .into_owned();
+    let stderr =
+        String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(MAX_OUTPUT_BYTES)])
+            .into_owned();
 
     Ok(json!({
         "code": output.status.code().unwrap_or(-1),
@@ -322,10 +325,12 @@ fn dispatch_proc_event(
         .unwrap_or_else(|_| "null".into())
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029");
-    let script = format!(
-        "window.__pottoInternal && window.__pottoInternal.dispatchProc({serialized});"
-    );
-    let _ = proxy.send_event(HostEvent::EvalScript { label: None, script });
+    let script =
+        format!("window.__pottoInternal && window.__pottoInternal.dispatchProc({serialized});");
+    let _ = proxy.send_event(HostEvent::EvalScript {
+        label: None,
+        script,
+    });
 }
 
 fn check_exec_and_cwd(
@@ -357,7 +362,11 @@ fn parse_args(params: &Value) -> Vec<String> {
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))
+                .map(|v| {
+                    v.as_str()
+                        .map(String::from)
+                        .unwrap_or_else(|| v.to_string())
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -460,7 +469,9 @@ fn resolve_bare_program(program: &str) -> Option<PathBuf> {
                         .collect()
                 })
                 .filter(|v: &Vec<String>| !v.is_empty())
-                .unwrap_or_else(|| vec![".exe".into(), ".cmd".into(), ".bat".into(), ".com".into()]);
+                .unwrap_or_else(|| {
+                    vec![".exe".into(), ".cmd".into(), ".bat".into(), ".com".into()]
+                });
             for ext in &exts {
                 let c = dir.join(format!("{program}{ext}"));
                 if c.is_file() {

@@ -64,8 +64,12 @@ pub fn compare_png_files_with_masks(
     let act_bytes = fs::read(actual_path)
         .with_context(|| format!("failed to read actual PNG '{}'", actual_path.display()))?;
 
-    let base = decode_png_rgba(&base_bytes)
-        .with_context(|| format!("failed to decode baseline PNG '{}'", baseline_path.display()))?;
+    let base = decode_png_rgba(&base_bytes).with_context(|| {
+        format!(
+            "failed to decode baseline PNG '{}'",
+            baseline_path.display()
+        )
+    })?;
     let act = decode_png_rgba(&act_bytes)
         .with_context(|| format!("failed to decode actual PNG '{}'", actual_path.display()))?;
 
@@ -175,8 +179,8 @@ pub fn compare_png_files_with_masks(
 
 /// Reads only the 24-byte PNG signature + IHDR header to return `(width, height)`.
 pub fn png_dimensions(path: &Path) -> Result<(u32, u32)> {
-    let mut file = fs::File::open(path)
-        .with_context(|| format!("failed to open PNG '{}'", path.display()))?;
+    let mut file =
+        fs::File::open(path).with_context(|| format!("failed to open PNG '{}'", path.display()))?;
     let mut header = [0u8; 24];
     file.read_exact(&mut header)
         .with_context(|| format!("truncated PNG header in '{}'", path.display()))?;
@@ -191,8 +195,8 @@ pub fn png_dimensions(path: &Path) -> Result<(u32, u32)> {
 /// Returns `true` if the PNG contains visual variance (not a single uniform blank/solid color).
 /// Exits on the very first differing pixel (<1ms on normal screenshots).
 pub fn check_png_non_blank(path: &Path) -> Result<bool> {
-    let bytes = fs::read(path)
-        .with_context(|| format!("failed to read PNG '{}'", path.display()))?;
+    let bytes =
+        fs::read(path).with_context(|| format!("failed to read PNG '{}'", path.display()))?;
     let img = decode_png_rgba(&bytes)
         .with_context(|| format!("failed to decode PNG '{}'", path.display()))?;
     if img.pixels.len() < 4 {
@@ -202,7 +206,7 @@ pub fn check_png_non_blank(path: &Path) -> Result<bool> {
     let g0 = img.pixels[1];
     let b0 = img.pixels[2];
     let a0 = img.pixels[3];
-    for px in img.pixels.chunks_exact(4).skip(1) {
+    for px in img.pixels.as_chunks::<4>().0.iter().skip(1) {
         if px[0].abs_diff(r0) > CHANNEL_TOLERANCE
             || px[1].abs_diff(g0) > CHANNEL_TOLERANCE
             || px[2].abs_diff(b0) > CHANNEL_TOLERANCE
@@ -230,7 +234,8 @@ pub fn decode_png_rgba(data: &[u8]) -> Result<RgbaImage> {
     let mut saw_ihdr = false;
 
     while pos + 12 <= data.len() {
-        let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        let len =
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let kind = &data[pos + 4..pos + 8];
         let body_start = pos + 8;
         let body_end = body_start
@@ -253,8 +258,8 @@ pub fn decode_png_rgba(data: &[u8]) -> Result<RgbaImage> {
                 saw_ihdr = true;
             }
             b"PLTE" => {
-                for chunk in body.chunks_exact(3) {
-                    palette.push([chunk[0], chunk[1], chunk[2]]);
+                for &chunk in body.as_chunks::<3>().0 {
+                    palette.push(chunk);
                 }
             }
             b"tRNS" => {
@@ -302,7 +307,11 @@ pub fn decode_png_rgba(data: &[u8]) -> Result<RgbaImage> {
         .checked_mul(row_bytes + 1)
         .ok_or_else(|| anyhow!("PNG buffer size overflow"))?;
     if inflated.len() < expected {
-        bail!("PNG IDAT shorter than expected ({} < {})", inflated.len(), expected);
+        bail!(
+            "PNG IDAT shorter than expected ({} < {})",
+            inflated.len(),
+            expected
+        );
     }
 
     let mut prev_row = vec![0u8; row_bytes];
@@ -318,8 +327,8 @@ pub fn decode_png_rgba(data: &[u8]) -> Result<RgbaImage> {
         match color_type {
             6 => pixels.extend_from_slice(&cur_row),
             2 => {
-                for rgb in cur_row.chunks_exact(3) {
-                    pixels.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                for &[r, g, b] in cur_row.as_chunks::<3>().0 {
+                    pixels.extend_from_slice(&[r, g, b, 255]);
                 }
             }
             0 => {
@@ -328,8 +337,8 @@ pub fn decode_png_rgba(data: &[u8]) -> Result<RgbaImage> {
                 }
             }
             4 => {
-                for ga in cur_row.chunks_exact(2) {
-                    pixels.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
+                for &[g, a] in cur_row.as_chunks::<2>().0 {
+                    pixels.extend_from_slice(&[g, g, g, a]);
                 }
             }
             3 => {
@@ -456,7 +465,10 @@ mod tests {
 
     #[test]
     fn encodes_decodes_and_diffs_pngs_accurately() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("potto-vdiff-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
 
@@ -500,13 +512,16 @@ mod tests {
 
     #[test]
     fn masks_ignore_rects_and_still_catches_unmasked_diffs() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("potto-vdiff-mask-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
 
         let mut base = vec![0u8; 20 * 20 * 4];
-        for px in base.chunks_exact_mut(4) {
-            px.copy_from_slice(&[20, 24, 32, 255]);
+        for px in base.as_chunks_mut::<4>().0 {
+            *px = [20, 24, 32, 255];
         }
         // Mutate top-left 4x4 clock badge AND one unmasked pixel at (15, 15)
         let mut with_clock_only = base.clone();
@@ -526,7 +541,11 @@ mod tests {
         let p_diff = dir.join("diff.png");
         fs::write(&p_base, encode_png_rgba(20, 20, &base).unwrap()).unwrap();
         fs::write(&p_clock, encode_png_rgba(20, 20, &with_clock_only).unwrap()).unwrap();
-        fs::write(&p_bug, encode_png_rgba(20, 20, &with_clock_and_bug).unwrap()).unwrap();
+        fs::write(
+            &p_bug,
+            encode_png_rgba(20, 20, &with_clock_and_bug).unwrap(),
+        )
+        .unwrap();
 
         // Without mask, clock fails
         let unmasked = compare_png_files(&p_base, &p_clock, 0.5, None).unwrap();
@@ -534,14 +553,9 @@ mod tests {
         assert_eq!(unmasked.changed_pixels, 16);
 
         // With mask over (0, 0, 4, 4), clock passes cleanly and highlights masked pixels in blue
-        let masked_ok = compare_png_files_with_masks(
-            &p_base,
-            &p_clock,
-            0.0,
-            Some(&p_diff),
-            &[(0, 0, 4, 4)],
-        )
-        .unwrap();
+        let masked_ok =
+            compare_png_files_with_masks(&p_base, &p_clock, 0.0, Some(&p_diff), &[(0, 0, 4, 4)])
+                .unwrap();
         assert!(masked_ok.ok);
         assert_eq!(masked_ok.masked_pixels, 16);
         assert_eq!(masked_ok.changed_pixels, 0);
@@ -550,14 +564,8 @@ mod tests {
         assert_eq!(&diff_img.pixels[0..4], &[56, 84, 128, 255]); // blue mask tint
 
         // Even with the clock masked, an unmasked regression pixel at (15,15) is still caught
-        let masked_bug = compare_png_files_with_masks(
-            &p_base,
-            &p_bug,
-            0.0,
-            None,
-            &[(0, 0, 4, 4)],
-        )
-        .unwrap();
+        let masked_bug =
+            compare_png_files_with_masks(&p_base, &p_bug, 0.0, None, &[(0, 0, 4, 4)]).unwrap();
         assert!(!masked_bug.ok);
         assert_eq!(masked_bug.masked_pixels, 16);
         assert_eq!(masked_bug.changed_pixels, 1);
@@ -567,14 +575,17 @@ mod tests {
 
     #[test]
     fn check_png_non_blank_catches_solid_screens_and_accepts_thin_lines() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("potto-vdiff-blank-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
 
         // 1. Solid white screenshot -> blank (false)
         let mut solid = vec![0u8; 32 * 32 * 4];
-        for px in solid.chunks_exact_mut(4) {
-            px.copy_from_slice(&[255, 255, 255, 255]);
+        for px in solid.as_chunks_mut::<4>().0 {
+            *px = [255, 255, 255, 255];
         }
         let p_solid = dir.join("solid.png");
         fs::write(&p_solid, encode_png_rgba(32, 32, &solid).unwrap()).unwrap();
@@ -602,13 +613,16 @@ mod tests {
 
     #[test]
     fn tolerance_boundary_dimension_mismatch_and_invalid_png_errors() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("potto-vdiff-edge-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
 
         let mut base = vec![0u8; 8 * 8 * 4];
-        for px in base.chunks_exact_mut(4) {
-            px.copy_from_slice(&[100, 100, 100, 255]);
+        for px in base.as_chunks_mut::<4>().0 {
+            *px = [100, 100, 100, 255];
         }
         // Within CHANNEL_TOLERANCE (diff == 4) -> 0 changed pixels
         let mut tol_ok = base.clone();
@@ -628,8 +642,18 @@ mod tests {
         fs::write(&p_small, encode_png_rgba(4, 4, &base[..4 * 4 * 4]).unwrap()).unwrap();
         fs::write(&p_bad, b"not a png").unwrap();
 
-        assert_eq!(compare_png_files(&p_base, &p_tol_ok, 0.0, None).unwrap().changed_pixels, 0);
-        assert_eq!(compare_png_files(&p_base, &p_tol_fail, 0.0, None).unwrap().changed_pixels, 1);
+        assert_eq!(
+            compare_png_files(&p_base, &p_tol_ok, 0.0, None)
+                .unwrap()
+                .changed_pixels,
+            0
+        );
+        assert_eq!(
+            compare_png_files(&p_base, &p_tol_fail, 0.0, None)
+                .unwrap()
+                .changed_pixels,
+            1
+        );
 
         // Dimension mismatch always fails even when tolerance is 100%
         let dim = compare_png_files(&p_base, &p_small, 100.0, None).unwrap();

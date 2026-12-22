@@ -13,9 +13,9 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{Cursor, Read, Seek, SeekFrom};
 #[cfg(feature = "dev-cli")]
 use std::io::Write;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use zip::ZipArchive;
 #[cfg(feature = "dev-cli")]
@@ -82,7 +82,9 @@ pub fn pack_directory(app_dir: &Path) -> Result<(Vec<u8>, String, usize)> {
 }
 
 #[cfg(feature = "dev-cli")]
-pub fn pack_directory_with_warnings(app_dir: &Path) -> Result<(Vec<u8>, String, usize, Vec<String>)> {
+pub fn pack_directory_with_warnings(
+    app_dir: &Path,
+) -> Result<(Vec<u8>, String, usize, Vec<String>)> {
     let manifest = AppManifest::load_from_dir(app_dir)?;
     let (lock_opt, _) = deps::ensure_synced(app_dir, &manifest, false)?;
     let mut cfg = TranspileConfig::from_manifest(app_dir, &manifest);
@@ -112,14 +114,15 @@ pub fn pack_directory_with_warnings(app_dir: &Path) -> Result<(Vec<u8>, String, 
             let src_path = app_dir.join(rel);
             if transpiler::is_script_path(&src_path) && !manifest.is_raw_path(Path::new(rel)) {
                 let raw = fs::read_to_string(&src_path)?;
-                let js = transpiler::transpile_source(Path::new(rel), &raw, &cfg).map_err(|diags| {
-                    let msg = diags
-                        .iter()
-                        .map(|d| format!("{}:{}:{}: {}", d.file, d.line, d.col, d.message))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    anyhow!("script syntax error while packing: {msg}")
-                })?;
+                let js =
+                    transpiler::transpile_source(Path::new(rel), &raw, &cfg).map_err(|diags| {
+                        let msg = diags
+                            .iter()
+                            .map(|d| format!("{}:{}:{}: {}", d.file, d.line, d.col, d.message))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        anyhow!("script syntax error while packing: {msg}")
+                    })?;
                 writer.write_all(js.as_bytes())?;
             } else {
                 writer.write_all(&fs::read(&src_path)?)?;

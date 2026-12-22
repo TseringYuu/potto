@@ -68,7 +68,11 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
     let baseline_path: Option<PathBuf> = opts.baseline.clone().or_else(|| {
         spec_file.verify.baseline.as_deref().map(|b| {
             let p = PathBuf::from(b);
-            if p.is_absolute() { p } else { app_dir.join(p) }
+            if p.is_absolute() {
+                p
+            } else {
+                app_dir.join(p)
+            }
         })
     });
     let effective_initial_screenshot: Option<String> = opts
@@ -121,8 +125,7 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
             None
         };
 
-        let (eval_rep, _) =
-            client::ensure_session_and_send(&app_dir, true, SessionCommand::Eval)?;
+        let (eval_rep, _) = client::ensure_session_and_send(&app_dir, true, SessionCommand::Eval)?;
         if !eval_rep.ok {
             raw_findings.push(Finding {
                 rule: "runtime.boot_failed".into(),
@@ -145,7 +148,11 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
 
             // Optional settle delay (`--wait-ms` or `[verify] wait_ms`) so async bootstrap /
             // splash fades / debounced canvas layouts settle before the first inspect & screenshot.
-            let settle_ms = opts.wait_ms.or(spec_file.verify.wait_ms).unwrap_or(0).min(15_000);
+            let settle_ms = opts
+                .wait_ms
+                .or(spec_file.verify.wait_ms)
+                .unwrap_or(0)
+                .min(15_000);
             if settle_ms > 0 {
                 let mut remaining = settle_ms;
                 while remaining > 0 {
@@ -190,15 +197,13 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                     )?;
                 }
                 let initial_shot_arg = if vp_idx == 0 {
-                    effective_initial_screenshot
-                        .clone()
-                        .or_else(|| {
-                            if spec_file.contract.is_empty() {
-                                effective_screenshot.clone()
-                            } else {
-                                None
-                            }
-                        })
+                    effective_initial_screenshot.clone().or_else(|| {
+                        if spec_file.contract.is_empty() {
+                            effective_screenshot.clone()
+                        } else {
+                            None
+                        }
+                    })
                 } else {
                     None
                 };
@@ -257,9 +262,7 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                         col: None,
                         selector: None,
                         viewport: Some(vp_label.clone()),
-                        message: insp_rep
-                            .error
-                            .unwrap_or_else(|| "inspect failed".into()),
+                        message: insp_rep.error.unwrap_or_else(|| "inspect failed".into()),
                         hint: None,
                     });
                 } else {
@@ -280,8 +283,14 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                         .and_then(|w| w.get("viewport_overflow_x"))
                         .and_then(Value::as_u64)
                         .unwrap_or(0),
-                    blockers: vp_slice.iter().filter(|f| f.severity == Severity::Blocker).count(),
-                    advisories: vp_slice.iter().filter(|f| f.severity == Severity::Advisory).count(),
+                    blockers: vp_slice
+                        .iter()
+                        .filter(|f| f.severity == Severity::Blocker)
+                        .count(),
+                    advisories: vp_slice
+                        .iter()
+                        .filter(|f| f.severity == Severity::Advisory)
+                        .count(),
                     canvases: insp_rep
                         .data
                         .get("canvases")
@@ -405,12 +414,26 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                         },
                     ) {
                         if let Some(val) = rep.data.get("value") {
-                            let vw = val.get("vw").and_then(Value::as_f64).unwrap_or(1.0).max(1.0);
-                            let vh = val.get("vh").and_then(Value::as_f64).unwrap_or(1.0).max(1.0);
-                            let fallback_dpr = val.get("dpr").and_then(Value::as_f64).unwrap_or(1.0).max(1.0);
+                            let vw = val
+                                .get("vw")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(1.0)
+                                .max(1.0);
+                            let vh = val
+                                .get("vh")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(1.0)
+                                .max(1.0);
+                            let fallback_dpr = val
+                                .get("dpr")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(1.0)
+                                .max(1.0);
                             let (sx, sy) = saved_screenshot
                                 .as_deref()
-                                .and_then(|p| visual_diff::png_dimensions(std::path::Path::new(p)).ok())
+                                .and_then(|p| {
+                                    visual_diff::png_dimensions(std::path::Path::new(p)).ok()
+                                })
                                 .map(|(pw, ph)| (pw as f64 / vw, ph as f64 / vh))
                                 .unwrap_or((fallback_dpr, fallback_dpr));
                             if let Some(arr) = val.get("rects").and_then(Value::as_array) {
@@ -418,10 +441,22 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                                     if let Some(nums) = item.as_array() {
                                         if nums.len() == 4 {
                                             let pad = 2.0 * sx.max(sy);
-                                            let x = ((nums[0].as_f64().unwrap_or(0.0) * sx) - pad).max(0.0).floor() as u32;
-                                            let y = ((nums[1].as_f64().unwrap_or(0.0) * sy) - pad).max(0.0).floor() as u32;
-                                            let w = ((nums[2].as_f64().unwrap_or(0.0) * sx) + 2.0 * pad).ceil() as u32;
-                                            let h = ((nums[3].as_f64().unwrap_or(0.0) * sy) + 2.0 * pad).ceil() as u32;
+                                            let x = ((nums[0].as_f64().unwrap_or(0.0) * sx) - pad)
+                                                .max(0.0)
+                                                .floor()
+                                                as u32;
+                                            let y = ((nums[1].as_f64().unwrap_or(0.0) * sy) - pad)
+                                                .max(0.0)
+                                                .floor()
+                                                as u32;
+                                            let w = ((nums[2].as_f64().unwrap_or(0.0) * sx)
+                                                + 2.0 * pad)
+                                                .ceil()
+                                                as u32;
+                                            let h = ((nums[3].as_f64().unwrap_or(0.0) * sy)
+                                                + 2.0 * pad)
+                                                .ceil()
+                                                as u32;
                                             if w > 0 && h > 0 {
                                                 collected_mask_rects.push((x, y, w, h));
                                             }
@@ -447,10 +482,8 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                     .map(PathBuf::from)
                     .filter(|p| p.is_file())
                     .or_else(|| {
-                        let tmp = std::env::temp_dir().join(format!(
-                            "potto-blank-probe-{}.png",
-                            uuid::Uuid::new_v4()
-                        ));
+                        let tmp = std::env::temp_dir()
+                            .join(format!("potto-blank-probe-{}.png", uuid::Uuid::new_v4()));
                         let tmp_str = tmp.to_string_lossy().into_owned();
                         if let Ok((shot_rep, _)) = client::ensure_session_and_send(
                             &app_dir,
@@ -512,7 +545,10 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                         col: None,
                         selector: None,
                         viewport: None,
-                        message: format!("Visual baseline PNG does not exist: {}", base_png.display()),
+                        message: format!(
+                            "Visual baseline PNG does not exist: {}",
+                            base_png.display()
+                        ),
                         hint: Some(format!(
                             "Capture a baseline first with: potto verify --screenshot {}",
                             base_png.display()
@@ -693,7 +729,10 @@ fn collect_runtime_findings(
     // 1. Runtime / Resource / Console Errors
     if let Some(errs) = report.get("errors").and_then(Value::as_array) {
         for err in errs {
-            let stage = err.get("stage").and_then(Value::as_str).unwrap_or("runtime");
+            let stage = err
+                .get("stage")
+                .and_then(Value::as_str)
+                .unwrap_or("runtime");
             let msg = err
                 .get("message")
                 .and_then(Value::as_str)
@@ -704,8 +743,16 @@ fn collect_runtime_findings(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(String::from);
-            let line = err.get("line").and_then(Value::as_u64).filter(|&n| n > 0).map(|n| n as usize);
-            let col = err.get("col").and_then(Value::as_u64).filter(|&n| n > 0).map(|n| n as usize);
+            let line = err
+                .get("line")
+                .and_then(Value::as_u64)
+                .filter(|&n| n > 0)
+                .map(|n| n as usize);
+            let col = err
+                .get("col")
+                .and_then(Value::as_u64)
+                .filter(|&n| n > 0)
+                .map(|n| n as usize);
 
             match stage {
                 "runtime" => {
@@ -719,7 +766,9 @@ fn collect_runtime_findings(
                         selector: None,
                         viewport: Some(viewport.into()),
                         message: msg,
-                        hint: Some("Fix the uncaught JS exception or unhandled promise rejection.".into()),
+                        hint: Some(
+                            "Fix the uncaught JS exception or unhandled promise rejection.".into(),
+                        ),
                     });
                 }
                 "resource" => {
@@ -777,8 +826,9 @@ fn collect_runtime_findings(
                         .get("layout_issues")
                         .and_then(Value::as_array)
                         .map(|a| {
-                            a.iter()
-                                .any(|li| li.get("code").and_then(Value::as_str) == Some("EMPTY_ROOT"))
+                            a.iter().any(|li| {
+                                li.get("code").and_then(Value::as_str) == Some("EMPTY_ROOT")
+                            })
                         })
                         .unwrap_or(false);
                     let is_fatal_js_err = msg.contains("EvalError:")
@@ -842,7 +892,10 @@ fn collect_runtime_findings(
                     hint: Some("Verify the stylesheet file exists and is valid CSS.".into()),
                 });
             }
-            if already_reported.iter().any(|u| u == path || u.ends_with(path)) {
+            if already_reported
+                .iter()
+                .any(|u| u == path || u.ends_with(path))
+            {
                 continue;
             }
             out.push(Finding {
@@ -876,7 +929,9 @@ fn collect_runtime_findings(
                         selector: Some("body".into()),
                         viewport: Some(viewport.into()),
                         message: "Document body rendered no visible elements or text".into(),
-                        hint: Some("Verify your entry script mounted UI cleanly without crashing.".into()),
+                        hint: Some(
+                            "Verify your entry script mounted UI cleanly without crashing.".into(),
+                        ),
                     });
                 }
                 "ELEMENT_OVERLAP" => {
@@ -894,7 +949,10 @@ fn collect_runtime_findings(
                                 .join(" <-> ")
                         })
                         .unwrap_or_default();
-                    let area = issue.get("overlap_area_px").and_then(Value::as_u64).unwrap_or(0);
+                    let area = issue
+                        .get("overlap_area_px")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
                     let severity = match profile {
                         VerifyProfile::Migrated => Severity::Advisory,
                         VerifyProfile::Standard | VerifyProfile::Strict => Severity::Blocker,
@@ -915,10 +973,18 @@ fn collect_runtime_findings(
                     });
                 }
                 "VIEWPORT_OVERFLOW" => {
-                    let px = issue.get("overflow_px").and_then(Value::as_u64).unwrap_or(0);
-                    let tag = issue.get("tag").and_then(Value::as_str).unwrap_or("element");
+                    let px = issue
+                        .get("overflow_px")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let tag = issue
+                        .get("tag")
+                        .and_then(Value::as_str)
+                        .unwrap_or("element");
                     let id = issue.get("id").and_then(Value::as_str);
-                    let sel = id.map(|i| format!("#{i}")).unwrap_or_else(|| tag.to_string());
+                    let sel = id
+                        .map(|i| format!("#{i}"))
+                        .unwrap_or_else(|| tag.to_string());
                     let severity = match profile {
                         VerifyProfile::Strict => Severity::Blocker,
                         VerifyProfile::Migrated | VerifyProfile::Standard => Severity::Advisory,
@@ -932,17 +998,22 @@ fn collect_runtime_findings(
                         col: None,
                         selector: Some(sel.clone()),
                         viewport: Some(viewport.into()),
-                        message: format!("Element `{sel}` overflows viewport horizontally by {px}px"),
-                        hint: Some("Wrap in an overflow-x scroll container or fit within viewport width.".into()),
+                        message: format!(
+                            "Element `{sel}` overflows viewport horizontally by {px}px"
+                        ),
+                        hint: Some(
+                            "Wrap in an overflow-x scroll container or fit within viewport width."
+                                .into(),
+                        ),
                     });
                 }
                 "TEXT_TRUNCATION" => {
                     let txt = issue.get("text").and_then(Value::as_str).unwrap_or("");
-                    let tag = issue.get("tag").and_then(Value::as_str).unwrap_or("element");
-                    let sel = issue
-                        .get("selector")
+                    let tag = issue
+                        .get("tag")
                         .and_then(Value::as_str)
-                        .unwrap_or(tag);
+                        .unwrap_or("element");
+                    let sel = issue.get("selector").and_then(Value::as_str).unwrap_or(tag);
                     let severity = match profile {
                         VerifyProfile::Strict => Severity::Blocker,
                         VerifyProfile::Migrated | VerifyProfile::Standard => Severity::Advisory,
@@ -961,12 +1032,20 @@ fn collect_runtime_findings(
                     });
                 }
                 "ZERO_SIZE_VISIBLE" => {
-                    let tag = issue.get("tag").and_then(Value::as_str).unwrap_or("element");
+                    let tag = issue
+                        .get("tag")
+                        .and_then(Value::as_str)
+                        .unwrap_or("element");
                     let sel = issue
                         .get("selector")
                         .and_then(Value::as_str)
                         .map(String::from)
-                        .or_else(|| issue.get("id").and_then(Value::as_str).map(|i| format!("#{i}")))
+                        .or_else(|| {
+                            issue
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(|i| format!("#{i}"))
+                        })
                         .unwrap_or_else(|| tag.to_string());
                     let severity = match profile {
                         VerifyProfile::Strict => Severity::Blocker,
@@ -986,7 +1065,10 @@ fn collect_runtime_findings(
                     });
                 }
                 "BROKEN_IMAGE" => {
-                    let sel = issue.get("selector").and_then(Value::as_str).unwrap_or("img");
+                    let sel = issue
+                        .get("selector")
+                        .and_then(Value::as_str)
+                        .unwrap_or("img");
                     let src = issue.get("src").and_then(Value::as_str).unwrap_or("");
                     let severity = match profile {
                         VerifyProfile::Migrated => Severity::Advisory,
@@ -1009,17 +1091,27 @@ fn collect_runtime_findings(
                     let href = issue.get("href").and_then(Value::as_str).unwrap_or("");
                     let already = out.iter().any(|f| {
                         f.rule == "runtime.stylesheet_failed"
-                            && f.file.as_deref().map(|p| href.ends_with(p) || p.ends_with(href)).unwrap_or(false)
+                            && f.file
+                                .as_deref()
+                                .map(|p| href.ends_with(p) || p.ends_with(href))
+                                .unwrap_or(false)
                     });
                     if already {
                         continue;
                     }
-                    let sel = issue.get("selector").and_then(Value::as_str).unwrap_or("link");
+                    let sel = issue
+                        .get("selector")
+                        .and_then(Value::as_str)
+                        .unwrap_or("link");
                     out.push(Finding {
                         rule: "runtime.stylesheet_failed".into(),
                         severity: Severity::Blocker,
                         layer: "runtime".into(),
-                        file: if href.is_empty() { None } else { Some(href.to_string()) },
+                        file: if href.is_empty() {
+                            None
+                        } else {
+                            Some(href.to_string())
+                        },
                         line: None,
                         col: None,
                         selector: Some(sel.into()),
@@ -1029,7 +1121,10 @@ fn collect_runtime_findings(
                     });
                 }
                 "FONT_LOAD_FAILED" => {
-                    let family = issue.get("family").and_then(Value::as_str).unwrap_or("unknown");
+                    let family = issue
+                        .get("family")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
                     let severity = match profile {
                         VerifyProfile::Strict => Severity::Blocker,
                         VerifyProfile::Migrated | VerifyProfile::Standard => Severity::Advisory,
@@ -1048,8 +1143,14 @@ fn collect_runtime_findings(
                     });
                 }
                 "PLACEHOLDER_LEAK" => {
-                    let sel = issue.get("selector").and_then(Value::as_str).unwrap_or("element");
-                    let token = issue.get("token").and_then(Value::as_str).unwrap_or("undefined");
+                    let sel = issue
+                        .get("selector")
+                        .and_then(Value::as_str)
+                        .unwrap_or("element");
+                    let token = issue
+                        .get("token")
+                        .and_then(Value::as_str)
+                        .unwrap_or("undefined");
                     let txt = issue.get("text").and_then(Value::as_str).unwrap_or("");
                     let severity = match profile {
                         VerifyProfile::Migrated => Severity::Advisory,
@@ -1166,8 +1267,13 @@ fn evaluate_perf_budgets(
             col: None,
             selector: None,
             viewport: None,
-            message: format!("High DOM node count ({}) may affect frame times", perf.dom_nodes),
-            hint: Some("Consider list virtualization if scrolling feels heavy (Advisory only).".into()),
+            message: format!(
+                "High DOM node count ({}) may affect frame times",
+                perf.dom_nodes
+            ),
+            hint: Some(
+                "Consider list virtualization if scrolling feels heavy (Advisory only).".into(),
+            ),
         });
     }
 
@@ -1286,7 +1392,13 @@ mod tests {
         // Intentional overlay must NEVER appear
         assert!(!std_out.iter().any(|f| f.message.contains("#modal")));
         // Duplicate /missing.png from resource + failed_requests must be deduplicated; missing-chunk.mjs reported
-        assert_eq!(std_out.iter().filter(|f| f.rule == "runtime.missing_local_resource").count(), 2);
+        assert_eq!(
+            std_out
+                .iter()
+                .filter(|f| f.rule == "runtime.missing_local_resource")
+                .count(),
+            2
+        );
         // Blockers in Standard: uncaught_error, missing_local_resource(x2), real overlap, broken_image, stylesheet_failed, placeholder_leak
         for rule in [
             "runtime.uncaught_error",
@@ -1297,14 +1409,27 @@ mod tests {
             "ui.placeholder_leak",
         ] {
             assert!(
-                std_out.iter().any(|f| f.rule == rule && f.severity == Severity::Blocker),
+                std_out
+                    .iter()
+                    .any(|f| f.rule == rule && f.severity == Severity::Blocker),
                 "expected Blocker for {rule} in Standard, got: {std_out:?}"
             );
         }
         // Advisories in Standard: external_resource_failed, console_error, font_load_failed, text_truncation, zero_size_visible, viewport_overflow_x, blank_canvas (only #chart-dead, not #tiny-spacer!)
-        assert_eq!(std_out.iter().filter(|f| f.rule == "ui.blank_canvas").count(), 1);
         assert_eq!(
-            std_out.iter().find(|f| f.rule == "ui.no_text_truncation").unwrap().selector.as_deref(),
+            std_out
+                .iter()
+                .filter(|f| f.rule == "ui.blank_canvas")
+                .count(),
+            1
+        );
+        assert_eq!(
+            std_out
+                .iter()
+                .find(|f| f.rule == "ui.no_text_truncation")
+                .unwrap()
+                .selector
+                .as_deref(),
             Some(".badge-title")
         );
         for rule in [
@@ -1317,7 +1442,9 @@ mod tests {
             "ui.blank_canvas",
         ] {
             assert!(
-                std_out.iter().any(|f| f.rule == rule && f.severity == Severity::Advisory),
+                std_out
+                    .iter()
+                    .any(|f| f.rule == rule && f.severity == Severity::Advisory),
                 "expected Advisory for {rule} in Standard"
             );
         }
@@ -1331,10 +1458,18 @@ mod tests {
         let mut mig_out = Vec::new();
         collect_runtime_findings(&report, "390x844", VerifyProfile::Migrated, &mut mig_out);
         for rule in ["ui.no_overlap", "ui.broken_image", "ui.placeholder_leak"] {
-            assert!(mig_out.iter().any(|f| f.rule == rule && f.severity == Severity::Advisory));
+            assert!(mig_out
+                .iter()
+                .any(|f| f.rule == rule && f.severity == Severity::Advisory));
         }
-        for rule in ["runtime.uncaught_error", "runtime.stylesheet_failed", "runtime.missing_local_resource"] {
-            assert!(mig_out.iter().any(|f| f.rule == rule && f.severity == Severity::Blocker));
+        for rule in [
+            "runtime.uncaught_error",
+            "runtime.stylesheet_failed",
+            "runtime.missing_local_resource",
+        ] {
+            assert!(mig_out
+                .iter()
+                .any(|f| f.rule == rule && f.severity == Severity::Blocker));
         }
     }
 
@@ -1350,8 +1485,12 @@ mod tests {
         });
         let mut out = Vec::new();
         collect_runtime_findings(&report, "1280x720", VerifyProfile::Migrated, &mut out);
-        assert!(out.iter().any(|f| f.rule == "runtime.console_error" && f.severity == Severity::Blocker));
-        assert!(out.iter().any(|f| f.rule == "ui.empty_root" && f.severity == Severity::Blocker));
+        assert!(out
+            .iter()
+            .any(|f| f.rule == "runtime.console_error" && f.severity == Severity::Blocker));
+        assert!(out
+            .iter()
+            .any(|f| f.rule == "ui.empty_root" && f.severity == Severity::Blocker));
     }
 
     #[test]
@@ -1367,12 +1506,18 @@ mod tests {
         let mut out = Vec::new();
         evaluate_perf_budgets(&perf, None, None, &mut checks, &mut out);
         assert_eq!(checks, 0);
-        assert!(out.iter().any(|f| f.rule == "perf.dom_nodes_high" && f.severity == Severity::Advisory));
+        assert!(out
+            .iter()
+            .any(|f| f.rule == "perf.dom_nodes_high" && f.severity == Severity::Advisory));
 
         out.clear();
         evaluate_perf_budgets(&perf, Some(3000), Some(500), &mut checks, &mut out);
         assert_eq!(checks, 2);
-        assert!(out.iter().any(|f| f.rule == "perf.dom_budget" && f.severity == Severity::Blocker));
-        assert!(out.iter().any(|f| f.rule == "perf.load_budget" && f.severity == Severity::Blocker));
+        assert!(out
+            .iter()
+            .any(|f| f.rule == "perf.dom_budget" && f.severity == Severity::Blocker));
+        assert!(out
+            .iter()
+            .any(|f| f.rule == "perf.load_budget" && f.severity == Severity::Blocker));
     }
 }

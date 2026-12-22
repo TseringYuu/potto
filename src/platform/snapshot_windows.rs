@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
-use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
 use webview2_com::CapturePreviewCompletedHandler;
+use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
 use windows::Win32::UI::Shell::SHCreateMemStream;
