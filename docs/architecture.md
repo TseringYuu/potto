@@ -1,6 +1,6 @@
 # `potto` Architecture Overview
 
-`potto` uses a **dual-binary, zero-Node, content-agnostic** architecture designed to give developers and AI coding agents deterministic tooling during development while shipping ultra-lean native applications (~1.3 MB runtime stub) and zero-404 static Web bundles.
+`potto` uses a **dual-binary, zero-Node, content-agnostic** architecture designed to give developers and AI coding agents deterministic tooling during development while shipping ultra-lean native applications (`1.35 MiB` macOS / `2.38 MiB` Windows runtime stub) and zero-404 static Web bundles.
 
 ## Layered Architecture
 
@@ -37,8 +37,8 @@ flowchart TD
 
     subgraph L5["5. Zero-Compiler Packaging (src/pack/ + potto-runtime)"]
         PAK["app.pak Archive (src/core/pak.rs + pack_graph.rs)"]
-        MAC["macOS .app / .dmg (~1.3 MB stub + .icns + codesign/notarize)"]
-        WINEXE["Windows .exe / .zip / NSIS Installer (PE Overlay + 32B POTTOPAK trailer)"]
+        MAC["macOS .app / .dmg (1.35 MiB stub + .icns + codesign/notarize)"]
+        WINEXE["Windows .exe / .zip / NSIS Installer (2.38 MiB PE Overlay + .ico/VersionInfo + 32B POTTOPAK trailer)"]
         WEB["Static Web (pack/web.rs + web_bridge.js + potto serve)"]
     end
 
@@ -78,8 +78,8 @@ flowchart TD
 
 | Binary | Cargo Features | Typical Size | Role |
 | :--- | :--- | :---: | :--- |
-| `potto` | `default` (`dev-cli`, `net-reqwest`, `sqlite-bundled`) | ~4.8 MB | Full developer & Agent CLI, 14-tool MCP server, `oxc` transpiler, `potto verify` contract verifier, `esm.sh` mirror, external plugin runner, migrator, packager, preview server |
-| `potto-runtime` | `--no-default-features` (macOS) / `--features sqlite-bundled` (Windows) | ~1.3 MB | Standalone user app stub embedded into `.app` / `.exe`: multi-window WebView host + `app.pak` per-app origin protocol + `PermissionPolicy` + `potto:sys` (zero verifier/compiler overhead) |
+| `potto` | `default` (`dev-cli`, `net-reqwest`, `sqlite-bundled`) | ~5.0 MB (macOS) / ~6.0 MB (Win) | Full developer & Agent CLI, 14-tool MCP server, `oxc` transpiler, `potto verify` contract verifier, `esm.sh` mirror, external plugin runner, migrator, packager, preview server |
+| `potto-runtime` | `--no-default-features` (macOS) / `--features sqlite-bundled` (Windows) | 1.35 MiB (macOS) / 2.38 MiB (Win) | Standalone user app stub embedded into `.app` / `.exe`: multi-window WebView host + `app.pak` per-app origin protocol + `PermissionPolicy` + `potto:sys` (zero verifier/compiler overhead) |
 
 ## Headless Verification & Dialog Mock Loop
 

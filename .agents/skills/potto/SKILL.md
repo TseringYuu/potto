@@ -16,6 +16,7 @@ description: >-
 - **Supported targets**: macOS `.app`, Windows `.exe`, static Web SPA (`potto pack --target macos|windows|web`).
 - **Out of scope**: Mobile (iOS/Android), SSR/Node backend servers, and Node.js C++ native addons (`sharp`, `better-sqlite3`, `node-pty`). Use `potto:sys` (`db` SQLite, `fs`, `exec`, `net`, `dialog`, `clipboard`) instead.
 - **Styling Policy for NEW Apps**: **Do NOT use Tailwind CSS or Node CSS preprocessors when creating a new `potto` app.** Write clean native CSS directly (modern WKWebView & Chromium support CSS Custom Properties `--var`, CSS Grid/Flexbox, `:has()`, `color-mix()`, and native CSS nesting with zero build step). Potto core ships zero official compiler plugins; external user/community precompilers can be attached via `potto plugin install <path> --save` (`[plugins]` in `app.toml`, adding `0 B` to `potto-runtime`; see `examples/plugins/potto-plugin-tailwind` for a reference demo).
+- **Workflow Routing**: For **greenfield new apps**, **clean-room refactors**, or **replicating a reference product**, start fresh with `potto init` + native CSS + `potto:sys`. For **in-place/direct migration** of an existing Node.js + Vite + React/Vue/Electron/Tauri repo, switch to the companion **`potto-migrate`** skill (`potto migrate <src> --out <dst> --json`).
 
 ---
 
@@ -29,7 +30,7 @@ id = "dev.example.myapp"
 name = "My App"
 version = "0.1.0"
 entry = "index.html"
-icon = "icon.png" # optional 512x512 PNG -> auto .icns on macOS & favicon on Web
+icon = "icon.png" # optional 512x512 PNG -> auto .icns (macOS), PE .ico (Windows), & favicon (Web)
 
 [window]
 width = 1280
@@ -135,7 +136,7 @@ potto stop <app> --json
 ```
 
 ### Optional `potto.verify.toml` (Declarative Contracts & Auditable Exemptions)
-Create `potto.verify.toml` (never bundled into `.app`/`.exe`/Web outputs) to define `requires → actions → ensures` behavioral contracts and explicit `[[allow]]` exemptions. Contracts execute **sequentially in one live session** with automatic async settle-polling (`requires` up to 300ms, `ensures`/`assert` up to `ensure_timeout_ms`, default 500ms).
+Create `potto.verify.toml` (never bundled into `.app`/`.exe`/Web outputs) to define `requires → actions → ensures` behavioral contracts and explicit `[[allow]]` exemptions. Contracts execute **sequentially in one live session** with automatic async settle-polling (`requires` up to `wait_for_ms`, default `2500ms`; `ensures`/`assert` up to `ensure_timeout_ms`, default `500ms`).
 - **Predicates**: `exists(sel)`, `!exists(sel)`, `visible(sel)` / `!visible(sel)` (ancestor opacity/display/clip aware), `clickable(sel)` (hit-test occlusion aware), `has_class(sel, cls)` / `!has_class(sel, cls)`, `img_loaded(sel)`, `moved(sel)`, `count(sel)` (Shadow-DOM deep, supports `prev_count(sel) +/- K`), `number(sel)` (`prev_number`), `text(sel)` (`==`/`!=`/`contains`/`prev_text`), `value(sel)`, `attr(sel, name)` (`==`/`!=`/`contains`/`prev_attr`), `style(sel, prop)` (`==`/`!=`/`contains`/`prev_style`), `canvas_non_blank(sel)`, `no_overflow`, `no_overlap(a, b)`, `runtime_errors == 0`, `no_console_errors`, `no_failed_requests`, `js(expr)`.
 - **Actions**: `click`, `pointer_click`, `drag` (`target`/`from` → `to`/`to_x`/`to_y`, `steps`), `set`, `fill`, `type`, `key`, `scroll`, `resize`, `wait_for` (`target`, `timeout_ms`), `wait_ms` (`ms`), `assert` (`predicate`), `eval_js` (`code`/`script`).
 - **Visual diff masking**: `[verify]` supports `mask_selectors = [".live-clock"]` (DPR-agnostic exact pixel masking) and `ignore_rects = ["x,y,w,h"]`, plus `initial_screenshot`, `ensure_timeout_ms`, `check_blank_screenshot`, and per-contract `screenshot`.
@@ -175,7 +176,7 @@ Visually inspect your PNG screenshot to confirm zero layout glitches, blank char
 ## 5. Multi-Platform Packaging & Local Web Preview
 
 ```bash
-# macOS standalone .app (~1.3 MB potto-runtime stub + app.pak + .icns + ad-hoc codesign)
+# macOS standalone .app (~1.4 MB / 1.35 MiB potto-runtime stub + app.pak + .icns + ad-hoc codesign)
 # Add `--verified` (opt-in gate), `--dmg` (UDZO installer DMG), `--sign <identity>`, `--notarize <profile>`
 potto pack <app> --target macos -o <app>/dist --json
 potto pack <app> --target macos -o <app>/dist --verified --dmg --json
@@ -184,7 +185,7 @@ potto pack <app> --target macos -o <app>/dist --verified --dmg --json
 potto pack <app> --target web -o <app>/dist --json
 potto serve <app>/dist/<name>-web --port 4173
 
-# Windows standalone .exe (PE overlay; `--download-runtime` fetches stub, `--installer` builds NSIS + portable zip)
+# Windows standalone .exe (~2.4 MB / 2.38 MiB PE overlay + embedded .ico & VS_VERSION_INFO; `--installer` builds NSIS + portable zip)
 potto pack <app> --target windows -o <app>/dist --json
 ```
 

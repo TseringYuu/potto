@@ -49,14 +49,14 @@ Paste this straight into your AI agent:
 Build a Hello World app using potto (https://potto.aiware.store)
 ```
 
-Measured end-to-end times for that TypeScript Hello World app on Apple Silicon macOS (dual-OS verified **38/38** real-world apps and **16/16** open-source libraries across macOS & Windows 11):
+Measured end-to-end times for that TypeScript Hello World app on Apple Silicon macOS (dual-OS verified **38/38** real-world apps & **160/160** contracts and **16/16** open-source libraries across macOS & Windows 11):
 
 | Step | Command | Time | Result |
 | :--- | :--- | :---: | :--- |
 | Syntax & manifest check | `potto check` | **7 ms** | TS & schema validated |
 | Headless launch | `potto eval --headless` | **386 ms** (**43 ms** hot reload) | Live WebView session ready |
-| Verify + screenshot | `potto verify` / `inspect --screenshot` | **37–112 ms** | Static + runtime invariants, contracts & PNG |
-| Build & package | `potto pack --target macos` / `web` | **30 ms** / **6 ms** | **~1.4 MB** (`1.35 MiB`) signed `.app` / **18 KB** Web |
+| Full contract verify | `potto verify` (`--screenshot`) | **~850 ms** (Win11 **~1.8 s**) | Static + runtime invariants, contracts & PNG |
+| Build & package | `potto pack --target macos` / `windows` / `web` | **30–60 ms** / **5–42 ms** / **6 ms** | **~1.4 MB** (`1.35 MiB`) `.app` / **~2.4 MB** (`2.38 MiB`) `.exe` / **18 KB** Web |
 
 ---
 
@@ -64,21 +64,38 @@ Measured end-to-end times for that TypeScript Hello World app on Apple Silicon m
 
 ### Step 1 · Install
 
-Tell your AI agent:
+Tell your AI agent `Install potto (https://potto.aiware.store)`, or install directly:
 
-```text
-Install potto (https://potto.aiware.store)
+```bash
+# macOS (Homebrew or shell installer)
+brew install TseringYuu/tap/potto
+curl -fsSL https://raw.githubusercontent.com/TseringYuu/potto/main/install.sh | sh
+
+# Windows (PowerShell x64)
+irm https://raw.githubusercontent.com/TseringYuu/potto/main/install.ps1 | iex
 ```
 
-### Step 2 · Build anything
+### Step 2 · Choose Your Build Workflow
 
-Whenever you want a desktop or web app, just tell your AI agent:
+Tell your AI agent what you want — `potto` supports four core workflows and ships macOS, Windows, and Static Web from the same codebase:
 
-```text
-Build a <your app> using potto
+| Workflow | When to use | Example prompt for your AI agent |
+| :--- | :--- | :--- |
+| **1. Build from scratch** | New desktop tool, 3D/data app, or responsive Web SPA with native CSS + `potto:sys` | *"Use potto to build a local-first SQLite finance tracker with ECharts and tray shortcut, verify with contracts, and pack for macOS, Windows & Web."* |
+| **2. Migrate existing repo** | Port an existing Node.js + Vite + React / Vue / Electron / Tauri project via `potto migrate` | *"Migrate `./my-vite-app` to potto, ask me before replacing Tailwind, run `potto verify`, and package `.app` + `.exe`."* |
+| **3. Clean-room refactor** | Keep a legacy app's specs & features, rewrite cleanly in zero-Node native CSS + `potto:sys` to drop GBs down to MBs | *"Read `./legacy-electron-app`'s features and rebuild it cleanly from scratch with potto + native CSS (zero Node.js)."* |
+| **4. Replicate a reference app** | Clone or re-imagine an existing desktop/web product into a fast local-first offline tool | *"Use potto to replicate a local-first Excalidraw-style whiteboard with PNG/SVG export and verify every flow with `potto.verify.toml`."* |
+
+### Step 3 · Multi-Target Packaging (Same Source)
+
+```bash
+potto verify ./my-app --json                                  # Hermetic headless check + .potto/verdict.json
+potto pack ./my-app --target macos --verified --dmg           # Signed macOS .app + .dmg (~1.4 MB runtime)
+potto pack ./my-app --target windows --verified --installer   # Windows .exe + portable .zip + NSIS installer (~2.4 MB; cross-packs from macOS too)
+potto pack ./my-app --target web --verified                   # Zero-404 offline static Web SPA
 ```
 
-> **Full reference for AI agents & developers** — complete installation commands (`install.sh` / `install.ps1` / Agent Skills / Claude Code plugin / MCP), CLI & MCP reference, `app.toml` schema, `potto:sys` API, packaging, and Vite migration guide: see **[`https://potto.aiware.store/llms.txt`](https://potto.aiware.store/llms.txt)**.
+> **Full reference for AI agents & developers** — complete installation options (`install.sh` / `install.ps1` / Homebrew / Agent Skills / Claude Code plugin / MCP), CLI & MCP reference, `app.toml` schema, `potto:sys` API, packaging, external plugins, and Vite migration guide: see **[`https://potto.aiware.store/llms.txt`](https://potto.aiware.store/llms.txt)**.
 
 ---
 

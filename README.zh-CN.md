@@ -49,14 +49,14 @@
 使用 potto「https://potto.aiware.store」构建一个 Hello World 应用
 ```
 
-该 TypeScript Hello World 应用在 Apple Silicon macOS 上的实测端到端耗时（macOS 与 Windows 11 双端实测 **38/38** 真实基准应用与 **16/16** 开源库 100% 通过）：
+该 TypeScript Hello World 应用在 Apple Silicon macOS 上的实测端到端耗时（macOS 与 Windows 11 双端实测 **38/38** 真实基准应用 / **160/160** 契约与 **16/16** 开源库 100% 通过）：
 
 | 阶段 | 命令 | 耗时 | 产出 |
 | :--- | :--- | :---: | :--- |
 | 语法与配置检查 | `potto check` | **7 ms** | TS 与配置校验通过 |
 | 无头启动 | `potto eval --headless` | **386 ms**（热重载 **43 ms**） | 后台 WebView 加载就绪 |
-| 契约验收 + 真实截图 | `potto verify` / `inspect --screenshot` | **37–112 ms** | 静态 + 运行期公理、行为契约与 PNG 截图 |
-| 构建打包 | `potto pack --target macos` / `web` | **30 ms** / **6 ms** | **~1.4 MB**（`1.35 MiB`）签名 `.app` / **18 KB** 静态 Web |
+| 完整契约验收 | `potto verify`（`--screenshot`） | **~850 ms**（Win11 **~1.8 s**） | 静态 + 运行期公理、行为契约与 PNG 截图 |
+| 构建打包 | `potto pack --target macos` / `windows` / `web` | **30–60 ms** / **5–42 ms** / **6 ms** | **~1.4 MB**（`1.35 MiB`）`.app` / **~2.4 MB**（`2.38 MiB`）`.exe` / **18 KB** Web |
 
 ---
 
@@ -64,21 +64,38 @@
 
 ### 第一步：安装
 
-告诉你的 AI Agent：
+直接告诉你的 AI Agent「`安装 potto（https://potto.aiware.store）`」，或手动一键安装：
 
-```text
-安装 potto（https://potto.aiware.store）
+```bash
+# macOS（Homebrew 或一键脚本）
+brew install TseringYuu/tap/potto
+curl -fsSL https://raw.githubusercontent.com/TseringYuu/potto/main/install.sh | sh
+
+# Windows（PowerShell x64）
+irm https://raw.githubusercontent.com/TseringYuu/potto/main/install.ps1 | iex
 ```
 
-### 第二步：使用
+### 第二步：按场景选择构建方式（附示例）
 
-之后无论想做什么桌面或 Web 应用，直接告诉它：
+`potto` 覆盖「存量迁移」与「新建/重构/复刻」四大常见创作方式，同一份代码可一键交付 macOS、Windows 与静态 Web：
 
-```text
-使用 potto 构建一个 XX 应用
+| 构建方式 | 适用场景 | 可直接发给 AI Agent 的示例 Prompt |
+| :--- | :--- | :--- |
+| **1. 从零新建（Greenfield）** | 全新桌面工具、3D/数据可视化应用或响应式 Web 站点（原生 CSS + `potto:sys`） | 「使用 potto 从零构建一个本地 SQLite 记账与 ECharts 看板应用，带托盘快捷键，写契约验收并打包 macOS、Windows 与 Web。」 |
+| **2. 存量项目迁移（Migrate）** | 将现有 Node.js + Vite + React / Vue / Electron / Tauri 仓库原地迁入 `potto`（调用 `potto migrate`） | 「使用 potto 迁移 `./my-vite-app` 到新目录，如检测到 Tailwind 先询问我重构或外置插件，无头验证通过后打包 `.app` 和 `.exe`。」 |
+| **3. 新代码净室重构老项目** | 保留老项目的业务逻辑与交互，抛弃臃肿历史工程，用零 Node + 原生 CSS 重新实现并极速瘦身 | 「阅读 `./legacy-electron-app` 的全部功能与交互，使用 potto + 原生 CSS 从零重写一个零 Node 轻量化版本。」 |
+| **4. 复刻 / 原型再造应用** | 对标某款知名桌面或 Web 产品（如画板、数据库建模、笔记工具）打造本地离线跨端版 | 「使用 potto 复刻一个本地优先的 Excalidraw 风格白板应用，支持导出 PNG/SVG，并用 `potto.verify.toml` 契约逐项验收。」 |
+
+### 第三步：一套代码多端打包
+
+```bash
+potto verify ./my-app --json                                  # 无头契约验收并生成 .potto/verdict.json
+potto pack ./my-app --target macos --verified --dmg           # 签名 macOS .app + .dmg（约 1.4 MB 运行时）
+potto pack ./my-app --target windows --verified --installer   # Windows .exe + 便携 zip + NSIS 安装包（约 2.4 MB，支持在 macOS 直接跨端出包）
+potto pack ./my-app --target web --verified                   # 零 404 离线静态 Web 包
 ```
 
-> **完整安装与使用手册（供 AI Agent 与开发者阅读）**：包含一键安装脚本、源码编译、Agent Skills / Claude Code 插件 / MCP 配置、完整 CLI 与 `app.toml` / `potto:sys` API 及 Vite 迁移指南，请直接查看 **[`https://potto.aiware.store/llms.txt`](https://potto.aiware.store/llms.txt)**。
+> **完整安装与使用手册（供 AI Agent 与开发者阅读）**：包含 Homebrew / 一键脚本 / 源码编译、Agent Skills / Claude Code 插件 / MCP 配置、完整 CLI 与 `app.toml` / `potto:sys` API、外部插件协议及 Vite 迁移指南，请直接查看 **[`https://potto.aiware.store/llms.txt`](https://potto.aiware.store/llms.txt)**。
 
 ---
 

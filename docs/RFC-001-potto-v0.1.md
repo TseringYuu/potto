@@ -1,5 +1,8 @@
 # RFC-001: `potto` v0.1 Architecture Specification
 
+> [!NOTE]
+> Historical founding design RFC from v0.1. For the current `v0.8.0` layered architecture, 14-tool MCP server, Windows native parity, and platform roadmap, see [docs/architecture.md](architecture.md).
+
 `potto` is a **Zero-Node, content-agnostic Agent-Native desktop application runtime and builder**.
 
 Like Electron and Tauri, `potto` provides the native window, WebView runtime, sandboxed OS bridges, and cross-platform app packaging — while leaving **100% of UI architecture, styling, frameworks, and content freedom to the user**.

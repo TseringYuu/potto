@@ -11,9 +11,9 @@ Targets: macOS (`.app`, `.dmg`), Windows (`.exe`, portable `.zip`, NSIS installe
 
 `potto` is a minimal, zero-Node, 100% content-agnostic application builder and runtime for macOS, Windows, and Static Web. Like Electron and Tauri, it turns standard web code (HTML, CSS, JS, TS, JSX, TSX) into native desktop applications and static web bundles — without `Node.js`, without `node_modules`, without user-side Rust toolchains, and without injecting any CSS or DOM into `<body>`.
 
-It ships **only two core native binaries** (zero official compiler plugins; `potto-runtime` stays ~`1.3 MB`):
-- `potto` (~4.8 MB): developer & AI-agent CLI + 14-tool MCP server (`init`, `add`, `sync`, `check`, `verify`, `eval`, `inspect`, `act`, `patch`, `rollback`, `events`, `pack`, `migrate`, `plugin`, `serve`, `dev`, `stop`, `mcp`).
-- `potto-runtime` (~1.3 MB): ultra-lean standalone runtime stub embedded into packaged macOS `.app` and Windows `.exe` bundles.
+It ships **only two core native binaries** (zero official compiler plugins; macOS `potto-runtime` is `1.35 MiB`, Windows `2.38 MiB`):
+- `potto` (~`5.0 MB` macOS / ~`6.0 MB` Windows): developer & AI-agent CLI + 14-tool MCP server (`init`, `add`, `sync`, `check`, `verify`, `eval`, `inspect`, `act`, `patch`, `rollback`, `events`, `pack`, `migrate`, `plugin`, `serve`, `dev`, `stop`, `mcp`).
+- `potto-runtime` (`1.35 MiB` macOS / `2.38 MiB` Windows): ultra-lean standalone runtime stub embedded into packaged macOS `.app` and Windows `.exe` bundles.
 - External Plugin Hook Protocol (`potto plugin <list|install|remove|run>`, declared in `app.toml [plugins]`): lets users, communities, or AI agents plug in any external precompiler binary speaking `--plugin-manifest` / `--plugin-run` JSON without bloating `potto` core. Potto does **not** maintain official plugins; see `examples/plugins/potto-plugin-tailwind` for a standalone reference demo.
 
 ### Scope & intentional non-goals
@@ -30,9 +30,11 @@ It ships **only two core native binaries** (zero official compiler plugins; `pot
 
 ### 1. Binaries + Agent Skills (Recommended, Zero Node.js)
 
-macOS (Apple Silicon / Intel):
+macOS (Homebrew or shell installer, Apple Silicon / Intel):
 
 ```bash
+brew install TseringYuu/tap/potto
+# Or install binaries + Agent Skills + cached Windows cross-pack stub:
 curl -fsSL https://raw.githubusercontent.com/TseringYuu/potto/main/install.sh | sh
 ```
 
@@ -45,12 +47,12 @@ irm https://raw.githubusercontent.com/TseringYuu/potto/main/install.ps1 | iex
 Installer options:
 - macOS/Unix `install.sh`: `--version v0.8.0`, `--dir <bin_dir>`, `--from-source`, `--skills-only`, `--no-skills`.
 - Windows `install.ps1`: `-Version v0.8.0`, `-InstallDir <bin_dir>`, `-FromSource`, `-SkillsOnly`, `-NoSkills`.
-- Both installers verify `SHA256SUMS.txt` when published on GitHub Releases.
-- On macOS, `install.sh` also caches the Windows runtime stub (when published on GitHub Releases) at `~/Library/Caches/potto/runtimes/potto-runtime-windows-x64.exe` to enable macOS -> Windows `.exe` cross-packing.
+- Both installers verify `SHA256SUMS.txt` from GitHub Releases.
+- On macOS, `install.sh` also caches the Windows runtime stub at `~/Library/Caches/potto/runtimes/potto-runtime-windows-x64.exe` to enable 5 ms macOS -> Windows `.exe` cross-packing.
 
-### 2. Build from source (Offline / Pre-release, requires Rust stable)
+### 2. Build from source (Offline / Custom Build, requires Rust stable)
 
-If no GitHub Release exists yet (or on a private checkout / offline machine), install from source:
+For offline environments or local modifications, build directly from source:
 
 ```bash
 git clone --depth 1 https://github.com/TseringYuu/potto.git
@@ -104,6 +106,16 @@ Add to any MCP-compatible host (`mcp.json`, Claude Code, Cursor, etc.):
 potto --version
 potto --help
 ```
+
+---
+
+## Four Supported Build Workflows
+
+Choose the right workflow before writing code:
+1. **Greenfield new app**: `potto init <dir> --template <minimal|ts|react> --json` + native CSS + `potto:sys` + `potto.verify.toml` (`profile = "standard"`).
+2. **Existing repo migration**: `potto migrate <src> --out <dst> --json` (sets `profile = "migrated"`, rewrites aliases/env/JSON/assets, asks user before replacing Tailwind or attaching an external `[plugins]` compiler).
+3. **Clean-room refactor of a legacy app**: read the legacy app's user stories/specs, then scaffold a fresh `potto` app with native CSS + `potto:sys` instead of dragging legacy bundler baggage.
+4. **Replicate / re-imagine a reference product**: scaffold a fresh `potto` app matching target workflows, write `[[contract]]` assertions for every core flow, verify headlessly, and pack for macOS, Windows, and Web.
 
 ---
 
@@ -175,7 +187,7 @@ Always prefer `--json` for structured machine-readable output.
 `potto verify` runs 4 deterministic layers (all isolated in `dev-cli`; zero bytes added to `potto-runtime`):
 1. **Layer 0–1 Static proofs (`oxc` + spec validation)**: `syntax.oxc`, `spec.invalid_contract` (validates viewports, ignore_rects, duplicate contracts, predicates, and action ops even in `--static-only`), `static.missing_local_import`, `static.missing_html_asset`, `csp.no_dynamic_eval` (third-party `.potto/pkg/` is always Advisory), `permissions.undeclared_api` (including static literal `exec`/`net` policy checks), and `deps.unlocked_import`.
 2. **Layer 2 Full-DOM & media runtime invariants**: audits up to 4,000 nodes / depth 32 (decoupled from the compact 160-node DOM tree) checking uncaught runtime exceptions & rejections, protocol-level 4xx/5xx requests (`runtime.missing_local_resource`), `runtime.stylesheet_failed`, `ui.font_load_failed`, `ui.broken_image` (`naturalWidth == 0`, opt-out `data-potto-ignore-image`), `ui.placeholder_leak` (`NaN` / `[object Object]` / `undefined` outside code/editors, opt-out `data-potto-ignore-text`), `ui.empty_root`, automatic solid-color `ui.blank_screenshot` guard, `ui.blank_canvas`, `ui.viewport_overflow_x`, `ui.no_text_truncation`, and overlay-aware `ui.no_overlap` (ignoring intentional overlays, `pointer-events: none`, and `aria-hidden="true"`).
-3. **Layer 3 Declarative behavioral contracts (`[[contract]]`) + DPR-agnostic visual diff + seeded `--fuzz N`**: evaluates `requires → actions → ensures` with automatic async settle-polling (`requires` up to 300ms, `ensures`/`assert` up to `ensure_timeout_ms`, default 500ms), DPR-agnostic `mask_selectors` / `ignore_rects` visual diffing, and seeded fuzz exploration catching both crashes (`fuzz.runtime_exception`) and hidden 404s (`fuzz.missing_resource`).
+3. **Layer 3 Declarative behavioral contracts (`[[contract]]`) + DPR-agnostic visual diff + seeded `--fuzz N`**: evaluates `requires → actions → ensures` with automatic async settle-polling (`requires` up to `wait_for_ms`, default `2500ms`; `ensures`/`assert` up to `ensure_timeout_ms`, default `500ms`), DPR-agnostic `mask_selectors` / `ignore_rects` visual diffing, and seeded fuzz exploration catching both crashes (`fuzz.runtime_exception`) and hidden 404s (`fuzz.missing_resource`).
 4. **Layer 4 Source-bound verdict (`.potto/verdict.json`)**: binds `source_sha256` (auto-refreshed after in-app screenshots/diffs) so optional `potto pack --verified` rejects stale or failing builds.
 
 Profiles (never break working or migrated apps):
@@ -342,7 +354,7 @@ import {
 ## Packaging & Web Preview
 
 ```bash
-# macOS standalone .app (~1.3 MB potto-runtime + app.pak + .png->.icns + ad-hoc codesign)
+# macOS standalone .app (~1.4 MB / 1.35 MiB potto-runtime + app.pak + .png->.icns + ad-hoc codesign)
 potto pack <dir> --target macos -o dist --verified --json
 
 # macOS distribution DMG + Apple Developer ID codesign + notarization
@@ -420,6 +432,7 @@ Every CLI subcommand supports `-h` / `--help` and `--json`.
 - `README.md` / `README.zh-CN.md`: Project overview, Quickstart, and everyday usage.
 - `docs/compatibility.md`: Live-measured 16/16 open-source npm compatibility matrix (`scripts/run-compat-matrix.py`).
 - `docs/architecture.md`: Layered architecture, dual-binary split, and headless loop sequence diagram.
+- `docs/plugins.md`: External plugin protocol (`--plugin-manifest` / `--plugin-run`) and ordering guide.
 - `skills/potto/SKILL.md`: Primary Agent Skill for building, verifying, and packaging `potto` apps.
 - `skills/potto-migrate/SKILL.md`: Agent Skill for migrating Node.js + Vite + React projects.
 - `examples/minimal/`, `examples/ts-starter/`, `examples/data-studio/`, `examples/plugins/potto-plugin-tailwind/`: Runnable sample apps & reference plugin.

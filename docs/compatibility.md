@@ -1,8 +1,8 @@
 # Open-Source Compatibility Matrix
 
-> Measured live on `Darwin arm64` with `potto 0.8.0` (2026-12-23) — **Zero Node.js**, real headless WebView execution (`potto verify`), declarative `[[contract]]` assertions, and `--verified` macOS `.app` + static Web packaging.
+> Measured live on `Darwin arm64` and `Windows 11 x64` with `potto 0.8.0` (2026-12-24) — **Zero Node.js**, real headless WebView execution (`potto verify`), declarative `[[contract]]` assertions, and `--verified` native desktop + static Web packaging.
 >
-> Result: **16/16 packages passed** end-to-end. Re-run anytime via `python3 scripts/run-compat-matrix.py --write-doc`.
+> Result: **16/16 packages passed on macOS** (table below) and **16/16 passed on Windows 11** (`24.8 s` total, standalone `.exe` `2.41–2.74 MB`). Re-run anytime via `python3 scripts/run-compat-matrix.py --write-doc`.
 
 | Package | Version | Category | Status | Mirrored Modules | `.potto/pkg` | `verify` | macOS `.app` | Web Output |
 | :--- | :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: |

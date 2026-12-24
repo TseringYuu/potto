@@ -10,7 +10,7 @@ Please keep these principles intact in every PR:
 
 1. **Zero Node.js Runtime & Packaging**: `potto` must never require `node`, `npm`, `pnpm`, or `node_modules` to develop, verify, migrate, serve, or package apps.
 2. **100% Content-Agnostic**: Never inject UI frameworks, stylesheets, resets, or DOM nodes into user `<body>`. Runtime bridges belong strictly in `<head>` and stay invisible to user layouts.
-3. **Dual-Binary Lean Runtime**: Keep `potto-runtime` (`--no-default-features`) free of `oxc`, `reqwest`/`rustls`, and CLI/packager dependencies so packaged apps stay near ~1.25 MB.
+3. **Dual-Binary Lean Runtime**: Keep `potto-runtime` (`--no-default-features`) free of `oxc`, `reqwest`/`rustls`, and CLI/packager dependencies so packaged apps stay near `~1.4 MB` on macOS (`1.35 MiB`) and `~2.4 MB` on Windows (`2.38 MiB`).
 4. **Deny-by-Default Security**: Any new `potto:sys` capability must be permission-gated in `src/core/policy.rs` and include graceful browser behavior in `runtime-js/web_bridge.js`.
 5. **Zero Focus Theft in Headless Mode**: `potto eval --headless`, `potto inspect`, and `potto act` must never steal desktop focus or pop native OS dialogs when `mock-dialog` is queued.
 6. **Three Locked Targets**: Focus engineering effort on **macOS (`.app`) + Windows (`.exe`) + Static Web**.
@@ -36,10 +36,13 @@ cargo test --no-default-features --bin potto-runtime
 # Windows:
 cargo test --no-default-features --features sqlite-bundled --bin potto-runtime
 
-# 3. Lint with zero warnings
-cargo clippy --bin potto -- -D warnings
+# 3. Run 32-case live headless WebView E2E tests
+cargo test --locked --test verify_e2e -- --test-threads=2
 
-# 4. Build both release binaries
+# 4. Lint with zero warnings
+cargo clippy --locked --all-targets -- -D warnings
+
+# 5. Build both release binaries
 cargo build --release --bin potto
 cargo build --release --no-default-features --bin potto-runtime          # macOS
 # cargo build --release --no-default-features --features sqlite-bundled --bin potto-runtime  # Windows
