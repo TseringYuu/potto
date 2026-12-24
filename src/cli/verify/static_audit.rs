@@ -702,7 +702,8 @@ fn collect_user_scripts(
             }
             collect_user_scripts(root, &path, manifest, out)?;
         } else if path.is_file() && transpiler::is_script_path(&path) {
-            if name_str.contains(".test.")
+            if name_str.starts_with("._")
+                || name_str.contains(".test.")
                 || name_str.contains(".spec.")
                 || name_str.contains(".stories.")
                 || name_str.ends_with(".d.ts")

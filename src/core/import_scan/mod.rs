@@ -109,6 +109,7 @@ fn walk_dir(root: &Path, dir: &Path, raw_dirs: &[String], scan: &mut AppImportSc
             walk_dir(root, &path, raw_dirs, scan)?;
         } else if path.is_file() {
             if is_excluded_rel(root, &path, raw_dirs)
+                || name_str.starts_with("._")
                 || name_str.contains(".test.")
                 || name_str.contains(".spec.")
                 || name_str.contains(".stories.")

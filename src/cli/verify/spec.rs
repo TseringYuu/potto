@@ -619,7 +619,9 @@ fn collect_source_files(
             }
             collect_source_files(root, &path, excluded_prefixes, out)?;
         } else if path.is_file() {
-            if matches!(name_str.as_ref(), ".DS_Store" | "potto.verdict.json") {
+            if matches!(name_str.as_ref(), ".DS_Store" | "potto.verdict.json")
+                || name_str.starts_with("._")
+            {
                 continue;
             }
             if !rel_posix.is_empty() {

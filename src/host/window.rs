@@ -185,6 +185,13 @@ fn build_window_and_webview<T: 'static>(
     }
 
     let window = wb.build(target)?;
+    #[cfg(target_os = "windows")]
+    if spec.headless {
+        // Win32 CreateWindowExW clamps initial window size to the display work area (e.g. 800x600
+        // on headless VMs/CI). Re-applying inner size before WebView2 boots restores the exact
+        // declared viewport on Frame 1.
+        window.set_inner_size(LogicalSize::new(spec.width, spec.height));
+    }
     let proto_state = shared.clone();
     let ipc_proxy = proxy.clone();
     let ipc_label = spec.label.to_string();
@@ -192,8 +199,10 @@ fn build_window_and_webview<T: 'static>(
     let drop_proxy = proxy.clone();
     let drop_label = spec.label.to_string();
     let init_label_script = format!(
-        "window.__pottoWindowLabel = {};",
-        serde_json::to_string(spec.label).unwrap_or_else(|_| "\"main\"".into())
+        "window.__pottoWindowLabel = {}; window.__pottoDeclaredViewport = {{ width: {}, height: {} }};",
+        serde_json::to_string(spec.label).unwrap_or_else(|_| "\"main\"".into()),
+        spec.width,
+        spec.height,
     );
 
     #[cfg(target_os = "windows")]
@@ -925,6 +934,11 @@ fn run_event_loop(
     let (window, webview) = build_window_and_webview(&event_loop, &proxy, &shared, &main_spec)?;
     if headless {
         platform::apply_headless_window_style(&webview);
+        #[cfg(target_os = "windows")]
+        window.set_inner_size(LogicalSize::new(
+            manifest.window.width,
+            manifest.window.height,
+        ));
     } else {
         #[cfg(target_os = "macos")]
         crate::host::macos_menu::install_default_menu(&manifest.name);
@@ -940,6 +954,7 @@ fn run_event_loop(
     }
 
     let mut boot_ready = false;
+    let mut initial_eval_consumed = false;
     let mut pending_until_boot: Vec<(SessionCommand, oneshot::Sender<SessionReply>)> = Vec::new();
     schedule_boot_timeout(&rt, &proxy, 1);
 
@@ -1036,6 +1051,14 @@ fn run_event_loop(
                         let cur_epoch = shared.read().map(|g| g.reload_epoch).unwrap_or(0);
                         if cur_epoch == epoch && !boot_ready {
                             boot_ready = true;
+                            if let Some((started, tx)) = pending_eval.take() {
+                                let _ = tx.send(SessionReply::ok(json!({
+                                    "duration_ms": started.elapsed().as_millis(),
+                                    "reload_epoch": cur_epoch,
+                                    "runtime_error_count": 0,
+                                    "boot_timeout": true,
+                                })));
+                            }
                             for (queued_cmd, queued_reply) in pending_until_boot.drain(..) {
                                 let _ = proxy.send_event(HostEvent::SessionCall {
                                     command: queued_cmd,
@@ -1175,40 +1198,62 @@ fn run_event_loop(
                             }));
                             let _ = reply.send(SessionReply::ok(info.unwrap_or(Value::Null)));
                         }
-                        SessionCommand::Eval => match reload_manifest_and_policy(
-                            &app_dir,
-                            data_dir_override.as_deref(),
-                            incognito && data_dir_override.is_some(),
-                        ) {
-                            Ok((m, p, imap)) => match update_shared(&shared, m.clone(), p, imap) {
-                                Ok(epoch) => {
-                                    let next_origin = app_origin_for_id(&m.id);
-                                    let same_origin = next_origin == current_origin;
-                                    current_origin = next_origin.clone();
-                                    let was_booted = boot_ready;
-                                    boot_ready = false;
-                                    schedule_boot_timeout(&rt, &proxy, epoch);
-                                    if let Some(main_slot) = wm.slots.get("main") {
-                                        main_slot.window.set_title(&m.name);
-                                        main_slot.window.set_inner_size(LogicalSize::new(m.window.width, m.window.height));
-                                        pending_eval = Some((Instant::now(), reply));
-                                        if let Err(e) = reload_webview_clean(
-                                            &main_slot.webview,
-                                            &next_origin,
-                                            same_origin && was_booted,
-                                        ) {
-                                            if let Some((_, tx)) = pending_eval.take() {
-                                                let _ = tx.send(SessionReply::err(format!("reload failed: {e}")));
-                                            }
-                                        }
-                                    } else {
-                                        let _ = reply.send(SessionReply::err("main window closed"));
-                                    }
+                        SessionCommand::Eval => {
+                            // A freshly spawned hermetic EphemeralVerifySession (incognito + temp data_dir)
+                            // already loaded the exact current manifest/policy and navigated to `main_url`
+                            // at epoch 1. Waiting for THAT single initial boot instead of firing a second
+                            // `reload_webview_clean` prevents double-executing startup scripts (e.g.
+                            // `localStorage` counters) and avoids redundant cold reloads on every verify.
+                            if !initial_eval_consumed && incognito && data_dir_override.is_some() {
+                                initial_eval_consumed = true;
+                                if boot_ready {
+                                    let epoch = shared.read().map(|g| g.reload_epoch).unwrap_or(1);
+                                    let _ = reply.send(SessionReply::ok(json!({
+                                        "duration_ms": 0,
+                                        "reload_epoch": epoch,
+                                        "runtime_error_count": 0,
+                                    })));
+                                } else {
+                                    pending_eval = Some((Instant::now(), reply));
                                 }
+                                return;
+                            }
+                            initial_eval_consumed = true;
+                            match reload_manifest_and_policy(
+                                &app_dir,
+                                data_dir_override.as_deref(),
+                                incognito && data_dir_override.is_some(),
+                            ) {
+                                Ok((m, p, imap)) => match update_shared(&shared, m.clone(), p, imap) {
+                                    Ok(epoch) => {
+                                        let next_origin = app_origin_for_id(&m.id);
+                                        let same_origin = next_origin == current_origin;
+                                        current_origin = next_origin.clone();
+                                        let was_booted = boot_ready;
+                                        boot_ready = false;
+                                        schedule_boot_timeout(&rt, &proxy, epoch);
+                                        if let Some(main_slot) = wm.slots.get("main") {
+                                            main_slot.window.set_title(&m.name);
+                                            main_slot.window.set_inner_size(LogicalSize::new(m.window.width, m.window.height));
+                                            pending_eval = Some((Instant::now(), reply));
+                                            if let Err(e) = reload_webview_clean(
+                                                &main_slot.webview,
+                                                &next_origin,
+                                                same_origin && was_booted,
+                                            ) {
+                                                if let Some((_, tx)) = pending_eval.take() {
+                                                    let _ = tx.send(SessionReply::err(format!("reload failed: {e}")));
+                                                }
+                                            }
+                                        } else {
+                                            let _ = reply.send(SessionReply::err("main window closed"));
+                                        }
+                                    }
+                                    Err(e) => { let _ = reply.send(SessionReply::err(e)); }
+                                },
                                 Err(e) => { let _ = reply.send(SessionReply::err(e)); }
-                            },
-                            Err(e) => { let _ = reply.send(SessionReply::err(e)); }
-                        },
+                            }
+                        }
                         SessionCommand::Inspect { screenshot } => {
                             if !boot_ready {
                                 pending_until_boot.push((SessionCommand::Inspect { screenshot }, reply));

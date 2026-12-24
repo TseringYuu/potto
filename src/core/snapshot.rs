@@ -212,7 +212,7 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), S
             }
             collect_files(root, &path, out)?;
         } else if path.is_file() {
-            if name_str == ".DS_Store" {
+            if name_str == ".DS_Store" || name_str.starts_with("._") {
                 continue;
             }
             if let Ok(rel) = path.strip_prefix(root) {

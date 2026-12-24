@@ -29,10 +29,12 @@
   }
 
   window.addEventListener("error", (ev) => {
+    const msg = String(ev.message || ev.error?.message || "Unknown error");
+    if (msg.startsWith("ResizeObserver loop")) return;
     recordError({
       stage: "runtime",
       kind: ev.error?.name || "Error",
-      message: String(ev.message || ev.error?.message || "Unknown error"),
+      message: msg,
     });
   }, true);
 

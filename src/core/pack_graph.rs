@@ -842,7 +842,7 @@ fn is_excluded_rel(rel: &str) -> bool {
         }
     }
     let base = rel.rsplit('/').next().unwrap_or(rel);
-    EXCLUDED_BASENAMES.contains(&base)
+    base.starts_with("._") || EXCLUDED_BASENAMES.contains(&base)
 }
 
 fn source_type_for(path: &Path) -> SourceType {

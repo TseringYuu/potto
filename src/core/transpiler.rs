@@ -535,7 +535,7 @@ fn collect_scripts(
                 continue;
             }
             collect_scripts(root, &path, raw_dirs, out)?;
-        } else if path.is_file() && is_script_path(&path) {
+        } else if path.is_file() && !name_str.starts_with("._") && is_script_path(&path) {
             if let Ok(rel) = path.strip_prefix(root) {
                 out.push(rel.to_string_lossy().replace('\\', "/"));
             }
@@ -805,5 +805,23 @@ console.log(logo, ping, optimize);
             js.contains("\"/__pkg__/abc123-svgo.mjs\""),
             "expected worker bare specifier rewrite: {js}"
         );
+    }
+
+    #[test]
+    fn ignores_macos_appledouble_metadata_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "potto-appledouble-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("app.ts"), "export const x: number = 1;\n").unwrap();
+        // macOS AppleDouble resource-fork metadata with non-UTF-8 binary header
+        fs::write(dir.join("._app.ts"), [0x00u8, 0x05, 0x16, 0x07, 0xFF, 0xFE]).unwrap();
+        let diags = check_app_scripts(&dir, &TranspileConfig::default()).unwrap();
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

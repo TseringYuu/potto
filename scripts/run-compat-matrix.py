@@ -484,7 +484,11 @@ height = 500
             "pkg_kb": round(sync_info.get("total_bytes", 0) / 1024.0, 1),
             "sync_ms": sync_info.get("duration_ms", sync_ms),
             "verify_ms": ver_json.get("duration_ms", ver_ms),
-            "macos_mb": round(mac_json.get("bundle_bytes", mac_json.get("total_bytes", 0)) / (1024.0 * 1024.0), 2),
+            "macos_mb": round(
+                (mac_json.get("bundle_bytes") or mac_json.get("exe_bytes") or mac_json.get("total_bytes") or 0)
+                / (1024.0 * 1024.0),
+                2,
+            ),
             "macos_pack_ms": mac_json.get("duration_ms", mac_ms),
             "web_kb": round(web_json.get("total_bytes", 0) / 1024.0, 1),
             "web_pack_ms": web_json.get("duration_ms", web_ms),

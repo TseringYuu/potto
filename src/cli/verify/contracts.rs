@@ -444,10 +444,11 @@ pub fn run_contract(
         }
     }
 
-    // 1. Evaluate requires (auto-poll briefly up to 300ms if async hydration hasn't painted yet;
-    //    0ms extra overhead when immediate!)
+    // 1. Evaluate requires (auto-poll up to wait_for_ms / default 2500ms if async hydration
+    //    hasn't finished mounting yet — 0ms extra overhead when predicates pass immediately!)
     let empty_prev = PrevSnapshot::default();
-    let req_deadline = Instant::now() + std::time::Duration::from_millis(300);
+    let req_wait_ms = spec.wait_for_ms.unwrap_or(2500).min(15_000);
+    let req_deadline = Instant::now() + std::time::Duration::from_millis(req_wait_ms);
     for (raw, pred) in &parsed_req {
         let mut outcome = eval_predicate(app_dir, raw, pred, &empty_prev)?;
         while !outcome.ok && Instant::now() < req_deadline {

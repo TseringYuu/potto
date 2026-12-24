@@ -18,6 +18,30 @@
         get: () => "visible",
       });
 
+      // Headless CI runners and VMs often have tiny virtual displays (e.g. 800x600) while verifying
+      // larger desktop viewports (e.g. 1400x860). Clamp screen.{width,height,availWidth,availHeight}
+      // up to the live viewport dimensions in headless mode so responsive apps (e.g. draw.io) never
+      // observe an impossible `screen.width < window.innerWidth` and collapse desktop panels.
+      if (typeof Screen !== "undefined" && Screen.prototype) {
+        const clampScreenProp = (prop, getViewportDim) => {
+          const desc = Object.getOwnPropertyDescriptor(Screen.prototype, prop);
+          if (!desc || !desc.get || !desc.configurable) return;
+          const nativeGet = desc.get;
+          Object.defineProperty(Screen.prototype, prop, {
+            configurable: true,
+            get() {
+              const nat = Number(nativeGet.call(this)) || 0;
+              const vp = Number(getViewportDim()) || 0;
+              return vp > nat ? vp : nat;
+            },
+          });
+        };
+        clampScreenProp("width", () => Math.max(window.innerWidth || 0, window.__pottoDeclaredViewport?.width || 0));
+        clampScreenProp("availWidth", () => Math.max(window.innerWidth || 0, window.__pottoDeclaredViewport?.width || 0));
+        clampScreenProp("height", () => Math.max(window.innerHeight || 0, window.__pottoDeclaredViewport?.height || 0));
+        clampScreenProp("availHeight", () => Math.max(window.innerHeight || 0, window.__pottoDeclaredViewport?.height || 0));
+      }
+
       const nativeRaf = window.requestAnimationFrame.bind(window);
       const nativeCancel = window.cancelAnimationFrame.bind(window);
       const rafQueue = new Map();
@@ -198,10 +222,14 @@
 
   window.addEventListener("error", (ev) => {
     if (ev.error || ev.message) {
+      const msg = String(ev.message || ev.error?.message || "Unknown error");
+      // W3C ResizeObserver spec mandates firing a benign notification when an observer callback
+      // defers layout delivery to the next animation frame (common in Chromium/WebView2 with ECharts/grids).
+      if (msg.startsWith("ResizeObserver loop")) return;
       recordError({
         stage: "runtime",
         kind: ev.error?.name || "Error",
-        message: String(ev.message || ev.error?.message || "Unknown error"),
+        message: msg,
         file: ev.filename || "",
         line: ev.lineno || 0,
         col: ev.colno || 0,
