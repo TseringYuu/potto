@@ -49,14 +49,14 @@ Paste this straight into your AI agent:
 Build a Hello World app using potto (https://potto.aiware.store)
 ```
 
-Measured end-to-end times for that TypeScript Hello World app on Apple Silicon macOS:
+Measured end-to-end times for that TypeScript Hello World app on Apple Silicon macOS (dual-OS verified **38/38** real-world apps and **16/16** open-source libraries across macOS & Windows 11):
 
 | Step | Command | Time | Result |
 | :--- | :--- | :---: | :--- |
 | Syntax & manifest check | `potto check` | **7 ms** | TS & schema validated |
 | Headless launch | `potto eval --headless` | **386 ms** (**43 ms** hot reload) | Live WebView session ready |
 | Verify + screenshot | `potto verify` / `inspect --screenshot` | **37–112 ms** | Static + runtime invariants, contracts & PNG |
-| Build & package | `potto pack --target macos` / `web` | **30 ms** / **6 ms** | **1.21 MB** signed `.app` / **18 KB** Web |
+| Build & package | `potto pack --target macos` / `web` | **30 ms** / **6 ms** | **~1.4 MB** (`1.35 MiB`) signed `.app` / **18 KB** Web |
 
 ---
 

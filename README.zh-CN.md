@@ -49,14 +49,14 @@
 使用 potto「https://potto.aiware.store」构建一个 Hello World 应用
 ```
 
-该 TypeScript Hello World 应用在 Apple Silicon macOS 上的实测端到端耗时：
+该 TypeScript Hello World 应用在 Apple Silicon macOS 上的实测端到端耗时（macOS 与 Windows 11 双端实测 **38/38** 真实基准应用与 **16/16** 开源库 100% 通过）：
 
 | 阶段 | 命令 | 耗时 | 产出 |
 | :--- | :--- | :---: | :--- |
 | 语法与配置检查 | `potto check` | **7 ms** | TS 与配置校验通过 |
 | 无头启动 | `potto eval --headless` | **386 ms**（热重载 **43 ms**） | 后台 WebView 加载就绪 |
 | 契约验收 + 真实截图 | `potto verify` / `inspect --screenshot` | **37–112 ms** | 静态 + 运行期公理、行为契约与 PNG 截图 |
-| 构建打包 | `potto pack --target macos` / `web` | **30 ms** / **6 ms** | **1.21 MB** 签名 `.app` / **18 KB** 静态 Web |
+| 构建打包 | `potto pack --target macos` / `web` | **30 ms** / **6 ms** | **~1.4 MB**（`1.35 MiB`）签名 `.app` / **18 KB** 静态 Web |
 
 ---
 
