@@ -1,4 +1,5 @@
 /target
+**/target
 **/.potto
 /dist
 **/dist
@@ -7,3 +8,6 @@ screenshots/
 *.log
 *.tmp
 .DS_Store
+._*
+Thumbs.db
+Desktop.ini
