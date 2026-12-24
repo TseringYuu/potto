@@ -99,4 +99,10 @@ potto pack ./my-app --target web --verified                   # 零 404 离线�
 
 ---
 
+## 社区与友链
+
+- [LINUX DO](https://linux.do) — 新一代综合社区，讨论、分享、共建
+
+---
+
 [官网](https://potto.aiware.store/zh/) · [llms.txt](https://potto.aiware.store/llms.txt) · [生态兼容矩阵](docs/compatibility.md) · [架构文档](docs/architecture.md) · [插件开发](docs/plugins.md) · [更新日志](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [第三方许可声明](THIRD_PARTY_NOTICES.md) · [MIT 协议](LICENSE) © 2026 Tsering Yuu

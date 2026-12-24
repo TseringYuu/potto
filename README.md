@@ -99,4 +99,10 @@ potto pack ./my-app --target web --verified                   # Zero-404 offline
 
 ---
 
+## Community
+
+- [LINUX DO](https://linux.do) — A community for discussion, sharing, and collaboration
+
+---
+
 [Website](https://potto.aiware.store) · [llms.txt](https://potto.aiware.store/llms.txt) · [Compatibility](docs/compatibility.md) · [Architecture](docs/architecture.md) · [Plugins](docs/plugins.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md) · [MIT License](LICENSE) © 2026 Tsering Yuu
