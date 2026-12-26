@@ -13,11 +13,19 @@ description: >-
 
 This runbook guides you from an existing Node.js / Vite frontend repository to a verified, zero-Node `potto` project targeting **macOS `.app` + Windows `.exe` + static Web**.
 
-## Hard Boundaries (Check First)
+## Capability Routing & Fidelity First (Autonomous Decision Matrix)
 
-`potto` runs web code directly in native system WebViews (`WKWebView` / `WebView2`) and static browsers with **zero Node.js**. Before migrating, confirm the source app fits `potto`'s scope:
-- **In scope**: CSR / SPA apps (React, Preact, Vue, Vanilla TS/JS, Canvas/WebGL), client-side npm ESM libraries, local desktop capabilities via `potto:sys` (`fs`, `db` SQLite, `dialog`, `clipboard`, `win`, `net`, `exec`, `drop`, `events`).
-- **Out of scope**: SSR server frameworks (Next.js server actions/API routes, Remix/Nuxt server backends), Node.js C++ native addons (`sharp`, `node-pty`, `bcrypt`, etc.) with no `potto:sys` or browser alternative, and mobile (iOS/Android). If the app depends fundamentally on these, report the blocker clearly to the user before proceeding.
+Developers only care that their migrated app works with full fidelity — **do NOT burden them with low-level plumbing choices** (CSP, `bundle_dir`, sidecar protocols, PTY/watcher wiring) and **never silently replace a full-app migration request with a stripped-down mock rewrite** when real upstream code can run cleanly in `potto`:
+
+- **Direct zero-Node migration (`MIGRATE` / `HYBRID`)**: CSR/SPA apps (React, Preact, Vue, Vanilla TS/JS, Canvas/WebGL), local desktop features mapped directly to built-in `potto:sys` primitives:
+  - Files / SQLite / HTTP+SSE / Dialog / Clipboard / Multi-window / Menu / Tray / Global Hotkeys / CLI → `fs`, `db`, `net`, `dialog`, `clipboard`, `win`, `menu`, `tray`, `shortcut`, `notify`, `exec`.
+  - Interactive terminal (`node-pty`, `xterm`) → `[permissions].pty = true` + `potto:sys` `pty` (POSIX PTY / Win32 ConPTY).
+  - Real-time file watching (`chokidar`, `@parcel/watcher`, `nsfw`) → `potto:sys` `fs.watch` / `unwatch` / `onWatch` (macOS FSEvents / Windows `ReadDirectoryChangesW`).
+- **Full-fidelity heavy backend hosting (`SIDECAR_HOSTING`)**: When migrating a complex desktop app whose real functionality depends on a custom native/Node/Python/Rust/Go server, LSP, local ML engine, or Node extension host (e.g. VS Code `vscode-reh-web`, Electron main-process daemon, custom `#[tauri::command]` backend):
+  1. Preserve real upstream UI & backend code (compile upstream artifacts externally in a temp/build directory if needed so the target `potto` repo stays clean and Electron-free).
+  2. Host the backend under `[sidecars.<name>]` in `app.toml` using either a single binary (`macos_arm64`/`windows_x64`) or a multi-file runtime directory (`bundle_dir`), with `protocol = "jsonl"` (structured RPC) or `protocol = "http"` (auto loopback port + `POTTO_SIDECAR_TOKEN` + automatic `http://127.0.0.1:*` & `ws://127.0.0.1:*` CSP + macOS `NSAllowsLocalNetworking` + `win.open({ url: sc.url })`). Always enforce `POTTO_SIDECAR_TOKEN` and honor `POTTO_DATA_DIR`; for full-screen HTTP sidecars using `SameSite=Lax` session cookies (such as VS Code Server), navigate top-level via `window.location.replace(url)` rather than a cross-origin `<iframe>`.
+  3. `potto pack` automatically copies, recursively codesigns (macOS Mach-O/`.dylib`/`.node`), and packages (`sidecars/` + `.zip` + NSIS on Windows) without duplicating sidecars into `app.pak`.
+- **Truly out of scope**: Mobile (iOS/Android). Only report a blocker when no `potto:sys` or `[sidecars.*]` path can fulfill the user's goal.
 
 ---
 
@@ -66,7 +74,9 @@ Inspect `todos[]`, `sync_error`, and `syntax_diagnostics` in the JSON output and
 | `VITE_QUERY_IMPORT` | `?raw` → export the string from a `.ts` file (or `await fetch(new URL("./f", import.meta.url)).then(r => r.text())`); `?url` → `new URL("./asset", import.meta.url).href`; `?react` SVG → small inline TSX `<svg>` component. |
 | `BROWSER_ROUTER` / `ROUTER_MODE` | Replace `BrowserRouter` with `HashRouter` from `react-router-dom` so routes work cleanly on `potto://localhost` and static Web subpaths without server rewrites. |
 | `VITE_GLOB` | Replace `import.meta.glob(...)` with explicit static `import` statements or a small index barrel file. |
-| `NODE_BUILTIN` / `NODE_NATIVE_DB` / `ELECTRON_API` / `TAURI_API` | Replace with isomorphic `import { env, fs, db, dialog, clipboard, win, net, exec, drop, events } from "potto:sys"`. Supports streaming `exec.spawn/write/closeStdin/kill/which/onOutput/onExit`, scoped `~/subpath` & `$HOME` FS (`fs.homeDir/exists/rename/trash`), `win.setCloseGuard/onCloseRequested/close/isFullscreen/onFullscreenChanged/setZoom`, `drop.onDragEvent`, and multi-select `dialog.openFile({ multiple: true })`. Always guard desktop-only calls (`db`, `exec`) with `env === "desktop"`. |
+| `MIGRATE_PTY` | Enable `pty = true` (or explicit allowlist) under `[permissions]` in `app.toml` and replace `node-pty` calls with `import { pty } from "potto:sys"` (`pty.spawn/write/resize/kill/onData/onExit`). |
+| `MIGRATE_FS_WATCH` | Replace `chokidar` / `@parcel/watcher` / `nsfw` with `import { fs } from "potto:sys"` (`fs.watch(path, { recursive, debounceMs })`, `fs.unwatch(id)`, `fs.onWatch(cb)` — reuses `[permissions].fs_read`). |
+| `NODE_BUILTIN` / `NODE_NATIVE_DB` / `ELECTRON_API` / `TAURI_API` / `NODE_ONLY_DEP` | Map standard capabilities to `import { env, fs, db, dialog, clipboard, win, menu, tray, shortcut, notify, net, exec, pty, sidecar, drop, events } from "potto:sys"`. For heavy custom backends, LSPs, or Node extension hosts that must keep 100% upstream fidelity, declare `[sidecars.<name>]` (single binary or `bundle_dir`, `protocol = "jsonl" | "http"`) and let `potto` manage lifecycle, loopback CSP, and packaging automatically. Always guard desktop-only calls (`db`, `exec`, `pty`, `sidecar`, `fs.watch`) with `env === "desktop"`. |
 | `VITE_PROXY` | Remove dev proxy reliance; use full API URLs with `[permissions].net = ["api.example.com"]` + `net.fetch` on desktop (or CORS-enabled endpoints on Web). |
 | `PROCESS_ENV` | Replace `process.env.*` with `globalThis.__POTTO_ENV__.*` or explicit constants. |
 | `ICON_PNG_OPTIONAL` | If only an SVG favicon exists and you want a crisp macOS `.app` icon, generate a 512×512 `icon.png` and set `icon = "icon.png"` in `app.toml`. |

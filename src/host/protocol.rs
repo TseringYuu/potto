@@ -1,6 +1,8 @@
 #[cfg(feature = "dev-cli")]
 use crate::core::deps::PKG_SUBDIR;
-use crate::core::html_inject::{inject_runtime_head_with_entry, synthesize_js_entry_html};
+use crate::core::html_inject::{
+    inject_runtime_head_with_options, synthesize_js_entry_html_with_options,
+};
 use crate::core::pak::PakArchive;
 #[cfg(feature = "dev-cli")]
 use crate::core::transpiler::{self, TranspileConfig};
@@ -220,6 +222,8 @@ fn serve_app_asset(
         .trim_start_matches('/');
     let req_norm = req_path.trim_start_matches('/');
 
+    let allow_loopback = guard.manifest.has_http_sidecar();
+
     if let Some(ref pak) = guard.pak {
         return serve_from_pak(
             pak,
@@ -229,6 +233,7 @@ fn serve_app_asset(
             req_norm,
             &origin,
             &guard.import_map,
+            allow_loopback,
         );
     }
 
@@ -243,22 +248,24 @@ fn serve_app_asset(
         cfg.import_map = guard.import_map.clone();
         if req_norm.is_empty() || req_norm == entry_norm {
             if guard.manifest.is_js_entry() && req_norm.is_empty() {
-                let html = synthesize_js_entry_html(
+                let html = synthesize_js_entry_html_with_options(
                     &guard.manifest.name,
                     entry_norm,
                     &origin,
                     &guard.import_map,
+                    allow_loopback,
                 );
                 return ok_bytes(html.into_bytes(), "text/html; charset=utf-8", false);
             }
             let target = guard.app_dir.join(entry_norm);
             return match fs::read_to_string(&target) {
                 Ok(raw) if !guard.manifest.is_js_entry() => {
-                    let html = inject_runtime_head_with_entry(
+                    let html = inject_runtime_head_with_options(
                         &raw,
                         &origin,
                         &guard.import_map,
                         Some(entry_norm),
+                        allow_loopback,
                     );
                     ok_bytes(html.into_bytes(), "text/html; charset=utf-8", false)
                 }
@@ -307,6 +314,7 @@ fn serve_app_asset(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_from_pak(
     pak: &PakArchive,
     app_name: &str,
@@ -315,17 +323,30 @@ fn serve_from_pak(
     req_norm: &str,
     origin: &str,
     import_map: &BTreeMap<String, String>,
+    allow_loopback: bool,
 ) -> Response<Cow<'static, [u8]>> {
     if req_norm.is_empty() || req_norm == entry_norm {
         if is_js_entry && req_norm.is_empty() {
-            let html = synthesize_js_entry_html(app_name, entry_norm, origin, import_map);
+            let html = synthesize_js_entry_html_with_options(
+                app_name,
+                entry_norm,
+                origin,
+                import_map,
+                allow_loopback,
+            );
             return ok_bytes(html.into_bytes(), "text/html; charset=utf-8", false);
         }
         let Some(raw) = pak.get_text(entry_norm) else {
             return err_resp(StatusCode::NOT_FOUND, "packaged entry missing");
         };
         if !is_js_entry {
-            let html = inject_runtime_head_with_entry(&raw, origin, import_map, Some(entry_norm));
+            let html = inject_runtime_head_with_options(
+                &raw,
+                origin,
+                import_map,
+                Some(entry_norm),
+                allow_loopback,
+            );
             return ok_bytes(html.into_bytes(), "text/html; charset=utf-8", false);
         }
         return ok_bytes(

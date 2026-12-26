@@ -590,13 +590,29 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
                 || d.contains_key("@tanstack/react-start")
         })
         .unwrap_or(false);
-    let (rec_strategy, rec_reason) = if !vue_files.is_empty() || has_next_or_ssr {
+    let pty_detected = todos.iter().any(|t| t.kind == "MIGRATE_PTY");
+    let watcher_detected = todos.iter().any(|t| t.kind == "MIGRATE_FS_WATCH");
+    let node_only_count = todos
+        .iter()
+        .filter(|t| matches!(t.kind, "NODE_ONLY_DEP" | "NODE_BUILTIN"))
+        .count();
+    let has_electron = todos.iter().any(|t| t.kind == "ELECTRON_API");
+    let heavy_native_backend = (has_electron
+        && (node_only_count >= 3 || pty_detected || watcher_detected))
+        || node_only_count >= 5;
+
+    let (rec_strategy, rec_reason) = if heavy_native_backend {
+        (
+            "SIDECAR_HOSTING",
+            "Heavy Electron/Node native backend or extension host detected. Preserve real upstream functionality without faking a simplified clone: map terminal/watcher/FS/SQLite to `potto:sys` (`pty`, `fs.watch`, `fs`, `db`), or build & bundle the real upstream backend/server runtime under `[sidecars.<name>]` (`protocol = \"jsonl\"` or `\"http\"`, single binary or `bundle_dir`; potto automatically enables 127.0.0.1 HTTP/WS CSP and bundles/signs macOS & Windows outputs).",
+        )
+    } else if !vue_files.is_empty() || has_next_or_ssr {
         (
             "REBUILD",
             if !vue_files.is_empty() {
                 "Vue SFC (.vue) files detected; zero-Node potto ships no Vue compiler. Prefer a clean React/TS + native CSS rebuild or attach a community precompile plugin."
             } else {
-                "SSR meta-framework (Next.js/Nuxt/SvelteKit) detected; reuse pure domain modules/packages (`HYBRID`) or rebuild UI shell in zero-Node React/TS + native CSS (`REBUILD`)."
+                "SSR meta-framework (Next.js/Nuxt/SvelteKit) detected; reuse pure domain modules/packages (`HYBRID`), host a bundled API backend via `[sidecars.<name>]`, or rebuild UI shell in zero-Node React/TS + native CSS (`REBUILD`)."
             },
         )
     } else if tailwind_detected || sass_detected || blocking_todos > 0 {
@@ -618,7 +634,20 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
             "tailwind_detected": tailwind_detected,
             "sass_detected": sass_detected,
             "ssr_framework_detected": has_next_or_ssr,
+            "pty_detected": pty_detected,
+            "watcher_detected": watcher_detected,
+            "heavy_native_backend": heavy_native_backend,
             "blocking_todos": blocking_todos,
+        },
+        "agent_guidance": {
+            "autonomous_execution": "Choose the right potto primitive autonomously based on what the target app actually needs; do NOT burden the user with low-level plumbing details (CSP, sidecar layout, PTY/watcher wiring).",
+            "preserve_upstream_fidelity": "When asked to migrate a real app, preserve its real upstream code and capabilities rather than silently substituting a simplified mock rewrite.",
+            "capability_routing": {
+                "standard_desktop": "potto:sys (fs, db, net, exec, dialog, clipboard, win, menu, tray, shortcut, notify)",
+                "interactive_terminal": "app.toml [permissions].pty = true + potto:sys pty",
+                "file_watching": "potto:sys fs.watch / unwatch / onWatch (reuses fs_read)",
+                "heavy_custom_backend_or_extension_host": "app.toml [sidecars.<name>] (protocol = jsonl | http | raw; single binary or bundle_dir; loopback HTTP/WS CSP and macOS/Windows bundling are automatic)"
+            }
         }
     });
     let user_decision_required = if tailwind_detected {

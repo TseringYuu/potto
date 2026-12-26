@@ -51,12 +51,92 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
         render_info_plist(manifest, &exec_name, icon_embedded),
     )?;
 
+    // Bundle declared native sidecars (never inside app.pak):
+    // - single-file sidecar -> `Contents/MacOS/sidecars/<name>`
+    // - directory sidecar (`bundle_dir`) -> `Contents/Resources/sidecars/<name>/...`
+    // Sign every Mach-O binary/dylib/.node inside-out BEFORE signing the outer .app bundle so
+    // `codesign --verify --deep --strict` passes cleanly.
+    let mut sidecars_packed: Vec<String> = Vec::new();
+    let mut sidecar_dsts: Vec<std::path::PathBuf> = Vec::new();
+    if !manifest.sidecars.is_empty() {
+        let target_key = if cfg!(target_arch = "aarch64") {
+            "macos-arm64"
+        } else {
+            "macos-x64"
+        };
+        for (sc_name, sc_cfg) in &manifest.sidecars {
+            let rel = sc_cfg.resolve_rel_path_for_target(target_key).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "sidecar '{sc_name}' has no binary path configured for {target_key} (set macos_arm64 / macos_x64 / macos / path in app.toml)"
+                )
+            })?;
+            let src = app_dir.join(rel);
+            if !src.is_file() {
+                bail!(
+                    "sidecar '{sc_name}' binary '{}' not found for {target_key}",
+                    src.display()
+                );
+            }
+            if let Some(bdir) = sc_cfg.normalized_bundle_dir() {
+                let src_dir = app_dir.join(&bdir);
+                if !src_dir.is_dir() {
+                    bail!(
+                        "sidecar '{sc_name}' bundle_dir '{}' not found",
+                        src_dir.display()
+                    );
+                }
+                let dst_dir = res_dir.join("sidecars").join(sc_name);
+                copy_dir_recursive(&src_dir, &dst_dir)?;
+                let norm_rel = rel
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .trim_start_matches('/')
+                    .to_string();
+                let rel_inside = norm_rel
+                    .strip_prefix(&format!("{bdir}/"))
+                    .unwrap_or(&norm_rel);
+                let entry_dst = dst_dir.join(rel_inside);
+                #[cfg(unix)]
+                if entry_dst.is_file() {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut perms = fs::metadata(&entry_dst)?.permissions();
+                    perms.set_mode(0o755);
+                    fs::set_permissions(&entry_dst, perms)?;
+                }
+                collect_macho_binaries(&dst_dir, &mut sidecar_dsts);
+                sidecars_packed.push(sc_name.clone());
+            } else {
+                let sc_dir = macos_dir.join("sidecars");
+                fs::create_dir_all(&sc_dir)?;
+                let dst = sc_dir.join(sc_name);
+                fs::copy(&src, &dst)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut perms = fs::metadata(&dst)?.permissions();
+                    perms.set_mode(0o755);
+                    fs::set_permissions(&dst, perms)?;
+                }
+                sidecars_packed.push(sc_name.clone());
+                sidecar_dsts.push(dst);
+            }
+        }
+    }
+
     let sign_identity = opts.sign_identity.as_deref().unwrap_or("-");
     let mut signed = false;
     let mut sign_verified = false;
     let mut sign_note = String::new();
 
     if cfg!(target_os = "macos") {
+        for sc_dst in &sidecar_dsts {
+            let mut sc_sign = Command::new("codesign");
+            sc_sign.arg("--force");
+            if sign_identity != "-" {
+                sc_sign.args(["--options", "runtime", "--timestamp"]);
+            }
+            let _ = sc_sign.args(["--sign", sign_identity]).arg(sc_dst).output();
+        }
         let mut sign_cmd = Command::new("codesign");
         sign_cmd.args(["--force", "--deep"]);
         if sign_identity != "-" {
@@ -134,6 +214,7 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
         "pak_bytes": pak_bytes.len(),
         "pak_sha256": pak_sha256,
         "files_packed": file_count,
+        "sidecars_packed": sidecars_packed,
         "icon_embedded": icon_embedded,
         "signed": signed,
         "sign_identity": sign_identity,
@@ -143,6 +224,65 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
         "notarize_note": notarize_note,
         "warnings": warnings,
     }))
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".DS_Store" || name_str.starts_with("._") {
+            continue;
+        }
+        let sp = entry.path();
+        let dp = dst.join(&name);
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            copy_dir_recursive(&sp, &dp)?;
+        } else if ft.is_file() {
+            fs::copy(&sp, &dp)?;
+            #[cfg(unix)]
+            if let Ok(meta) = fs::metadata(&sp) {
+                let _ = fs::set_permissions(&dp, meta.permissions());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_macho_binaries(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_macho_binaries(&p, out);
+        } else if p.is_file() && is_macho_file(&p) {
+            out.push(p);
+        }
+    }
+}
+
+fn is_macho_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if f.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    matches!(
+        magic,
+        [0xFE, 0xED, 0xFA, 0xCE]
+            | [0xCE, 0xFA, 0xED, 0xFE]
+            | [0xFE, 0xED, 0xFA, 0xCF]
+            | [0xCF, 0xFA, 0xED, 0xFE]
+            | [0xCA, 0xFE, 0xBA, 0xBE]
+            | [0xBE, 0xBA, 0xFE, 0xCA]
+    )
 }
 
 fn build_macos_dmg(
@@ -358,6 +498,11 @@ fn render_info_plist(manifest: &AppManifest, exec_name: &str, has_icon: bool) ->
     } else {
         ""
     };
+    let ats_entry = if manifest.has_http_sidecar() {
+        "  <key>NSAppTransportSecurity</key>\n  <dict>\n    <key>NSAllowsLocalNetworking</key>\n    <true/>\n  </dict>\n"
+    } else {
+        ""
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -385,7 +530,7 @@ fn render_info_plist(manifest: &AppManifest, exec_name: &str, has_icon: bool) ->
   <true/>
   <key>LSMinimumSystemVersion</key>
   <string>13.3</string>
-</dict>
+{ats_entry}</dict>
 </plist>
 "#
     )

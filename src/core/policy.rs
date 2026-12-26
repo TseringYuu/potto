@@ -1,4 +1,4 @@
-use crate::core::manifest::{ClipboardPermission, PermissionsConfig};
+use crate::core::manifest::{ClipboardPermission, PermissionsConfig, PtyPermission};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
@@ -38,6 +38,7 @@ pub struct PermissionPolicy {
     dynamic_write_paths: HashSet<PathBuf>,
     dynamic_write_dirs: HashSet<PathBuf>,
     exec_allowlist: HashSet<String>,
+    pty_permission: PtyPermission,
     net_allowlist: Vec<String>,
     db_allowed: bool,
     clipboard: ClipboardPermission,
@@ -191,6 +192,7 @@ impl PermissionPolicy {
             dynamic_write_paths: HashSet::new(),
             dynamic_write_dirs: HashSet::new(),
             exec_allowlist,
+            pty_permission: cfg.pty.clone(),
             net_allowlist,
             db_allowed: cfg.db,
             clipboard: cfg.clipboard,
@@ -343,6 +345,108 @@ impl PermissionPolicy {
                 program
             )))
         }
+    }
+
+    pub fn check_pty(&self, program: Option<&str>) -> Result<(), PolicyError> {
+        match &self.pty_permission {
+            PtyPermission::Bool(false) => Err(PolicyError::Denied(
+                "pty permission is false; set `pty = true` or `pty = [...]` in [permissions]"
+                    .into(),
+            )),
+            PtyPermission::Bool(true) => match program {
+                None => Ok(()),
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty()
+                        || trimmed.contains('/')
+                        || trimmed.contains('\\')
+                        || trimmed.contains(' ')
+                    {
+                        return Err(PolicyError::Denied(format!(
+                            "pty program '{}' must be a bare name",
+                            raw
+                        )));
+                    }
+                    let lower = trimmed.to_ascii_lowercase();
+                    let is_shell = SHELL_DENYLIST.contains(&lower.as_str())
+                        || matches!(lower.as_str(), "powershell.exe" | "pwsh.exe")
+                        || std::env::var("SHELL")
+                            .ok()
+                            .and_then(|s| {
+                                Path::new(&s)
+                                    .file_name()
+                                    .map(|f| f.to_string_lossy().to_ascii_lowercase())
+                            })
+                            .is_some_and(|sh| sh == lower);
+                    if is_shell || self.exec_allowlist.contains(trimmed) {
+                        Ok(())
+                    } else {
+                        Err(PolicyError::Denied(format!(
+                            "pty program '{}' is not an OS shell or listed in [permissions].exec (or declare `pty = [\"{}\"]`)",
+                            raw, trimmed
+                        )))
+                    }
+                }
+            },
+            PtyPermission::Programs(list) => {
+                if list.is_empty() {
+                    return Err(PolicyError::Denied(
+                        "pty permission allowlist is empty".into(),
+                    ));
+                }
+                match program {
+                    None => Ok(()),
+                    Some(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty()
+                            || trimmed.contains('/')
+                            || trimmed.contains('\\')
+                            || trimmed.contains(' ')
+                        {
+                            return Err(PolicyError::Denied(format!(
+                                "pty program '{}' must be a bare name",
+                                raw
+                            )));
+                        }
+                        if list.iter().any(|allowed| allowed == trimmed) {
+                            Ok(())
+                        } else {
+                            Err(PolicyError::Denied(format!(
+                                "pty program '{}' is not listed in [permissions].pty",
+                                raw
+                            )))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn pty_default_program(&self) -> Option<String> {
+        match &self.pty_permission {
+            PtyPermission::Bool(false) => None,
+            PtyPermission::Programs(list) => list.first().cloned(),
+            PtyPermission::Bool(true) => {
+                #[cfg(target_os = "windows")]
+                {
+                    Some("powershell.exe".to_string())
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
+                    let base = Path::new(&shell)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "zsh".to_string());
+                    Some(base)
+                }
+            }
+        }
+    }
+
+    pub fn check_fs_watch(&self, raw_path: &Path) -> Result<PathBuf, PolicyError> {
+        self.check_fs_read(raw_path)
     }
 
     pub fn check_net_host(&self, host: &str) -> Result<(), PolicyError> {
@@ -684,6 +788,49 @@ mod tests {
         assert!(policy
             .check_fs_write(Path::new("./data/../secret.txt"))
             .is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn enforces_pty_permission_modes_and_fs_watch_sandbox() {
+        let root = tmp_workspace("pty-watch");
+
+        // Default: pty disabled
+        let default_pol =
+            PermissionPolicy::from_config(&root, &PermissionsConfig::default()).unwrap();
+        assert!(default_pol.check_pty(None).is_err());
+        assert!(default_pol.check_pty(Some("zsh")).is_err());
+        assert!(default_pol.pty_default_program().is_none());
+
+        // pty = true: OS shells & exec allowlist allowed, arbitrary non-shell binaries blocked
+        let true_cfg = PermissionsConfig {
+            pty: PtyPermission::Bool(true),
+            exec: vec!["git".into()],
+            fs_read: vec!["./data".into()],
+            ..Default::default()
+        };
+        let true_pol = PermissionPolicy::from_config(&root, &true_cfg).unwrap();
+        assert!(true_pol.check_pty(None).is_ok());
+        assert!(true_pol.check_pty(Some("zsh")).is_ok());
+        assert!(true_pol.check_pty(Some("git")).is_ok());
+        assert!(true_pol.check_pty(Some("rm")).is_err());
+        assert!(true_pol.check_pty(Some("/bin/zsh")).is_err());
+        assert!(true_pol.pty_default_program().is_some());
+
+        // fs.watch reuses fs_read sandbox
+        assert!(true_pol.check_fs_watch(Path::new("./data")).is_ok());
+        assert!(true_pol.check_fs_watch(Path::new("./out")).is_err());
+
+        // Explicit allowlist
+        let list_cfg = PermissionsConfig {
+            pty: PtyPermission::Programs(vec!["python3".into()]),
+            ..Default::default()
+        };
+        let list_pol = PermissionPolicy::from_config(&root, &list_cfg).unwrap();
+        assert!(list_pol.check_pty(Some("python3")).is_ok());
+        assert!(list_pol.check_pty(Some("zsh")).is_err());
+        assert_eq!(list_pol.pty_default_program().as_deref(), Some("python3"));
+
         let _ = fs::remove_dir_all(root);
     }
 }

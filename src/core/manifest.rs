@@ -47,6 +47,9 @@ pub struct AppManifest {
     pub deps: BTreeMap<String, String>,
     #[serde(default)]
     pub permissions: PermissionsConfig,
+    /// Bundled prebuilt sidecar binaries hosted by `potto-runtime` (zero compilation).
+    #[serde(default)]
+    pub sidecars: BTreeMap<String, SidecarConfig>,
     #[serde(default)]
     pub verify: VerifyManifestConfig,
     /// Optional external plugins declared under `[plugins]` (dev-cli only; 0 bytes in potto-runtime).
@@ -161,12 +164,153 @@ pub struct PermissionsConfig {
     pub db: bool,
     #[serde(default)]
     pub exec: Vec<String>,
+    /// Grants native pseudo-terminal (PTY) access (`false`, `true` for OS shell + exec allowlist,
+    /// or explicit bare program allowlist such as `["zsh", "bash"]`).
+    #[serde(default)]
+    pub pty: PtyPermission,
     #[serde(default)]
     pub net: Vec<String>,
     #[serde(default)]
     pub clipboard: ClipboardPermission,
     #[serde(default)]
     pub events: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum PtyPermission {
+    Bool(bool),
+    Programs(Vec<String>),
+}
+
+impl Default for PtyPermission {
+    fn default() -> Self {
+        Self::Bool(false)
+    }
+}
+
+impl PtyPermission {
+    #[cfg(feature = "dev-cli")]
+    pub fn is_enabled(&self) -> bool {
+        match self {
+            Self::Bool(b) => *b,
+            Self::Programs(list) => !list.is_empty(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SidecarProtocol {
+    #[default]
+    Jsonl,
+    Http,
+    Raw,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SidecarRestartPolicy {
+    #[default]
+    Never,
+    OnFailure,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SidecarConfig {
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Optional directory containing a multi-file sidecar runtime (e.g. Node/Python/LSP/vscode-reh-web);
+    /// all declared executable paths must reside inside this directory.
+    #[serde(default)]
+    pub bundle_dir: Option<String>,
+    #[serde(default)]
+    pub macos_arm64: Option<String>,
+    #[serde(default)]
+    pub macos_x64: Option<String>,
+    #[serde(default)]
+    pub macos: Option<String>,
+    #[serde(default)]
+    pub windows_x64: Option<String>,
+    #[serde(default)]
+    pub linux_x64: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub protocol: SidecarProtocol,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default)]
+    pub restart: SidecarRestartPolicy,
+    #[serde(default)]
+    pub health_path: Option<String>,
+    #[serde(default)]
+    pub ready_timeout_ms: Option<u64>,
+}
+
+impl SidecarConfig {
+    /// Resolves the relative sidecar binary path for a named target (`"macos-arm64"`,
+    /// `"macos-x64"`, `"windows-x64"`, `"linux-x64"`).
+    pub fn resolve_rel_path_for_target(&self, target: &str) -> Option<&str> {
+        fn pick(opt: &Option<String>) -> Option<&str> {
+            opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        }
+        match target {
+            "macos-arm64" => pick(&self.macos_arm64)
+                .or_else(|| pick(&self.macos))
+                .or_else(|| pick(&self.path)),
+            "macos-x64" => pick(&self.macos_x64)
+                .or_else(|| pick(&self.macos))
+                .or_else(|| pick(&self.path)),
+            "windows-x64" => pick(&self.windows_x64).or_else(|| pick(&self.path)),
+            "linux-x64" => pick(&self.linux_x64).or_else(|| pick(&self.path)),
+            _ => pick(&self.path),
+        }
+    }
+
+    pub fn resolve_rel_path_for_host(&self) -> Option<&str> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let target = "macos-arm64";
+        #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+        let target = "macos-x64";
+        #[cfg(target_os = "windows")]
+        let target = "windows-x64";
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        let target = "linux-x64";
+        self.resolve_rel_path_for_target(target)
+    }
+
+    pub fn all_declared_paths(&self) -> Vec<&str> {
+        [
+            &self.path,
+            &self.macos_arm64,
+            &self.macos_x64,
+            &self.macos,
+            &self.windows_x64,
+            &self.linux_x64,
+        ]
+        .into_iter()
+        .filter_map(|opt| opt.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .collect()
+    }
+
+    pub fn normalized_bundle_dir(&self) -> Option<String> {
+        self.bundle_dir
+            .as_deref()
+            .map(|s| {
+                s.trim()
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .trim_start_matches('/')
+                    .trim_end_matches('/')
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -270,6 +414,34 @@ impl AppManifest {
         })
     }
 
+    #[cfg(feature = "dev-cli")]
+    pub fn is_sidecar_path(&self, rel: &Path) -> bool {
+        if self.sidecars.is_empty() {
+            return false;
+        }
+        let norm = rel
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .to_string();
+        self.sidecars.values().any(|sc| {
+            if let Some(bdir) = sc.normalized_bundle_dir() {
+                if norm == bdir || norm.starts_with(&format!("{bdir}/")) {
+                    return true;
+                }
+            }
+            sc.all_declared_paths().into_iter().any(|p| {
+                let clean = p
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .trim_start_matches('/')
+                    .to_string();
+                norm == clean
+            })
+        })
+    }
+
     /// Validates all manifest fields without touching disk — runs in BOTH dev CLI
     /// and standalone `potto-runtime` to block tampered `app.pak` path traversal (`manifest.id`, `entry`, etc.).
     pub fn validate_fields(&self) -> Result<(), ManifestError> {
@@ -343,6 +515,82 @@ impl AppManifest {
                 )));
             }
         }
+        if let PtyPermission::Programs(ref progs) = self.permissions.pty {
+            for bin in progs {
+                if bin.trim().is_empty()
+                    || bin.contains('/')
+                    || bin.contains('\\')
+                    || bin.contains(' ')
+                {
+                    return Err(ManifestError::Validation(format!(
+                        "pty permission '{}' must be a bare program name without paths or arguments",
+                        bin
+                    )));
+                }
+            }
+        }
+        for (sc_name, sc) in &self.sidecars {
+            if sc_name.is_empty()
+                || sc_name.len() > 64
+                || !sc_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err(ManifestError::Validation(format!(
+                    "sidecar name '{sc_name}' must be 1..64 ASCII letters, digits, '-' or '_'"
+                )));
+            }
+            let declared = sc.all_declared_paths();
+            if declared.is_empty() {
+                return Err(ManifestError::Validation(format!(
+                    "sidecar '{sc_name}' must declare at least one binary path (path, macos_arm64, macos_x64, macos, windows_x64, or linux_x64)"
+                )));
+            }
+            if let Some(ref bdir) = sc.bundle_dir {
+                let bp = Path::new(bdir);
+                if bdir.trim().is_empty()
+                    || bp.is_absolute()
+                    || bp
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(ManifestError::Validation(format!(
+                        "sidecar '{sc_name}' bundle_dir '{bdir}' must be a safe relative path inside the app directory"
+                    )));
+                }
+            }
+            let bdir_norm = sc.normalized_bundle_dir();
+            for rel in declared {
+                let p = Path::new(rel);
+                if p.is_absolute()
+                    || p.components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(ManifestError::Validation(format!(
+                        "sidecar '{sc_name}' path '{rel}' must be a safe relative path inside the app directory"
+                    )));
+                }
+                if let Some(ref bdir) = bdir_norm {
+                    let norm_rel = rel
+                        .replace('\\', "/")
+                        .trim_start_matches("./")
+                        .trim_start_matches('/')
+                        .to_string();
+                    if !norm_rel.starts_with(&format!("{bdir}/")) {
+                        return Err(ManifestError::Validation(format!(
+                            "sidecar '{sc_name}' binary path '{rel}' must reside inside bundle_dir '{bdir}'"
+                        )));
+                    }
+                }
+            }
+            if let Some(ref hp) = sc.health_path {
+                if !hp.starts_with('/') {
+                    return Err(ManifestError::Validation(format!(
+                        "sidecar '{sc_name}' health_path '{hp}' must start with '/'"
+                    )));
+                }
+            }
+        }
         for host in &self.permissions.net {
             if host.trim().is_empty() || host.contains("://") || host.contains('/') {
                 return Err(ManifestError::Validation(format!(
@@ -378,6 +626,12 @@ impl AppManifest {
             }
         }
         Ok(())
+    }
+
+    pub fn has_http_sidecar(&self) -> bool {
+        self.sidecars
+            .values()
+            .any(|s| s.protocol == SidecarProtocol::Http)
     }
 
     pub fn window_background_rgba(&self) -> Option<(u8, u8, u8, u8)> {
@@ -524,6 +778,102 @@ mod standalone_manifest_tests {
         )
         .unwrap();
         assert!(bad_bg.validate_fields().is_err());
+
+        // PTY permission variants & validation
+        let pty_bool: AppManifest =
+            toml::from_str("id = \"dev.potto.ok\"\nname = \"Ok\"\n[permissions]\npty = true\n")
+                .unwrap();
+        assert!(pty_bool.validate_fields().is_ok());
+        assert_eq!(pty_bool.permissions.pty, PtyPermission::Bool(true));
+
+        let pty_list: AppManifest = toml::from_str(
+            "id = \"dev.potto.ok\"\nname = \"Ok\"\n[permissions]\npty = [\"zsh\", \"bash\"]\n",
+        )
+        .unwrap();
+        assert!(pty_list.validate_fields().is_ok());
+
+        let pty_bad: AppManifest = toml::from_str(
+            "id = \"dev.potto.ok\"\nname = \"Ok\"\n[permissions]\npty = [\"/bin/sh\"]\n",
+        )
+        .unwrap();
+        assert!(pty_bad.validate_fields().is_err());
+
+        // Sidecar manifest schema & path traversal validation
+        let sc_ok: AppManifest = toml::from_str(
+            r#"
+id = "dev.potto.ok"
+name = "Ok"
+[sidecars.backend]
+macos_arm64 = "sidecars/backend-arm64"
+windows_x64 = "sidecars/backend.exe"
+protocol = "http"
+restart = "on-failure"
+health_path = "/health"
+auto_start = true
+"#,
+        )
+        .unwrap();
+        assert!(sc_ok.validate_fields().is_ok());
+        let sc = &sc_ok.sidecars["backend"];
+        assert_eq!(sc.protocol, SidecarProtocol::Http);
+        assert_eq!(sc.restart, SidecarRestartPolicy::OnFailure);
+        assert_eq!(
+            sc.resolve_rel_path_for_target("macos-arm64"),
+            Some("sidecars/backend-arm64")
+        );
+        assert_eq!(
+            sc.resolve_rel_path_for_target("windows-x64"),
+            Some("sidecars/backend.exe")
+        );
+
+        let sc_escape: AppManifest = toml::from_str(
+            r#"
+id = "dev.potto.ok"
+name = "Ok"
+[sidecars.bad]
+path = "../evil"
+"#,
+        )
+        .unwrap();
+        assert!(sc_escape.validate_fields().is_err());
+
+        let sc_bad_name: AppManifest = toml::from_str(
+            r#"
+id = "dev.potto.ok"
+name = "Ok"
+[sidecars."../evil"]
+path = "sidecars/bin"
+"#,
+        )
+        .unwrap();
+        assert!(sc_bad_name.validate_fields().is_err());
+
+        // bundle_dir validation
+        let sc_dir_ok: AppManifest = toml::from_str(
+            r#"
+id = "dev.potto.ok"
+name = "Ok"
+[sidecars.reh]
+bundle_dir = "sidecars/reh-runtime"
+macos_arm64 = "sidecars/reh-runtime/bin/server"
+protocol = "http"
+"#,
+        )
+        .unwrap();
+        assert!(sc_dir_ok.validate_fields().is_ok());
+        assert!(sc_dir_ok.has_http_sidecar());
+
+        let sc_dir_outside: AppManifest = toml::from_str(
+            r#"
+id = "dev.potto.ok"
+name = "Ok"
+[sidecars.reh]
+bundle_dir = "sidecars/reh-runtime"
+macos_arm64 = "sidecars/other/server"
+"#,
+        )
+        .unwrap();
+        assert!(sc_dir_outside.validate_fields().is_err());
     }
 }
 

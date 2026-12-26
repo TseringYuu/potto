@@ -33,6 +33,25 @@ export interface PottoFsExists {
   path: string;
 }
 
+export interface PottoFsWatchOptions {
+  recursive?: boolean;
+  debounceMs?: number;
+  ignore?: string[];
+}
+
+export interface PottoFsWatchEventItem {
+  kind: "create" | "modify" | "remove" | "rename";
+  path: string;
+  relPath: string;
+  isDir: boolean;
+}
+
+export interface PottoFsWatchBatch {
+  id: string;
+  root: string;
+  events: PottoFsWatchEventItem[];
+}
+
 export interface PottoFsApi {
   readText(path: string): Promise<string>;
   readBytes(path: string): Promise<{ base64: string; bytes: number }>;
@@ -49,6 +68,9 @@ export interface PottoFsApi {
   trash(path: string): Promise<{ ok: true; trashed: boolean; path: string }>;
   remove(path: string): Promise<{ ok: true }>;
   url(path: string): Promise<string>;
+  watch(path: string, opts?: PottoFsWatchOptions): Promise<{ id: string; path: string; recursive: boolean }>;
+  unwatch(id: string): Promise<{ ok: true; removed: boolean }>;
+  onWatch(cb: (batch: PottoFsWatchBatch) => void): () => void;
 }
 
 export interface PottoExecRunOptions {
@@ -102,6 +124,95 @@ export interface PottoExecApi {
   kill(id: string): Promise<{ ok: true; killed: boolean }>;
   onOutput(cb: (evt: PottoExecOutputEvent) => void): () => void;
   onExit(cb: (evt: PottoExecExitEvent) => void): () => void;
+}
+
+export interface PottoPtySpawnOptions {
+  program?: string;
+  args?: string[];
+  cwd?: string;
+  cols?: number;
+  rows?: number;
+  env?: Record<string, string>;
+}
+
+export interface PottoPtySession {
+  id: string;
+  pid: number | null;
+  program: string;
+  binaryPath?: string;
+  cols: number;
+  rows: number;
+  cwd?: string;
+}
+
+export interface PottoPtyDataEvent {
+  id: string;
+  type: "data";
+  data: string;
+}
+
+export interface PottoPtyExitEvent {
+  id: string;
+  type: "exit";
+  code: number | null;
+}
+
+export interface PottoPtyApi {
+  spawn(opts?: PottoPtySpawnOptions): Promise<PottoPtySession>;
+  write(id: string, data: string): Promise<{ ok: true; bytes: number }>;
+  resize(id: string, cols: number, rows: number): Promise<{ ok: true; cols: number; rows: number }>;
+  kill(id: string): Promise<{ ok: true; killed: boolean }>;
+  list(): Promise<PottoPtySession[]>;
+  onData(cb: (evt: PottoPtyDataEvent) => void): () => void;
+  onExit(cb: (evt: PottoPtyExitEvent) => void): () => void;
+}
+
+export interface PottoSidecarStartOptions {
+  args?: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+}
+
+export interface PottoSidecarInfo {
+  name: string;
+  running?: boolean;
+  pid: number | null;
+  protocol: "jsonl" | "http" | "raw";
+  port: number | null;
+  url: string | null;
+  token?: string | null;
+  alreadyRunning?: boolean;
+  restarts?: number;
+  binaryPath?: string;
+}
+
+export interface PottoSidecarFetchOptions {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: unknown;
+  timeoutMs?: number;
+}
+
+export interface PottoSidecarFetchResponse<T = unknown> {
+  status: number;
+  ok: boolean;
+  headers: Record<string, string>;
+  text: string;
+  json: T;
+}
+
+export interface PottoSidecarApi {
+  start(name: string, opts?: PottoSidecarStartOptions): Promise<PottoSidecarInfo>;
+  stop(name: string): Promise<{ ok: true; stopped: boolean; name: string }>;
+  status(name: string): Promise<PottoSidecarInfo>;
+  list(): Promise<PottoSidecarInfo[]>;
+  call<T = unknown>(name: string, method: string, params?: unknown, opts?: { timeoutMs?: number }): Promise<T>;
+  send(name: string, data: unknown): Promise<{ ok: true; bytes: number }>;
+  fetch<T = unknown>(name: string, path?: string, opts?: PottoSidecarFetchOptions): Promise<PottoSidecarFetchResponse<T>>;
+  onMessage(cb: (evt: { name: string; type: "message"; stream: "stdout"; data: unknown }) => void): () => void;
+  onStderr(cb: (evt: { name: string; type: "stderr"; stream: "stderr"; data: string }) => void): () => void;
+  onExit(cb: (evt: { name: string; type: "exit"; code: number | null; restarting: boolean }) => void): () => void;
+  onError(cb: (evt: { name: string; type: "error"; code: string; message: string }) => void): () => void;
 }
 
 export interface PottoDbApi {
@@ -302,6 +413,8 @@ export interface PottoSys {
   readonly fs: PottoFsApi;
   readonly db: PottoDbApi;
   readonly exec: PottoExecApi;
+  readonly pty: PottoPtyApi;
+  readonly sidecar: PottoSidecarApi;
   readonly dialog: PottoDialogApi;
   readonly clipboard: PottoClipboardApi;
   readonly net: PottoNetApi;
@@ -320,6 +433,8 @@ declare module "potto:sys" {
   export const fs: PottoFsApi;
   export const db: PottoDbApi;
   export const exec: PottoExecApi;
+  export const pty: PottoPtyApi;
+  export const sidecar: PottoSidecarApi;
   export const dialog: PottoDialogApi;
   export const clipboard: PottoClipboardApi;
   export const net: PottoNetApi;

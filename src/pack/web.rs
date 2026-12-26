@@ -130,6 +130,16 @@ pub fn pack_web(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) -> R
             "app.toml declares [permissions].exec (unavailable in browser web builds)".into(),
         );
     }
+    if manifest.permissions.pty.is_enabled() {
+        warnings.push(
+            "app.toml declares [permissions].pty (native PTY is desktop-only; check potto.env === 'web')".into(),
+        );
+    }
+    if !manifest.sidecars.is_empty() {
+        warnings.push(
+            "app.toml declares [sidecars.*] (bundled native sidecars are desktop-only; check potto.env === 'web')".into(),
+        );
+    }
     if manifest.permissions.db {
         warnings.push("app.toml declares [permissions].db (SQLite is desktop-only; check potto.env === 'web' for browser fallback)".into());
     }

@@ -356,7 +356,7 @@ fn check_exec_and_cwd(
     }
 }
 
-fn parse_args(params: &Value) -> Vec<String> {
+pub(crate) fn parse_args(params: &Value) -> Vec<String> {
     params
         .get("args")
         .and_then(Value::as_array)
@@ -372,7 +372,7 @@ fn parse_args(params: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn configure_no_window(_cmd: &mut Command) {
+pub(crate) fn configure_no_window(_cmd: &mut Command) {
     #[cfg(target_os = "windows")]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -380,7 +380,7 @@ fn configure_no_window(_cmd: &mut Command) {
     }
 }
 
-fn apply_extra_env(cmd: &mut Command, params: &Value) {
+pub(crate) fn apply_extra_env(cmd: &mut Command, params: &Value) {
     if let Some(map) = params.get("env").and_then(Value::as_object) {
         for (k, v) in map {
             if let Some(val) = v.as_str() {
@@ -456,7 +456,7 @@ fn extra_bin_dirs() -> Vec<PathBuf> {
     dirs_list
 }
 
-fn resolve_bare_program(program: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_bare_program(program: &str) -> Option<PathBuf> {
     for dir in extra_bin_dirs() {
         #[cfg(target_os = "windows")]
         {
@@ -487,7 +487,7 @@ fn resolve_bare_program(program: &str) -> Option<PathBuf> {
     None
 }
 
-fn build_enriched_path(priority_dir: Option<&Path>) -> std::ffi::OsString {
+pub(crate) fn build_enriched_path(priority_dir: Option<&Path>) -> std::ffi::OsString {
     let mut seen = std::collections::HashSet::new();
     let mut all = Vec::new();
     if let Some(p) = priority_dir {

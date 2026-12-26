@@ -146,6 +146,37 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
             // `$DATA` hydration in useEffect) to settle so initial inspect & contracts never race.
             wait_for_bootstrap_ipc_quiescence(&app_dir);
 
+            // Optional selector readiness gate (`[verify] wait_for`) for async SPAs or top-level
+            // HTTP sidecar redirects (e.g. `window.location.replace(sidecarUrl)`) so the initial
+            // DOM audit waits until the target app shell is mounted instead of sampling mid-boot.
+            if let Some(ref wait_sel) = spec_file.verify.wait_for {
+                let max_ms = spec_file
+                    .verify
+                    .wait_for_ms
+                    .or(spec_file.verify.ensure_timeout_ms)
+                    .unwrap_or(10_000)
+                    .min(30_000);
+                let deadline = Instant::now() + std::time::Duration::from_millis(max_ms);
+                let sel_js = serde_json::to_string(wait_sel).unwrap_or_else(|_| "\"body\"".into());
+                let js = format!(
+                    "return Boolean(document.querySelector({sel_js}) || (window.__pottoInspect && window.__pottoInspect.resolveTarget({sel_js})));"
+                );
+                while Instant::now() < deadline {
+                    if let Ok((rep, _)) = client::ensure_session_and_send(
+                        &app_dir,
+                        true,
+                        SessionCommand::Act {
+                            action: json!({ "op": "eval_js", "code": js }),
+                        },
+                    ) {
+                        if rep.ok && rep.data.get("value").and_then(Value::as_bool) == Some(true) {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+            }
+
             // Optional settle delay (`--wait-ms` or `[verify] wait_ms`) so async bootstrap /
             // splash fades / debounced canvas layouts settle before the first inspect & screenshot.
             let settle_ms = opts

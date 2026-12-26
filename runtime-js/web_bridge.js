@@ -246,6 +246,9 @@
         if (pickedFiles.has(path)) return URL.createObjectURL(pickedFiles.get(path));
         return String(path);
       },
+      watch: async () => { throw webErr("UNSUPPORTED_IN_WEB", "potto:sys fs.watch is only available on desktop (macOS/Windows)."); },
+      unwatch: async () => ({ ok: true, removed: false }),
+      onWatch: () => () => {},
     }),
     app: Object.freeze({
       paths: async () => ({
@@ -497,6 +500,28 @@
       kill: async () => ({ ok: true, killed: false }),
       onOutput: () => () => {},
       onExit: () => () => {},
+    }),
+    pty: Object.freeze({
+      spawn: async () => { throw webErr("UNSUPPORTED_IN_WEB", "potto:sys pty is only available on desktop (macOS/Windows)."); },
+      write: async () => { throw webErr("UNSUPPORTED_IN_WEB", "potto:sys pty is only available on desktop (macOS/Windows)."); },
+      resize: async () => { throw webErr("UNSUPPORTED_IN_WEB", "potto:sys pty is only available on desktop (macOS/Windows)."); },
+      kill: async () => ({ ok: true, killed: false }),
+      list: async () => [],
+      onData: () => () => {},
+      onExit: () => () => {},
+    }),
+    sidecar: Object.freeze({
+      start: async () => { throw webErr("UNSUPPORTED_IN_WEB", "potto:sys sidecar is only available on desktop (macOS/Windows)."); },
+      stop: async () => ({ ok: true, stopped: false, name: "" }),
+      status: async (name = "") => ({ name, running: false, pid: null, protocol: "jsonl", port: null, url: null, restarts: 0 }),
+      list: async () => [],
+      call: async () => { throw webErr("UNSUPPORTED_IN_WEB", "potto:sys sidecar.call is only available on desktop (macOS/Windows)."); },
+      send: async () => { throw webErr("UNSUPPORTED_IN_WEB", "potto:sys sidecar.send is only available on desktop (macOS/Windows)."); },
+      fetch: async () => { throw webErr("UNSUPPORTED_IN_WEB", "potto:sys sidecar.fetch is only available on desktop (macOS/Windows)."); },
+      onMessage: () => () => {},
+      onStderr: () => () => {},
+      onExit: () => () => {},
+      onError: () => () => {},
     }),
   });
 

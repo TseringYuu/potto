@@ -7,6 +7,7 @@ const POTTO_SYS_URL: &str = "/__potto__/sys.js";
 /// Injects only minimal head hooks (`CSP`, optional `<base>` for nested HTML entries,
 /// `"potto:sys"` + locked `[deps]` importmap, `/__potto__/bridge.js`) without adding any
 /// CSS rules or DOM nodes to the user's page body.
+#[cfg(any(feature = "dev-cli", test))]
 pub fn inject_runtime_head(
     raw_html: &str,
     app_origin: &str,
@@ -15,11 +16,22 @@ pub fn inject_runtime_head(
     inject_runtime_head_with_entry(raw_html, app_origin, extra_imports, None)
 }
 
+#[cfg(any(feature = "dev-cli", test))]
 pub fn inject_runtime_head_with_entry(
     raw_html: &str,
     app_origin: &str,
     extra_imports: &BTreeMap<String, String>,
     entry_rel: Option<&str>,
+) -> String {
+    inject_runtime_head_with_options(raw_html, app_origin, extra_imports, entry_rel, false)
+}
+
+pub fn inject_runtime_head_with_options(
+    raw_html: &str,
+    app_origin: &str,
+    extra_imports: &BTreeMap<String, String>,
+    entry_rel: Option<&str>,
+    allow_loopback_sidecar: bool,
 ) -> String {
     let origin = app_origin.trim_end_matches('/');
     let mut resolved_imports = BTreeMap::new();
@@ -36,7 +48,11 @@ pub fn inject_runtime_head_with_entry(
         resolved_imports.insert(spec.clone(), full);
     }
 
-    let csp = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src 'self' blob: data:; style-src 'self' 'unsafe-inline' data: blob:; img-src 'self' data: blob:; font-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' data: blob:;\">";
+    let csp = if allow_loopback_sidecar {
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src 'self' blob: data:; style-src 'self' 'unsafe-inline' data: blob:; img-src 'self' data: blob: http://127.0.0.1:*; font-src 'self' data: blob: http://127.0.0.1:*; media-src 'self' data: blob: http://127.0.0.1:*; frame-src 'self' data: blob: http://127.0.0.1:*; connect-src 'self' data: blob: http://127.0.0.1:* ws://127.0.0.1:*;\">"
+    } else {
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src 'self' blob: data:; style-src 'self' 'unsafe-inline' data: blob:; img-src 'self' data: blob:; font-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' data: blob:;\">"
+    };
     let bridge = "<script src=\"/__potto__/bridge.js\"></script>";
 
     let html_no_old_csp = strip_existing_csp_metas(raw_html);
@@ -93,11 +109,22 @@ pub fn inject_runtime_head_with_entry(
 }
 
 /// Generates a minimal, unstyled HTML5 shell when `app.toml` points directly to a JS/TS/JSX/TSX entry.
+#[cfg(any(feature = "dev-cli", test))]
 pub fn synthesize_js_entry_html(
     title: &str,
     entry_rel_path: &str,
     app_origin: &str,
     extra_imports: &BTreeMap<String, String>,
+) -> String {
+    synthesize_js_entry_html_with_options(title, entry_rel_path, app_origin, extra_imports, false)
+}
+
+pub fn synthesize_js_entry_html_with_options(
+    title: &str,
+    entry_rel_path: &str,
+    app_origin: &str,
+    extra_imports: &BTreeMap<String, String>,
+    allow_loopback_sidecar: bool,
 ) -> String {
     let escaped_title = escape_html(title);
     let clean_entry = entry_rel_path
@@ -106,7 +133,13 @@ pub fn synthesize_js_entry_html(
     let raw = format!(
         "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>{escaped_title}</title>\n</head>\n<body>\n<div id=\"root\"></div>\n<script type=\"module\" src=\"/{clean_entry}\"></script>\n</body>\n</html>"
     );
-    inject_runtime_head(&raw, app_origin, extra_imports)
+    inject_runtime_head_with_options(
+        &raw,
+        app_origin,
+        extra_imports,
+        None,
+        allow_loopback_sidecar,
+    )
 }
 
 /// Removes any preexisting `<meta http-equiv="Content-Security-Policy" ...>` tags so browsers
@@ -309,5 +342,19 @@ mod tests {
             out.contains("style-src 'self' 'unsafe-inline' data: blob:"),
             "got: {out}"
         );
+        assert!(
+            !out.contains("ws://127.0.0.1:*"),
+            "loopback WS should stay closed unless HTTP sidecar is declared: {out}"
+        );
+
+        let with_sc = inject_runtime_head_with_options(
+            raw,
+            "potto://dev.test.app",
+            &BTreeMap::new(),
+            None,
+            true,
+        );
+        assert!(with_sc.contains("http://127.0.0.1:* ws://127.0.0.1:*"));
+        assert!(with_sc.contains("frame-src 'self' data: blob: http://127.0.0.1:*"));
     }
 }

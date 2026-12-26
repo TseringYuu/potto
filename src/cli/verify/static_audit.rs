@@ -437,6 +437,32 @@ impl<'s> StaticAstVisitor<'s> {
         let p = &self.manifest.permissions;
         // Static literal validation against PermissionPolicy for exec binaries & net hosts
         if let (Some(pol), Some(lit)) = (self.policy, first_str_arg) {
+            if ns == "sidecar"
+                && matches!(
+                    method,
+                    "start" | "stop" | "call" | "send" | "fetch" | "status"
+                )
+                && !self.manifest.sidecars.contains_key(lit)
+            {
+                let (line, col) = line_col(self.source, offset);
+                self.findings.push(Finding {
+                    rule: "permissions.undeclared_api".into(),
+                    severity: self.severity,
+                    layer: "static".into(),
+                    file: Some(self.rel_file.to_string()),
+                    line: Some(line),
+                    col: Some(col),
+                    selector: Some(format!("potto.sidecar.{method}({lit})")),
+                    viewport: None,
+                    message: format!(
+                        "Calls `potto.sidecar.{method}('{lit}')` but `[sidecars.{lit}]` is not declared in app.toml"
+                    ),
+                    hint: Some(format!(
+                        "Declare `[sidecars.{lit}]` with its platform binary paths in app.toml."
+                    )),
+                });
+                return;
+            }
             if ns == "exec" && matches!(method, "run" | "which" | "spawn") {
                 if let Err(err) = pol.check_exec(lit) {
                     let (line, col) = line_col(self.source, offset);
@@ -486,10 +512,18 @@ impl<'s> StaticAstVisitor<'s> {
             }
         }
         let missing: Option<(&str, &str)> = match (ns, method) {
-            ("fs", "readText" | "readBytes" | "list" | "glob" | "stat" | "exists" | "url")
+            ("fs", "readText" | "readBytes" | "list" | "glob" | "stat" | "exists" | "url" | "watch")
                 if p.fs_read.is_empty() && !p.app_data =>
             {
                 Some(("fs_read", "Add allowed read paths (e.g. `fs_read = [\"./data\"]` or `app_data = true`) to [permissions] in app.toml."))
+            }
+            ("pty", "spawn" | "write" | "resize" | "kill" | "list") if !p.pty.is_enabled() => {
+                Some(("pty", "Enable `pty = true` (or `pty = [\"zsh\"]`) under [permissions] in app.toml."))
+            }
+            ("sidecar", "start" | "stop" | "call" | "send" | "fetch" | "status")
+                if self.manifest.sidecars.is_empty() =>
+            {
+                Some(("sidecars", "Declare sidecar binaries under `[sidecars.<name>]` in app.toml."))
             }
             ("fs", "writeText" | "writeBytes" | "mkdir" | "rename" | "trash" | "remove")
                 if p.fs_write.is_empty() && !p.app_data =>
@@ -692,7 +726,7 @@ fn collect_user_scripts(
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if let Ok(rel) = path.strip_prefix(root) {
-            if manifest.is_raw_path(rel) {
+            if manifest.is_raw_path(rel) || manifest.is_sidecar_path(rel) {
                 continue;
             }
         }

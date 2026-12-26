@@ -244,6 +244,20 @@ pub fn collect_reachable_files_with_warnings(
         }
     }
 
+    // Never embed declared sidecar binaries or bundle_dir trees into app.pak; packagers bundle
+    // and sign them alongside the host executable (`Contents/MacOS/sidecars/` / `Contents/Resources/sidecars/`
+    // on macOS, `sidecars/` on Windows).
+    for sc in manifest.sidecars.values() {
+        for raw_rel in sc.all_declared_paths() {
+            let norm = normalize_rel_str(raw_rel);
+            visited.remove(&norm);
+        }
+        if let Some(bdir) = sc.normalized_bundle_dir() {
+            let prefix = format!("{bdir}/");
+            visited.retain(|f| f != &bdir && !f.starts_with(&prefix));
+        }
+    }
+
     Ok(ReachabilityReport {
         files: visited.into_iter().collect(),
         warnings,

@@ -203,6 +203,8 @@ profile = "standard"              # "migrated" | "standard" | "strict"
 viewports = ["1280x800"]          # optional; defaults to app.toml [window] size
 mask_selectors = [".live-clock"]  # DPR-agnostic dynamic region masks for --baseline diff
 # ignore_rects = ["0,0,120,32"]   # optional fixed pixel masks
+# wait_for = ".app-ready"         # optional selector to poll before initial DOM audit (e.g. HTTP sidecar redirect)
+# wait_for_ms = 15000             # optional max wait for wait_for (default 10000ms, max 30000ms)
 # ensure_timeout_ms = 500         # optional async settle timeout for ensures/assert
 # max_dom_nodes = 3000            # optional hard DOM node budget
 # max_load_ms = 1500              # optional initial load-time budget
@@ -284,9 +286,21 @@ fs_read = ["$DATA", "$DROPPED", "$DIALOG"]
 fs_write = ["$DATA", "$DIALOG"]
 db = true                         # SQLite WAL database stored in $DATA/state.db
 exec = []                         # bare binary names only; shell interpreters are unconditionally blocked
+pty = false                       # false | true (OS login shell + exec allowlist) | ["zsh", "bash"]
 net = []                          # exact hostnames or "*.example.com"
 clipboard = "write"               # "none" | "read" | "write" | "readwrite"
 events = true                     # bidirectional GUI <-> Agent event bus
+
+# Optional bundled prebuilt sidecar binaries or multi-file runtime dirs (zero compilation; desktop-only)
+# [sidecars.backend]
+# bundle_dir = "sidecars/backend-runtime"         # optional: bundle entire runtime dir (Node/Python/LSP/vscode-reh-web)
+# macos_arm64 = "sidecars/backend-runtime/bin/srv" # or single binary e.g. "sidecars/backend-macos-arm64"
+# macos_x64 = "sidecars/backend-macos-x64"
+# windows_x64 = "sidecars/backend-windows-x64.exe"
+# protocol = "jsonl"              # "jsonl" (default RPC) | "http" (auto loopback port + WS/HTTP CSP) | "raw"
+# auto_start = false              # optional: spawn on host boot
+# restart = "on-failure"          # "never" (default) | "on-failure" (backoff up to 5x)
+# health_path = "/health"         # optional for protocol = "http"
 
 [verify]
 profile = "standard"              # optional: "migrated" | "standard" | "strict"
@@ -326,7 +340,7 @@ Import from `"potto:sys"` in JS/TS/TSX. All methods return Promises.
 
 ```ts
 import {
-  env, app, fs, db, exec, dialog, clipboard, net, win, menu, tray, shortcut, notify, drop, events,
+  env, app, fs, db, exec, pty, sidecar, dialog, clipboard, net, win, menu, tray, shortcut, notify, drop, events,
 } from "potto:sys";
 // env === "desktop" (macOS / Windows) | "web" (static browser export)
 ```
@@ -335,11 +349,21 @@ import {
 | :--- | :--- | :--- |
 | `env` | `"desktop"` | `"web"` |
 | `app` | `paths()` (`{ appData, home }`), `checkUpdate(manifestUrl)` (SemVer check against allowlisted JSON `{ version, notes?, url? }`) | `paths()` returns virtual paths; `checkUpdate` uses `fetch` |
-| `fs` | `readText(p)`, `readBytes(p)`, `writeText(p, s)`, `writeBytes(p, b64)`, `list(p?)` (incl. `mtime_ms`), `glob(pat)`, `stat(p)` (incl. `mtime_ms`), `exists(p)`, `dataDir()` (`$DATA`), `homeDir()`, `rename(a, b)`, `mkdir(p)`, `trash(p)` (OS Trash), `remove(p)`, `url(p)` | `localStorage` virtual FS (`$DATA/...`) + picked/dropped `File` handles |
+| `fs` | `readText(p)`, `readBytes(p)`, `writeText(p, s)`, `writeBytes(p, b64)`, `list(p?)` (incl. `mtime_ms`), `glob(pat)`, `stat(p)` (incl. `mtime_ms`), `exists(p)`, `dataDir()` (`$DATA`), `homeDir()`, `rename(a, b)`, `mkdir(p)`, `trash(p)` (OS Trash), `remove(p)`, `url(p)`, **`watch(p, { recursive?, debounceMs?, ignore? })`**, **`unwatch(id)`**, **`onWatch(cb)`** (native FSEvents / `ReadDirectoryChangesW`, reuses `fs_read` sandbox) | `localStorage` virtual FS (`$DATA/...`) + picked/dropped `File` handles (`watch` rejects `UNSUPPORTED_IN_WEB`) |
 | `db` | `exec(sql, params?)`, `query(sql, params?)`, `queryOne(sql, params?)`, `queryExternal(path, sql, params?)` (persistent SQLite WAL connection) | Rejects with `UNSUPPORTED_IN_WEB` (guard with `env === "desktop"`) |
 | `dialog` | `openFile({ multiple?, filters?, title? })` (`{ path, paths }`), `openDir(opts?)`, `saveFile(opts?)` (grants `$DIALOG`; testable via `act mock-dialog`) | `<input type="file">` (incl. `multiple`) / Blob download |
 | `clipboard` | `readText()`, `writeText(text)` | `navigator.clipboard` |
 | `exec` | `run(prog, args?, opts?)`, `which(prog)`, `spawn(prog, args?, opts?)`, `write(id, data)`, `closeStdin(id)`, `kill(id)`, `onOutput(cb)`, `onExit(cb)` (allowlisted bare names only, shells blocked, enriched GUI PATH, reaped on exit) | Rejects with `UNSUPPORTED_IN_WEB` |
+| `pty` | `spawn({ program?, args?, cwd?, cols?, rows?, env? })`, `write(id, data)`, `resize(id, cols, rows)`, `kill(id)`, `list()`, `onData(cb)`, `onExit(cb)` (native POSIX PTY / Windows ConPTY, UTF-8 carry decoder, gated by `[permissions].pty`, reaped on exit) | Rejects with `UNSUPPORTED_IN_WEB` |
+| `sidecar` | `start(name, opts?)`, `stop(name)`, `status(name)`, `list()`, `call(name, method, params?, opts?)` (`jsonl` RPC), `send(name, data)` (`raw`), `fetch(name, path?, opts?)` (`http` loopback with auto-port & `X-Potto-Sidecar-Token`; HTTP sidecars auto-enable `http://127.0.0.1:*` + `ws://127.0.0.1:*` CSP and `win.open({ url: sc.url })`), `onMessage(cb)`, `onStderr(cb)`, `onExit(cb)`, `onError(cb)` (supports single binary or `bundle_dir`; bundled/signed in macOS `.app` & Windows `sidecars/` + `.zip`/NSIS) | Rejects with `UNSUPPORTED_IN_WEB` |
+
+### Autonomous Backend Routing for AI Agents (Zero Plumbing Burden on Users)
+
+Developers only describe the app or features they want — **do NOT ask them about CSP, sidecar protocols, `bundle_dir`, or PTY/watcher wiring**. Pick the right primitive autonomously:
+- **Standard desktop/web features** (UI, files, SQLite, HTTP/SSE, CLI tools, tray/menu/shortcuts, multi-window): use `potto:sys` directly (`fs`, `db`, `net`, `exec`, `win`, `menu`, `tray`, `shortcut`, `notify`).
+- **Interactive terminal**: enable `[permissions].pty = true` and wire `potto:sys` `pty` (`spawn`/`write`/`resize`/`kill`/`onData`).
+- **Real-time file / workspace sync**: use `potto:sys` `fs.watch` / `onWatch`.
+- **Full-fidelity heavy backend / extension host / LSP / local AI runtime** (e.g. migrating VS Code with `vscode-reh-web`, custom Rust/Go/Python server, Node `.vsix` host): **preserve real upstream code** instead of silently faking a toy clone — build/bundle the upstream runtime under `[sidecars.<name>]` (single binary or `bundle_dir`, `protocol = "jsonl"` for RPC or `"http"` for HTTP/WebSocket). `potto` handles loopback ports, tokens (`POTTO_SIDECAR_TOKEN`), HTTP/WS CSP, macOS `NSAllowsLocalNetworking`, crash restarts, macOS recursive codesigning, Windows `.zip`/NSIS packaging, and shutdown cleanup automatically. For full-screen HTTP sidecars that authenticate via `SameSite=Lax` cookies (e.g. VS Code Server), navigate top-level via `window.location.replace(info.url + '?tkn=' + encodeURIComponent(info.token))` instead of a cross-origin `<iframe>` (`potto` auto-injects `window.potto` and `potto verify` on loopback top-level pages; set `[verify] wait_for = ".your-app-root"` in `potto.verify.toml` so initial DOM auditing waits until the redirected app mounts).
 | `net` | `fetch(url, opts?)` (allowlisted hosts, SSRF redirect check, 8 MB cap), `fetchStream(url, opts?)` (true chunked SSE `AsyncIterable<string>` handle with `.abort()`/`.onChunk`/`.onDone`/`.onError`, zero CORS) | `window.fetch` / `ReadableStream` SSE |
 | `win` | `label`, `open({ label, title?, url?, width?, height?, resizable?, titlebar? })`, `list()`, `focus(label?)`, `emit(target, event, payload)`, `onMessage(cb)`, `setTitle(title, label?)`, `resize(w, h, label?)`, `setZoom(scale, label?)`, `isFullscreen(label?)`, `onFullscreenChanged(cb)`, `setCloseGuard(bool, label?)`, `onCloseRequested(cb)`, `startDragging()`, `toggleMaximize()`, `close(label?)` (auto drag on `[data-potto-drag-region]` / `[data-tauri-drag-region]` / `-webkit-app-region: drag`) | `document.title` / `fullscreenElement` / CSS zoom / `BroadcastChannel` |
 | `menu` | `set(menus)`, `onClick(cb)` (native application menu bar) | Graceful no-op |

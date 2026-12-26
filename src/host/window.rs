@@ -198,12 +198,31 @@ fn build_window_and_webview<T: 'static>(
     let drop_state = shared.clone();
     let drop_proxy = proxy.clone();
     let drop_label = spec.label.to_string();
-    let init_label_script = format!(
+    let has_http_sidecar = shared
+        .read()
+        .ok()
+        .map(|g| g.manifest.has_http_sidecar())
+        .unwrap_or(false);
+    let mut init_label_script = format!(
         "window.__pottoWindowLabel = {}; window.__pottoDeclaredViewport = {{ width: {}, height: {} }};",
         serde_json::to_string(spec.label).unwrap_or_else(|_| "\"main\"".into()),
         spec.width,
         spec.height,
     );
+    // When an app declares an HTTP sidecar and navigates top-level to `http://127.0.0.1:<port>/`
+    // (required for SameSite=Lax session cookies such as VS Code Server), auto-inject the runtime
+    // bridge on that loopback top-level document so `window.potto` and `potto verify` keep working.
+    if has_http_sidecar {
+        let headless_line = if spec.headless {
+            "window.__pottoHeadless = true;\n"
+        } else {
+            ""
+        };
+        init_label_script.push_str(&format!(
+            "\nif (window === window.top && location.protocol === 'http:' && location.hostname === '127.0.0.1') {{\n{headless_line}{}\n}}\n",
+            crate::host::protocol::BRIDGE_JS
+        ));
+    }
 
     #[cfg(target_os = "windows")]
     let mut win_web_ctx = {
@@ -359,10 +378,14 @@ fn open_child_window<T: 'static>(
     let origin = app_origin_for_id(&manifest.id);
 
     let raw_url = options.get("url").and_then(Value::as_str).unwrap_or("/");
-    if raw_url.contains("://") && !raw_url.starts_with(&origin) {
-        return Err("child window url must be a relative path within the app origin".into());
+    let is_active_sidecar_http = crate::sys::sidecar::is_active_http_sidecar_url(raw_url);
+    if raw_url.contains("://") && !raw_url.starts_with(&origin) && !is_active_sidecar_http {
+        return Err(
+            "child window url must be a relative path within the app origin or an active HTTP sidecar url"
+                .into(),
+        );
     }
-    let full_url = if raw_url.starts_with(&origin) {
+    let full_url = if raw_url.starts_with(&origin) || is_active_sidecar_http {
         raw_url.to_string()
     } else {
         let rel = raw_url.trim_start_matches("./");
@@ -433,6 +456,9 @@ fn open_child_window<T: 'static>(
 
 fn cleanup_all_resources() {
     crate::sys::exec::kill_all_blocking();
+    crate::sys::pty::kill_all_blocking();
+    crate::sys::watch::stop_all_blocking();
+    crate::sys::sidecar::stop_all_blocking();
     crate::sys::net::abort_all_blocking();
     #[cfg(target_os = "macos")]
     {
@@ -739,6 +765,7 @@ fn run_standalone_loop(
         incognito: false,
         initial_url: &main_url,
     };
+    crate::sys::sidecar::boot_auto_start(&rt, shared.clone(), proxy.clone());
     let (window, webview) = build_window_and_webview(&event_loop, &proxy, &shared, &main_spec)?;
     #[cfg(target_os = "macos")]
     crate::host::macos_menu::install_default_menu(&manifest.name);
@@ -914,6 +941,7 @@ fn run_event_loop(
         mock_dialogs: Arc::new(Mutex::new(VecDeque::new())),
         failed_requests: Arc::new(Mutex::new(Vec::new())),
     }));
+    crate::sys::sidecar::boot_auto_start(&rt, shared.clone(), proxy.clone());
 
     let mut current_origin = app_origin_for_id(&manifest.id);
     let main_url = format!("{current_origin}/");

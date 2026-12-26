@@ -196,6 +196,13 @@
   const eventListeners = new Set();
   const procOutputListeners = new Set();
   const procExitListeners = new Set();
+  const fsWatchListeners = new Set();
+  const ptyDataListeners = new Set();
+  const ptyExitListeners = new Set();
+  const sidecarMessageListeners = new Set();
+  const sidecarStderrListeners = new Set();
+  const sidecarExitListeners = new Set();
+  const sidecarErrorListeners = new Set();
   const closeRequestListeners = new Set();
   const fullscreenListeners = new Set();
   const windowMessageListeners = new Set();
@@ -400,6 +407,12 @@
       trash: (path) => rpc("fs.trash", { path }),
       remove: (path) => rpc("fs.remove", { path }),
       url: (path) => rpc("fs.url", { path }),
+      watch: (path, opts = {}) => rpc("fs.watch", { path, ...opts }),
+      unwatch: (id) => rpc("fs.unwatch", { id }),
+      onWatch: (cb) => {
+        fsWatchListeners.add(cb);
+        return () => fsWatchListeners.delete(cb);
+      },
     }),
     app: Object.freeze({
       paths: () => rpc("app.paths", {}),
@@ -490,6 +503,48 @@
       onExit: (cb) => {
         procExitListeners.add(cb);
         return () => procExitListeners.delete(cb);
+      },
+    }),
+    pty: Object.freeze({
+      spawn: (opts = {}) => rpc("pty.spawn", opts || {}),
+      write: (id, data) => rpc("pty.write", { id, data }),
+      resize: (id, cols, rows) => rpc("pty.resize", { id, cols, rows }),
+      kill: (id) => rpc("pty.kill", { id }),
+      list: () => rpc("pty.list", {}),
+      onData: (cb) => {
+        ptyDataListeners.add(cb);
+        return () => ptyDataListeners.delete(cb);
+      },
+      onExit: (cb) => {
+        ptyExitListeners.add(cb);
+        return () => ptyExitListeners.delete(cb);
+      },
+    }),
+    sidecar: Object.freeze({
+      start: (name, opts = {}) => rpc("sidecar.start", { name, ...(opts || {}) }),
+      stop: (name) => rpc("sidecar.stop", { name }),
+      status: (name) => rpc("sidecar.status", { name }),
+      list: () => rpc("sidecar.list", {}),
+      call: (name, method, params = null, opts = {}) =>
+        rpc("sidecar.call", { name, method, params, ...(opts || {}) }),
+      send: (name, data) => rpc("sidecar.send", { name, data }),
+      fetch: (name, path = "/", opts = {}) =>
+        rpc("sidecar.fetch", { name, path, ...(opts || {}) }),
+      onMessage: (cb) => {
+        sidecarMessageListeners.add(cb);
+        return () => sidecarMessageListeners.delete(cb);
+      },
+      onStderr: (cb) => {
+        sidecarStderrListeners.add(cb);
+        return () => sidecarStderrListeners.delete(cb);
+      },
+      onExit: (cb) => {
+        sidecarExitListeners.add(cb);
+        return () => sidecarExitListeners.delete(cb);
+      },
+      onError: (cb) => {
+        sidecarErrorListeners.add(cb);
+        return () => sidecarErrorListeners.delete(cb);
       },
     }),
     db: Object.freeze({
@@ -641,6 +696,44 @@
         }
       } else {
         for (const cb of procOutputListeners) {
+          try { cb(evt); } catch (e) { console.error(e); }
+        }
+      }
+    },
+    dispatchFsWatch: (evt) => {
+      if (!evt) return;
+      for (const cb of fsWatchListeners) {
+        try { cb(evt); } catch (e) { console.error(e); }
+      }
+    },
+    dispatchPty: (evt) => {
+      if (!evt) return;
+      if (evt.type === "exit") {
+        for (const cb of ptyExitListeners) {
+          try { cb(evt); } catch (e) { console.error(e); }
+        }
+      } else {
+        for (const cb of ptyDataListeners) {
+          try { cb(evt); } catch (e) { console.error(e); }
+        }
+      }
+    },
+    dispatchSidecar: (evt) => {
+      if (!evt) return;
+      if (evt.type === "exit") {
+        for (const cb of sidecarExitListeners) {
+          try { cb(evt); } catch (e) { console.error(e); }
+        }
+      } else if (evt.type === "stderr") {
+        for (const cb of sidecarStderrListeners) {
+          try { cb(evt); } catch (e) { console.error(e); }
+        }
+      } else if (evt.type === "error") {
+        for (const cb of sidecarErrorListeners) {
+          try { cb(evt); } catch (e) { console.error(e); }
+        }
+      } else {
+        for (const cb of sidecarMessageListeners) {
           try { cb(evt); } catch (e) { console.error(e); }
         }
       }

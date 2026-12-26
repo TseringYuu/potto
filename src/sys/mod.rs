@@ -5,6 +5,9 @@ pub mod exec;
 pub mod fs;
 pub mod net;
 pub mod notify;
+pub mod pty;
+pub mod sidecar;
+pub mod watch;
 
 use crate::host::{HostEvent, SharedAppState};
 use serde_json::{json, Value};
@@ -51,6 +54,15 @@ async fn execute_async(
         .to_string();
 
     match method {
+        "fs.watch" | "fs.unwatch" => {
+            let st = state.clone();
+            let px = proxy.clone();
+            let meth = method.to_string();
+            let p = params.clone();
+            tokio::task::spawn_blocking(move || watch::handle(&st, &px, &meth, &p))
+                .await
+                .map_err(|e| ("INTERNAL", format!("watch task failed: {e}")))?
+        }
         m if m.starts_with("fs.") => {
             let st = state.clone();
             let meth = m.to_string();
@@ -59,6 +71,8 @@ async fn execute_async(
                 .await
                 .map_err(|e| ("INTERNAL", format!("blocking task failed: {e}")))?
         }
+        m if m.starts_with("pty.") => pty::handle(state, proxy, m, params).await,
+        m if m.starts_with("sidecar.") => sidecar::handle(state, proxy, m, params).await,
         m if m.starts_with("db.") => {
             let st = state.clone();
             let meth = m.to_string();

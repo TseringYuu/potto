@@ -59,6 +59,57 @@ pub fn pack_windows(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) 
     let combined = append_pak_trailer(&stub_bytes, &pak_bytes);
     fs::write(&out_path, &combined)?;
 
+    // Copy declared Windows sidecars alongside the `.exe` under `sidecars/` (supporting both
+    // single-file binaries and `bundle_dir` multi-file runtimes) and include them in portable `.zip` & NSIS.
+    let mut sidecars_packed: Vec<String> = Vec::new();
+    let mut bundled_sidecars: Vec<(String, PathBuf)> = Vec::new(); // (zip_rel_under_sidecars, host_path)
+    let mut bundled_sidecar_files: Vec<String> = Vec::new();
+    let mut bundled_sidecar_dirs: Vec<String> = Vec::new();
+    if !manifest.sidecars.is_empty() {
+        let sc_dir = opts.out_dir.join("sidecars");
+        fs::create_dir_all(&sc_dir)?;
+        for (sc_name, sc_cfg) in &manifest.sidecars {
+            let rel = sc_cfg
+                .resolve_rel_path_for_target("windows-x64")
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "sidecar '{sc_name}' has no binary path configured for windows-x64 (set windows_x64 or path in app.toml)"
+                    )
+                })?;
+            let src = app_dir.join(rel);
+            if !src.is_file() {
+                bail!(
+                    "sidecar '{sc_name}' binary '{}' not found for windows-x64",
+                    src.display()
+                );
+            }
+            if let Some(bdir) = sc_cfg.normalized_bundle_dir() {
+                let src_dir = app_dir.join(&bdir);
+                if !src_dir.is_dir() {
+                    bail!(
+                        "sidecar '{sc_name}' bundle_dir '{}' not found",
+                        src_dir.display()
+                    );
+                }
+                let dst_dir = sc_dir.join(sc_name);
+                copy_win_sidecar_dir(&src_dir, &dst_dir, sc_name, &mut bundled_sidecars)?;
+                bundled_sidecar_dirs.push(sc_name.clone());
+                sidecars_packed.push(sc_name.clone());
+            } else {
+                let file_name = if rel.to_ascii_lowercase().ends_with(".exe") {
+                    format!("{sc_name}.exe")
+                } else {
+                    sc_name.clone()
+                };
+                let dst = sc_dir.join(&file_name);
+                fs::copy(&src, &dst)?;
+                sidecars_packed.push(sc_name.clone());
+                bundled_sidecar_files.push(file_name.clone());
+                bundled_sidecars.push((file_name, dst));
+            }
+        }
+    }
+
     let mut nsis_script_out: Option<String> = None;
     let mut setup_exe_out: Option<String> = None;
     let mut portable_zip_out: Option<String> = None;
@@ -67,18 +118,20 @@ pub fn pack_windows(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) 
     if opts.installer {
         // 1. Always produce a clean portable `.zip` alongside the `.exe`.
         let zip_path = opts.out_dir.join(format!("{safe_name}-windows-x64.zip"));
-        write_portable_zip(&zip_path, &exe_name, &combined)?;
+        write_portable_zip(&zip_path, &exe_name, &combined, &bundled_sidecars)?;
         portable_zip_out = Some(zip_path.to_string_lossy().into_owned());
 
         // 2. Generate production per-user NSIS installer script (`<App>.nsi`) with WebView2 check.
         let nsi_path = opts.out_dir.join(format!("{safe_name}.nsi"));
         let setup_name = format!("{safe_name}-Setup.exe");
-        let nsi_src = render_nsis_script_with_icon(
+        let nsi_src = render_nsis_script_with_sidecars(
             manifest,
             &safe_name,
             &exe_name,
             &setup_name,
             ico_file_name.as_deref(),
+            &bundled_sidecar_files,
+            &bundled_sidecar_dirs,
         );
         fs::write(&nsi_path, nsi_src)?;
         nsis_script_out = Some(nsi_path.to_string_lossy().into_owned());
@@ -127,6 +180,7 @@ pub fn pack_windows(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) 
         "pak_bytes": pak_bytes.len(),
         "pak_sha256": pak_sha256,
         "files_packed": file_count,
+        "sidecars_packed": sidecars_packed,
         "note": "PE overlay app.pak attached; run signtool/Authenticode after pack for public distribution",
         "warnings": warnings,
     }))
@@ -454,13 +508,51 @@ fn embed_pe_resources_into_stub(
     (ok && has_icon, ok)
 }
 
-fn write_portable_zip(zip_path: &Path, exe_name: &str, exe_bytes: &[u8]) -> Result<()> {
+fn copy_win_sidecar_dir(
+    src: &Path,
+    dst: &Path,
+    rel_prefix: &str,
+    out_files: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".DS_Store" || name_str.starts_with("._") {
+            continue;
+        }
+        let sp = entry.path();
+        let dp = dst.join(&name);
+        let child_rel = format!("{rel_prefix}/{name_str}");
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            copy_win_sidecar_dir(&sp, &dp, &child_rel, out_files)?;
+        } else if ft.is_file() {
+            fs::copy(&sp, &dp)?;
+            out_files.push((child_rel, dp));
+        }
+    }
+    Ok(())
+}
+
+fn write_portable_zip(
+    zip_path: &Path,
+    exe_name: &str,
+    exe_bytes: &[u8],
+    bundled_sidecars: &[(String, PathBuf)],
+) -> Result<()> {
     let file = fs::File::create(zip_path)?;
     let mut writer = zip::ZipWriter::new(file);
     let opts = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     writer.start_file(exe_name, opts)?;
     writer.write_all(exe_bytes)?;
+    for (sc_file, sc_path) in bundled_sidecars {
+        let bytes = fs::read(sc_path)?;
+        writer.start_file(format!("sidecars/{sc_file}"), opts)?;
+        writer.write_all(&bytes)?;
+    }
     writer.finish()?;
     Ok(())
 }
@@ -472,15 +564,48 @@ pub fn render_nsis_script(
     exe_name: &str,
     setup_name: &str,
 ) -> String {
-    render_nsis_script_with_icon(manifest, safe_name, exe_name, setup_name, None)
+    render_nsis_script_with_assets(manifest, safe_name, exe_name, setup_name, None, &[])
 }
 
+#[allow(dead_code)]
 pub fn render_nsis_script_with_icon(
     manifest: &AppManifest,
     safe_name: &str,
     exe_name: &str,
     setup_name: &str,
     ico_file: Option<&str>,
+) -> String {
+    render_nsis_script_with_assets(manifest, safe_name, exe_name, setup_name, ico_file, &[])
+}
+
+#[allow(dead_code)]
+pub fn render_nsis_script_with_assets(
+    manifest: &AppManifest,
+    safe_name: &str,
+    exe_name: &str,
+    setup_name: &str,
+    ico_file: Option<&str>,
+    sidecar_files: &[String],
+) -> String {
+    render_nsis_script_with_sidecars(
+        manifest,
+        safe_name,
+        exe_name,
+        setup_name,
+        ico_file,
+        sidecar_files,
+        &[],
+    )
+}
+
+pub fn render_nsis_script_with_sidecars(
+    manifest: &AppManifest,
+    safe_name: &str,
+    exe_name: &str,
+    setup_name: &str,
+    ico_file: Option<&str>,
+    sidecar_files: &[String],
+    sidecar_dirs: &[String],
 ) -> String {
     let esc = |s: &str| s.replace('"', "$\\\"");
     let app_name = esc(&manifest.name);
@@ -496,6 +621,27 @@ pub fn render_nsis_script_with_icon(
         }
         None => String::new(),
     };
+    let mut sidecar_install = String::new();
+    let mut sidecar_uninstall = String::new();
+    if !sidecar_files.is_empty() || !sidecar_dirs.is_empty() {
+        if !sidecar_files.is_empty() {
+            sidecar_install.push_str("\n  SetOutPath \"$INSTDIR\\sidecars\"\n");
+            for sc in sidecar_files {
+                let sc_esc = esc(sc);
+                sidecar_install.push_str(&format!("  File \"sidecars\\{sc_esc}\"\n"));
+                sidecar_uninstall.push_str(&format!("  Delete \"$INSTDIR\\sidecars\\{sc_esc}\"\n"));
+            }
+        }
+        for dir in sidecar_dirs {
+            let d_esc = esc(dir);
+            sidecar_install.push_str(&format!(
+                "\n  SetOutPath \"$INSTDIR\\sidecars\\{d_esc}\"\n  File /r \"sidecars\\{d_esc}\\*.*\"\n"
+            ));
+            sidecar_uninstall.push_str(&format!("  RMDir /r \"$INSTDIR\\sidecars\\{d_esc}\"\n"));
+        }
+        sidecar_install.push_str("  SetOutPath \"$INSTDIR\"");
+        sidecar_uninstall.push_str("  RMDir \"$INSTDIR\\sidecars\"\n");
+    }
     format!(
         r#"; Auto-generated by potto v{}
 Unicode True
@@ -533,7 +679,7 @@ FunctionEnd
 
 Section "Install"
   SetOutPath "$INSTDIR"
-  File "{exe}"
+  File "{exe}"{sidecar_install}
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
   ; Start Menu & Desktop shortcuts
@@ -551,7 +697,7 @@ SectionEnd
 
 Section "Uninstall"
   Delete "$INSTDIR\{exe}"
-  Delete "$INSTDIR\Uninstall.exe"
+{sidecar_uninstall}  Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\{safe}\{safe}.lnk"
   RMDir "$SMPROGRAMS\{safe}"
@@ -713,5 +859,37 @@ mod tests {
             .flat_map(u16::to_le_bytes)
             .collect();
         assert!(res.windows(needle.len()).any(|w| w == needle.as_slice()));
+    }
+
+    #[test]
+    fn renders_nsis_installer_and_zip_with_sidecars() {
+        let m: AppManifest =
+            toml::from_str("id = \"dev.potto.sc\"\nname = \"SC App\"\nversion = \"1.0.0\"\n")
+                .unwrap();
+        let nsi = render_nsis_script_with_assets(
+            &m,
+            "SC App",
+            "SC App.exe",
+            "SC App-Setup.exe",
+            None,
+            &["backend.exe".into()],
+        );
+        assert!(nsi.contains("SetOutPath \"$INSTDIR\\sidecars\""));
+        assert!(nsi.contains("File \"sidecars\\backend.exe\""));
+        assert!(nsi.contains("Delete \"$INSTDIR\\sidecars\\backend.exe\""));
+        assert!(nsi.contains("RMDir \"$INSTDIR\\sidecars\""));
+
+        let nsi_dir = render_nsis_script_with_sidecars(
+            &m,
+            "SC App",
+            "SC App.exe",
+            "SC App-Setup.exe",
+            None,
+            &[],
+            &["reh".into()],
+        );
+        assert!(nsi_dir.contains("SetOutPath \"$INSTDIR\\sidecars\\reh\""));
+        assert!(nsi_dir.contains("File /r \"sidecars\\reh\\*.*\""));
+        assert!(nsi_dir.contains("RMDir /r \"$INSTDIR\\sidecars\\reh\""));
     }
 }

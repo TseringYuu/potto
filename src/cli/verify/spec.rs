@@ -78,6 +78,12 @@ pub struct VerifySection {
     pub ignore_rects: Vec<String>,
     #[serde(default)]
     pub wait_ms: Option<u64>,
+    /// Optional CSS selector to poll for before the initial DOM inspect (useful for async SPAs or top-level HTTP sidecar redirects).
+    #[serde(default)]
+    pub wait_for: Option<String>,
+    /// Maximum time (ms) to wait for `[verify] wait_for` (defaults to `ensure_timeout_ms` or 10000ms, capped at 30000ms).
+    #[serde(default)]
+    pub wait_for_ms: Option<u64>,
     /// Auto-poll timeout (ms) when a contract's `ensures` or `requires` waits on async UI updates.
     #[serde(default)]
     pub ensure_timeout_ms: Option<u64>,
