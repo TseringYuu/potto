@@ -846,7 +846,7 @@ fn spawn_platform_pty(
         InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject,
         CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
         LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-        STARTUPINFOEXW,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW,
     };
     use windows_core::{PCWSTR, PWSTR};
 
@@ -882,12 +882,6 @@ fn spawn_platform_pty(
         }
     };
 
-    // Close child-facing ends once transferred to ConPTY so output EOF arrives cleanly on exit.
-    unsafe {
-        let _ = CloseHandle(pty_in_read);
-        let _ = CloseHandle(pty_out_write);
-    }
-
     let mut attr_size: usize = 0;
     let _ = unsafe { InitializeProcThreadAttributeList(None, 1, None, &mut attr_size) };
     let mut attr_buf = vec![0u8; attr_size.max(64)];
@@ -897,6 +891,8 @@ fn spawn_platform_pty(
     {
         unsafe {
             ClosePseudoConsole(hpc);
+            let _ = CloseHandle(pty_in_read);
+            let _ = CloseHandle(pty_out_write);
             let _ = CloseHandle(pty_in_write);
             let _ = CloseHandle(pty_out_read);
         }
@@ -920,6 +916,8 @@ fn spawn_platform_pty(
         unsafe {
             DeleteProcThreadAttributeList(attr_list);
             ClosePseudoConsole(hpc);
+            let _ = CloseHandle(pty_in_read);
+            let _ = CloseHandle(pty_out_write);
             let _ = CloseHandle(pty_in_write);
             let _ = CloseHandle(pty_out_read);
         }
@@ -931,6 +929,9 @@ fn spawn_platform_pty(
 
     let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    // Set STARTF_USESTDHANDLES with NULL std handles so Windows binds the child's stdio to
+    // the PseudoConsole instead of inheriting redirected/NUL stdio handles from a headless parent.
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     si.lpAttributeList = attr_list;
 
     let mut cmdline = quote_win_arg(&bin.to_string_lossy());
@@ -939,11 +940,9 @@ fn spawn_platform_pty(
         cmdline.push_str(&quote_win_arg(a));
     }
     let mut cmdline_w: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
-    let cwd_w: Vec<u16> = cwd
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let cwd_lossy = cwd.to_string_lossy();
+    let cwd_clean = cwd_lossy.strip_prefix(r"\\?\").unwrap_or(&cwd_lossy);
+    let cwd_w: Vec<u16> = cwd_clean.encode_utf16().chain(std::iter::once(0)).collect();
     let env_block = build_win_env_block(bin.parent(), cols, rows, extra_env);
 
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
@@ -963,6 +962,9 @@ fn spawn_platform_pty(
     };
     unsafe {
         DeleteProcThreadAttributeList(attr_list);
+        // Close child-facing ends after CreateProcessW so output EOF propagates cleanly on exit.
+        let _ = CloseHandle(pty_in_read);
+        let _ = CloseHandle(pty_out_write);
     }
 
     if let Err(e) = create_res {

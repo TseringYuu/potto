@@ -87,21 +87,23 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
                 }
                 let dst_dir = res_dir.join("sidecars").join(sc_name);
                 copy_dir_recursive(&src_dir, &dst_dir)?;
-                let norm_rel = rel
-                    .replace('\\', "/")
-                    .trim_start_matches("./")
-                    .trim_start_matches('/')
-                    .to_string();
-                let rel_inside = norm_rel
-                    .strip_prefix(&format!("{bdir}/"))
-                    .unwrap_or(&norm_rel);
-                let entry_dst = dst_dir.join(rel_inside);
                 #[cfg(unix)]
-                if entry_dst.is_file() {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mut perms = fs::metadata(&entry_dst)?.permissions();
-                    perms.set_mode(0o755);
-                    fs::set_permissions(&entry_dst, perms)?;
+                {
+                    let norm_rel = rel
+                        .replace('\\', "/")
+                        .trim_start_matches("./")
+                        .trim_start_matches('/')
+                        .to_string();
+                    let rel_inside = norm_rel
+                        .strip_prefix(&format!("{bdir}/"))
+                        .unwrap_or(&norm_rel);
+                    let entry_dst = dst_dir.join(rel_inside);
+                    if entry_dst.is_file() {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mut perms = fs::metadata(&entry_dst)?.permissions();
+                        perms.set_mode(0o755);
+                        fs::set_permissions(&entry_dst, perms)?;
+                    }
                 }
                 collect_macho_binaries(&dst_dir, &mut sidecar_dsts);
                 sidecars_packed.push(sc_name.clone());

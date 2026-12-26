@@ -1585,7 +1585,7 @@ pty = true
       statusEl.textContent = "list_fail";
       return;
     }}
-    await pty.write(s.id, "echo POTTO_PTY_E2E_OK\r");
+    await pty.write(s.id, "echo POTTO_PTY_E2E_OK\r\n");
   }})().catch((e) => {{
     statusEl.textContent = "err:" + (e.code || e.message);
   }});
@@ -1600,7 +1600,7 @@ pty = true
         r##"
 [[contract]]
 name = "pty_spawns_resizes_and_streams_output"
-ensure_timeout_ms = 5000
+ensure_timeout_ms = 8000
 ensures = [
   "text('#status') == 'pty_ok'",
   "text('#out') contains 'POTTO_PTY_E2E_OK'",

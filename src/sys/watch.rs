@@ -697,7 +697,7 @@ fn start_platform_watcher(
             | FILE_NOTIFY_CHANGE_SIZE
             | FILE_NOTIFY_CHANGE_LAST_WRITE
             | FILE_NOTIFY_CHANGE_CREATION;
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u32; 16 * 1024];
 
         loop {
             unsafe {
@@ -710,7 +710,7 @@ fn start_platform_watcher(
                 ReadDirectoryChangesW(
                     h_dir,
                     buf.as_mut_ptr() as *mut core::ffi::c_void,
-                    buf.len() as u32,
+                    std::mem::size_of_val(buf.as_slice()) as u32,
                     recursive,
                     filter,
                     None,
@@ -730,9 +730,15 @@ fn start_platform_watcher(
                     continue;
                 }
                 let mut offset = 0usize;
-                while offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() <= bytes as usize {
-                    let info =
-                        unsafe { &*(buf.as_ptr().add(offset) as *const FILE_NOTIFY_INFORMATION) };
+                while offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() <= bytes as usize
+                    && offset.is_multiple_of(4)
+                {
+                    let info = unsafe {
+                        &*(buf
+                            .as_ptr()
+                            .add(offset / 4)
+                            .cast::<FILE_NOTIFY_INFORMATION>())
+                    };
                     let name_len = (info.FileNameLength as usize) / 2;
                     let name_slice =
                         unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), name_len) };
