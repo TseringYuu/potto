@@ -4,7 +4,7 @@ Official site: https://potto.aiware.store/
 Canonical llms.txt: https://potto.aiware.store/llms.txt
 Repository: https://github.com/TseringYuu/potto
 License: MIT
-Current version: 0.8.0
+Current version: 0.9.0
 Targets: macOS (`.app`, `.dmg`), Windows (`.exe`, portable `.zip`, NSIS installer), Static Web (CSR/SPA)
 
 ## What potto is
@@ -45,8 +45,8 @@ irm https://raw.githubusercontent.com/TseringYuu/potto/main/install.ps1 | iex
 ```
 
 Installer options:
-- macOS/Unix `install.sh`: `--version v0.8.0`, `--dir <bin_dir>`, `--from-source`, `--skills-only`, `--no-skills`.
-- Windows `install.ps1`: `-Version v0.8.0`, `-InstallDir <bin_dir>`, `-FromSource`, `-SkillsOnly`, `-NoSkills`.
+- macOS/Unix `install.sh`: `--version v0.9.0`, `--dir <bin_dir>`, `--from-source`, `--skills-only`, `--no-skills`.
+- Windows `install.ps1`: `-Version v0.9.0`, `-InstallDir <bin_dir>`, `-FromSource`, `-SkillsOnly`, `-NoSkills`.
 - Both installers verify `SHA256SUMS.txt` from GitHub Releases.
 - On macOS, `install.sh` also caches the Windows runtime stub at `~/Library/Caches/potto/runtimes/potto-runtime-windows-x64.exe` to enable 5 ms macOS -> Windows `.exe` cross-packing.
 

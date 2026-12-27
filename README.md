@@ -36,7 +36,7 @@ Build macOS, Windows, and Web apps with web tech like Electron or Tauri — **wi
 - **End-to-end autonomous AI workflow**: Built-in headless preview, contract-first verification (`potto verify` with static AST/CSP/permission checks, overlay-aware UI invariants, declarative `requires → ensures` contracts, and seeded fuzzing), real GPU screenshots, and auto-rollback let AI agents (Claude Code, Codex, Cursor, Windsurf, Antigravity) build, prove, and ship without stealing window focus.
 - **Shrink multi-GB projects down to megabytes**: No `Node.js`, no `node_modules`, no local Rust toolchain. Heavy frontend repos typically drop **under 50 MB** after migration, and packaged desktop apps are just **2–3 MB** (built in **~250 ms**).
 - **Real npm ecosystem, zero bundler pain**: Use React, Vue, Ant Design, ECharts, Three.js, KaTeX, and TypeScript/TSX directly — `potto` mirrors only the code you actually import and locks it offline.
-- **One codebase for macOS, Windows & Web**: Ship signed `.app`, single-file `.exe`, and static Web from the same source, with sandboxed native filesystem, SQLite, dialogs, clipboard, and networking via `potto:sys`.
+- **One codebase for macOS, Windows & Web**: Ship signed `.app`, single-file `.exe`, and static Web from the same source, with sandboxed native filesystem, file watching, SQLite, PTY terminals, bundled sidecars, dialogs, clipboard, and networking via `potto:sys`.
 - **Zero UI opinions + built-in Vite migration**: Never injects CSS or DOM into your `<body>`; includes `potto migrate` and an Agent Skill to port existing Node.js + Vite + React projects smoothly.
 
 ---

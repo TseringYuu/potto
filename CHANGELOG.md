@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.9.0] - 2026-12-27
+
+Zero-compile native backend primitives (`pty`, `fs.watch`, bundled `sidecars`), full-fidelity HTTP sidecar hosting & authentication hardening (validated by full upstream Code - OSS 1.152.0 packaging), and `[verify] wait_for` readiness gating — keeping `potto-runtime` at **1.50 MiB** on macOS arm64.
+
+### Added — Zero-Compile Native Desktop Primitives (`potto:sys`)
+- **Native PTY (`src/sys/pty.rs`)**: POSIX `posix_openpt`/`TIOCSWINSZ` on macOS/Unix and Win32 ConPTY (`CreatePseudoConsole` + `STARTF_USESTDHANDLES` headless stdio attachment) on Windows; `pty.spawn`/`write`/`resize`/`kill`/`list`/`onData`/`onExit` with `[permissions].pty` (`bool | Vec<String>`) sandboxing and guaranteed shutdown cleanup.
+- **Native File Watcher (`src/sys/watch.rs`)**: macOS `CoreServices` `FSEventStream` and Windows Overlapped `ReadDirectoryChangesW` (4-byte aligned buffer) with debounced `fs.watch`/`fs.unwatch`/`fs.onWatch` inside `[permissions].fs_read`.
+- **Bundled Sidecar Runtime & Packaging (`src/sys/sidecar.rs`, `src/pack/macos.rs`, `src/pack/windows.rs`, `src/pack/web.rs`)**: `[sidecars.<name>]` supporting single binaries and `bundle_dir` multi-file runtimes, `jsonl` RPC + push events, `http` auto-port loopback with `POTTO_SIDECAR_TOKEN` & `X-Potto-Sidecar-Token`, `raw` stdin/stdout, `auto_start`, `restart = "on-failure"`, recursive Mach-O codesigning in macOS `.app`, and Windows `sidecars/` + portable `.zip` + NSIS bundling.
+
+### Hardened — HTTP Sidecar Boot, Top-Level Auth Bridge & Autonomous Migration Guidance
+- **Auto-start readiness synchronization (`src/sys/sidecar.rs`)**: eliminates cold-boot `ECONNREFUSED` races between `auto_start` HTTP sidecars and fast `app.pak` boots via `tokio::sync::watch::channel` + per-sidecar spawn gating.
+- **macOS ATS loopback & top-level auth bridge (`src/pack/macos.rs`, `src/core/html_inject.rs`, `src/host/window.rs`)**: automatically adds `NSAppTransportSecurity/NSAllowsLocalNetworking = true` to macOS `.app` `Info.plist` and `http://127.0.0.1:*` + `ws://127.0.0.1:*` CSP when HTTP sidecars are declared, and auto-injects `BRIDGE_JS` on top-level `http://127.0.0.1` windows so `SameSite=Lax` token-authenticated sidecars keep `window.potto` and `potto verify` working natively.
+- **Verify & migrate improvements (`src/cli/verify/*`, `src/cli/migrate/*`)**: added `[verify] wait_for` / `wait_for_ms` selector readiness polling before initial DOM audits, skipped `sidecars.*.bundle_dir` in static user-script auditing, added autonomous `SIDECAR_HOSTING` / `MIGRATE_PTY` / `MIGRATE_FS_WATCH` migration guidance, and expanded E2E coverage to 38 live WebView tests (`e2e_33`–`e2e_38`).
+
+---
+
 ## [0.8.0] - 2026-12-23
 
 Full desktop/Web runtime parity, production packaging (`--dmg`, `--notarize`, `--installer`), and contract-first `potto verify` hardening backed by 190 automated unit + live WebView E2E tests and a 38-app real-world zero-regression sweep.
