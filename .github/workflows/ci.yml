@@ -72,6 +72,7 @@ jobs:
         run: cargo test --locked ${{ matrix.runtime_args }}
 
       - name: Run live WebView E2E tests (verify_e2e)
+        timeout-minutes: 15
         run: cargo test --locked --test verify_e2e -- --test-threads=2
 
       - name: Run clippy (-D warnings)
