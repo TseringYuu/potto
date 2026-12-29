@@ -2285,7 +2285,7 @@ const send = (path) => (window.ipc ?? window.webkit?.messageHandlers.ipc ?? wind
   JSON.stringify({ type: "sys_rpc", id: "r_raw", method: "fs.writeText", params: { path, content: "x" } }));
 "#;
     let foreign = serve(move |path| {
-        let page = "send('./data/foreign.txt'); parent.postMessage('sent', '*');";
+        let page = "try { send('./data/foreign.txt') } finally { parent.postMessage('sent', '*') }";
         (path == "/").then(|| format!("<!doctype html><script>{send}{page}</script>"))
     });
     let app = TempApp::new("own-pages");
@@ -2541,4 +2541,34 @@ await sidecar.start("flaky");
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(session.read("starts.txt").lines().count(), starts);
     assert_eq!(session.js("exits.at(-1)"), false);
+}
+
+/// Agents run a command in a shell, often together with a filter, and read its output to the end.
+#[test]
+fn e2e_48_nobody_waits_for_the_session_that_a_command_leaves_behind() {
+    let app = TempApp::new("output");
+    app.write("index.html", &base_html("<main><h1>Output</h1></main>", ""));
+    let session = Session(app);
+    let potto = Path::new(env!("CARGO_BIN_EXE_potto")).parent().unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::iter::once(potto.to_path_buf()).chain(std::env::split_paths(&path));
+    let (shell, flag) = if cfg!(windows) {
+        ("cmd", "/C")
+    } else {
+        ("sh", "-c")
+    };
+    let mut command = Command::new(shell);
+    command
+        .args([flag, "potto eval . --headless --json | sort"])
+        .env("PATH", std::env::join_paths(dirs).unwrap())
+        .current_dir(session.0.path());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(command.output()));
+    let out = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the session keeps the output open")
+        .unwrap();
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"));
+    assert_eq!(answer["cold_start"], true, "{answer}");
 }

@@ -145,8 +145,39 @@ fn spawn_host_daemon(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    keep_handles_from_children();
     cmd.spawn().context("failed to spawn potto host session")?;
     Ok(())
+}
+
+/// On Windows, a child gets every handle that can be inherited, not only those it is given. Some came
+/// to this command from its caller: its own output, and often that of the shell around it. The host
+/// stays when the command ends, so whoever reads such an output, as agents do, would have to wait for
+/// the end of the session.
+#[cfg(windows)]
+fn keep_handles_from_children() {
+    use windows::Win32::Foundation::{
+        SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+
+    // SAFETY: this process can use its handles as before, and `Command` makes copies of those that a
+    // child is meant to have. A number that is no handle is refused.
+    unsafe {
+        let mut left = 0;
+        let _ = GetProcessHandleCount(GetCurrentProcess(), &mut left);
+        // Handles are multiples of 4, and low ones are given out first.
+        for number in (4..1usize << 16).step_by(4) {
+            if left == 0 {
+                break;
+            }
+            let handle = HANDLE(number as *mut _);
+            if SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)).is_ok() {
+                left -= 1;
+            }
+        }
+    }
 }
 
 async fn wait_for_socket(sock: &Path, timeout: Duration) -> Result<()> {

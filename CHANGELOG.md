@@ -50,6 +50,7 @@ Fixes from a review of the whole repository: who may call `potto:sys`, failures 
 
 ### Fixed — Agent Loop
 - **A page that hangs is an error (`host/window.rs`)**: `eval`, `inspect`, `act` and `verify` say so after 10 seconds (Windows: 15). The session goes on once the code is fixed.
+- **Sessions on Windows (`cli/client.rs`)**: a command that starts a session (`eval`, `inspect`, `act`, `patch`) no longer passes on the output it writes to, or that of the shell around it. Whoever reads such an output to its end, as agents do, had to wait until the session ended.
 - **Snapshots (`snapshot.rs`)**: `potto rollback` no longer deletes files that are in no snapshot, and restores permissions and symlinks. The command in a regression report leads to the version that passed, which is kept. Commands that run at the same time no longer get in each other's way.
 - **`potto patch --atomic` (`cli/patch.rs`)**: every failure restores the app, also one while dependencies are downloaded. That used to leave `.potto/pkg/` empty.
 - **`potto migrate` (`cli/migrate/backup.rs`)**: without `--out`, the original of every file that is changed or removed goes to `backup_dir` (`.potto/migrate-backup`) first.
