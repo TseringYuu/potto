@@ -1,6 +1,6 @@
 # External Plugin Development Guide (`potto plugin`)
 
-`potto` core ships **zero** official precompiler plugins so the core toolchain stays minimal (`potto` CLI + `~1.4 MB` `potto-runtime`). Any community author, team, or AI agent can attach external precompilers (Tailwind CSS, Sass, Vue SFC, Svelte, MDX, GraphQL codegen, etc.) through Potto's language-agnostic JSON stdin/stdout hook protocol.
+`potto` core ships **zero** official precompiler plugins so the core toolchain stays minimal (`potto` CLI + `~1.6 MB` `potto-runtime`). Any community author, team, or AI agent can attach external precompilers (Tailwind CSS, Sass, Vue SFC, Svelte, MDX, GraphQL codegen, etc.) through Potto's language-agnostic JSON stdin/stdout hook protocol.
 
 ---
 

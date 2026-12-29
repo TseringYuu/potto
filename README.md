@@ -33,7 +33,7 @@
 
 - **Agent-native end-to-end**: Built-in headless preview, deterministic contract verification (`potto verify`), real GPU screenshots, and auto-rollback via CLI & 14 MCP tools — your agent builds, proves, and ships autonomously without stealing window focus.
 - **Zero `Node.js`, zero bundler**: Embedded Rust OXC transpiler mirrors only the npm exports you import (React, Vue, Three.js, ECharts, KaTeX…) and locks them offline.
-- **Megabyte apps, millisecond packaging**: One codebase ships signed macOS `.app` (~1.5 MB), Windows `.exe` (~2.4 MB), and static Web in **30–60 ms** — no local Rust toolchain required.
+- **Megabyte apps, millisecond packaging**: One codebase ships signed macOS `.app` (~1.6 MB), Windows `.exe` (~2.7 MB), and static Web in **30–60 ms** — no local Rust toolchain required.
 - **Native desktop power, zero UI lock-in**: Sandboxed `potto:sys` provides filesystem & `fs.watch`, SQLite, native PTY terminals, bundled sidecars, multi-window, tray/menus/hotkeys, and streaming HTTP — never touches your `<body>`.
 
 ## Quickstart
@@ -53,7 +53,7 @@ Build a Hello World app using potto (https://potto.aiware.store)
 ```
 
 Behind the scenes, your agent runs the full loop automatically (measured on Apple Silicon macOS):  
-`check` **7 ms** → headless `eval` **386 ms** (**43 ms** hot reload) → `verify` **~850 ms** (Win11 **~1.8 s**) → `pack` **30–60 ms** (**~1.5 MB** `.app` · **~2.4 MB** `.exe` · **18 KB** Web).
+`check` **7 ms** → headless `eval` **386 ms** (**43 ms** hot reload) → `verify` **~850 ms** (Win11 **~1.8 s**) → `pack` **30–60 ms** (**~1.6 MB** `.app` · **~2.7 MB** `.exe` · **18 KB** Web).
 
 > Prefer manual install (`brew` / `install.sh` / `install.ps1`) or running CLI / MCP commands yourself? See the complete command, `app.toml`, and `potto:sys` reference in **[`llms.txt`](llms.txt)** ([online mirror](https://potto.aiware.store/llms.txt)).
 
@@ -77,7 +77,7 @@ Tell your AI agent what you want — no bundler configs, no CLI flags to memoriz
 | :--- | :--- | :--- | :--- |
 | **Required toolchain** | `Node.js` + `npm` | `Node.js` + Rust + OS SDK | **Single `potto` binary** |
 | **Typical workspace size** | 300 MB – 1 GB+ | 2 – 20 GB+ (`target/` + `node_modules`) | **< 50 MB** (locked ESM only) |
-| **Minimal desktop bundle**<sup>*</sup> | ~100 – 150 MB | ~3 – 10 MB | **~1.5 MB `.app` / ~2.4 MB `.exe`** |
+| **Minimal desktop bundle**<sup>*</sup> | ~100 – 150 MB | ~3 – 10 MB | **~1.6 MB `.app` / ~2.7 MB `.exe`** |
 | **Build & package time** | Tens of seconds | Seconds to minutes | **30–60 ms** |
 | **AI verification loop** | External (Playwright) | External | **Built-in headless `eval` + `verify` + MCP** |
 | **Native backend** | Node.js + C++ addons | Custom Rust | **`potto:sys` (FS/watch, SQLite, PTY, sidecars)** |

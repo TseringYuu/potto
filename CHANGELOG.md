@@ -6,6 +6,63 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [Unreleased]
+
+Fixes from a review of the whole repository: who may call `potto:sys`, failures that were reported as `ok: true`, and code that only packaged apps run and no test covered. `potto-runtime` is **1.54 MiB** on macOS arm64.
+
+### Changed — Check These When You Upgrade
+- **`notify` and `shortcut` permissions (`policy.rs`)**: desktop notifications and global hotkeys are off by default like everything else. Apps that use them need `notify = true` / `shortcut = true` in `[permissions]`; `potto verify` reports calls without it as `permissions.undeclared_api`.
+- **Links to other sites (`host/navigation.rs`)**: `http`, `https`, `mailto` and `tel` links open in the default browser instead of replacing the page of the app. `window.open` and `target="_blank"` open no windows of the app; use `win.open`.
+- **The CSP of an app counts (`html_inject.rs`)**: since 0.7.0, `<meta http-equiv="Content-Security-Policy">` tags were removed from pages. They now apply on top of potto's own policy. `runtime.blocked_by_app_csp` in `potto verify` names what they block, and `potto migrate` leaves out those written for the previous platform (`HTML_CSP_REMOVED`).
+- **`potto.lock` is binding (`core/deps/`)**: files in `.potto/pkg/` that differ from it are restored, version ranges keep the version they were locked with, and other code from the registry for unchanged dependencies is an error until `potto sync --force` accepts it. The lock has a new field, `resolved`; older ones still work.
+- **`potto patch` and `potto rollback` (`cli/patch.rs`, `snapshot.rs`)**: a patch that fails exits with 1 and names the `stage`; an inspection that finds errors counts as a failure without `--atomic` too. `potto rollback` without an id goes to the state before the current one, and returns the snapshot of the current one as `backup`.
+- **SQL (`sys/db.rs`)**: `ATTACH` and `VACUUM INTO` only work with in-memory databases. More than one statement in `db.query`, or in `db.exec` with parameters, is an error; the rest used to be skipped without a word.
+- **Paths (`policy.rs`)**: `fs.homeDir()`, `fs.dataDir()` and the directories in `app.paths()` need a file, `exec` or `pty` permission.
+- **Windows runtime cache (`pack/windows.rs`, `install.sh`)**: the cached stub has the version in its name, and one of another version is not used any more. Run `install.sh` again, or `potto pack --target windows --download-runtime`.
+- **`potto serve` (`cli/serve.rs`)**: other websites can no longer read what it serves, and hidden files such as `.env` are answered with 404.
+
+### Fixed — Sandbox
+- **Pages from elsewhere had all permissions of the app (`host/window.rs`, `host/navigation.rs`)**: one click on an external link was enough. The host now checks which page or frame a call comes from, and `win.open` compares the whole origin instead of the beginning of the URL.
+- **Files outside the sandbox**: `ATTACH` reached any database file (`sys/db.rs`), and a symlink that leads nowhere yet let `fs.writeText` create its target (`policy.rs`).
+- **Shell denylist (`policy.rs`)**: covers more shells, and names such as `PowerShell.EXE` or `bash.cmd`.
+- **Bundled SQLite**: `rusqlite` 0.41 fixes RUSTSEC-2026-0459.
+- **Downloaded Windows runtime (`pack/windows.rs`)**: has to match the `SHA256SUMS.txt` of its release.
+
+### Fixed — Packaging
+- **Windows (`runtime_main.rs`, `pe.rs`, `pak.rs`)**: apps start without a console window, say in a dialog why they cannot start, and still start after `signtool` has signed them.
+- **macOS (`pack/macos/sign.rs`, `pack/sidecar_dir.rs`)**: `potto pack` fails if signing, notarizing or stapling does. Sidecar directories keep their symlinks, and sidecars keep their entitlements or get those of `[sidecars.<name>] entitlements`.
+- **Static Web (`pack/web.rs`, `html_scan.rs`)**: only real references are rewritten, not every occurrence of a file name. The output also works in a subdirectory, every HTML page gets the browser bridge, and files that are missing are listed in `warnings`.
+- **`net` in packaged apps (`sys/net/`)**: `curl` now behaves like the client used in development: no `~/.curlrc`, no URL globbing, `HEAD` without waiting for a body, no `Authorization` or `Cookie` after a redirect to another host, and an error when a stream breaks off.
+- **Smoke test**: `POTTO_SMOKE_TEST=1` starts a packed app without showing a window; the exit code says whether its page started.
+
+### Fixed — Runtime
+- **Large writes to terminals and processes (`sys/input_queue.rs`)**: a program that does not read its input no longer blocks the app and its shutdown.
+- **What a page starts ends with it (`sys/page.rs`)**: processes, terminals, watchers and streams end when their page reloads or its window closes.
+- **Every HTML page of an app has `potto:sys` (`host/protocol.rs`)**: not only the entry.
+- **`net.fetchStream` (`bridge.js`)**: streams of two windows no longer interrupt each other, and `.onDone` works as documented, as another name for `.onEnd`.
+- **`fs.trash` (`sys/trash.rs`)**: uses the trash of the system on macOS and Windows, and rejects if a file cannot go there instead of deleting it.
+- **`fs.url` (`host/protocol.rs`)**: reads in parts and supports `Range`, so that large videos play and seek.
+- **`exec.run` (`sys/exec.rs`)**: output beyond 2 MB is dropped while it is read, not afterwards.
+- **Sidecars (`sys/sidecar.rs`)**: `sidecar.stop` also cancels a restart that is about to happen.
+- **`fs.unwatch` (`sys/watch.rs`)**: waits for the last events before it lets go of their memory. Without that, the app could crash.
+- **Windows terminals (`sys/pty.rs`)**: `pty.onExit` also fires when the shell ends by itself.
+- **Close guard on macOS (`host/macos_hooks.rs`)**: Cmd+Q, quitting from the Dock and logging out ask `win.onCloseRequested` as well.
+
+### Fixed — Agent Loop
+- **A page that hangs is an error (`host/window.rs`)**: `eval`, `inspect`, `act` and `verify` say so after 10 seconds (Windows: 15). The session goes on once the code is fixed.
+- **Snapshots (`snapshot.rs`)**: `potto rollback` no longer deletes files that are in no snapshot, and restores permissions and symlinks. The command in a regression report leads to the version that passed, which is kept. Commands that run at the same time no longer get in each other's way.
+- **`potto patch --atomic` (`cli/patch.rs`)**: every failure restores the app, also one while dependencies are downloaded. That used to leave `.potto/pkg/` empty.
+- **`potto migrate` (`cli/migrate/backup.rs`)**: without `--out`, the original of every file that is changed or removed goes to `backup_dir` (`.potto/migrate-backup`) first.
+- **Animations (`bridge.js`)**: headless screenshots show the end of a CSS animation. Content that fades in no longer counts as a blank page.
+- **`potto dev` (`host/watcher.rs`, `host/session.rs`)**: files that the app writes to its `fs_write` directories do not reload it, and a session of the same app that is already running is ended instead of cut off.
+- **`potto add` (`core/deps/`)**: keeps the comments and the order of `app.toml`, and the versions of all other packages.
+
+### CI & Release
+- **`release.yml`**: a tag is only published if all of CI passes. Actions are pinned to a commit, and only the publishing job may write.
+- **`ci.yml`**: tests and lints `potto-runtime` as it is shipped, starts a packed app, and on Windows signs it and starts it again. Nine new live WebView tests (`e2e_39`–`e2e_47`).
+
+---
+
 ## [0.9.0] - 2026-12-27
 
 Zero-compile native backend primitives (`pty`, `fs.watch`, bundled `sidecars`), full-fidelity HTTP sidecar hosting & authentication hardening (validated by full upstream Code - OSS 1.152.0 packaging), and `[verify] wait_for` readiness gating — keeping `potto-runtime` at **1.50 MiB** on macOS arm64.

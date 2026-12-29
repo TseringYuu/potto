@@ -39,6 +39,8 @@ potto migrate <vite-src-dir> --out <potto-dst-dir> --json
 
 (Or use `--dry-run --json` first to inspect without writing files, or call MCP tool `potto_migrate`.)
 
+Without `--out`, the project is changed in place. The original of every file that is changed or removed is saved to `backup_dir` in the output (`.potto/migrate-backup`, then `migrate-backup-2` and so on).
+
 ### What `potto migrate` Automates for You (Do Not Redo Manually)
 - Parses `package.json`: migrates runtime ESM `dependencies` into `app.toml [deps]` (normalizing `^`/`~` semver), drops Node/Vite/Tauri dev/build tooling (`vite`, `typescript`, `@types/*`, `eslint`, `@tauri-apps/*`, etc.), and auto-sets `[build].jsx_import_source` (`react` or `preact`).
 - If `src-tauri/tauri.conf.json` exists, automatically imports window size/titlebar (`overlay`/`native`), `icon.png`, and `src-tauri/resources/` (adding `raw_dirs = ["resources"]` in `[build]` so external Node/CLI helper scripts are served and packed verbatim without OXC transpilation), while skipping `src-tauri/`, `target/`, and `__tests__/`.
@@ -79,6 +81,7 @@ Inspect `todos[]`, `sync_error`, and `syntax_diagnostics` in the JSON output and
 | `NODE_BUILTIN` / `NODE_NATIVE_DB` / `ELECTRON_API` / `TAURI_API` / `NODE_ONLY_DEP` | Map standard capabilities to `import { env, fs, db, dialog, clipboard, win, menu, tray, shortcut, notify, net, exec, pty, sidecar, drop, events } from "potto:sys"`. For heavy custom backends, LSPs, or Node extension hosts that must keep 100% upstream fidelity, declare `[sidecars.<name>]` (single binary or `bundle_dir`, `protocol = "jsonl" | "http"`) and let `potto` manage lifecycle, loopback CSP, and packaging automatically. Always guard desktop-only calls (`db`, `exec`, `pty`, `sidecar`, `fs.watch`) with `env === "desktop"`. |
 | `VITE_PROXY` | Remove dev proxy reliance; use full API URLs with `[permissions].net = ["api.example.com"]` + `net.fetch` on desktop (or CORS-enabled endpoints on Web). |
 | `PROCESS_ENV` | Replace `process.env.*` with `globalThis.__POTTO_ENV__.*` or explicit constants. |
+| `HTML_CSP_REMOVED` | Nothing to do: `[permissions].net` limits network access. For stricter rules, add a `<meta http-equiv="Content-Security-Policy">` again; `runtime.blocked_by_app_csp` in `potto verify` names what it blocks. |
 | `ICON_PNG_OPTIONAL` | If only an SVG favicon exists and you want a crisp macOS `.app` icon, generate a 512×512 `icon.png` and set `icon = "icon.png"` in `app.toml`. |
 
 ### Performance & Compatibility Tips

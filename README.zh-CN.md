@@ -33,7 +33,7 @@
 
 - **全面 Agent-Native 闭环**：通过 CLI 与 14 项 MCP 工具原生提供不抢焦点的无头运行、确定性契约验收（`potto verify`）、真实 GPU 截图与出错自动回滚，让 Agent 独立完成开发、验证与打包。
 - **告别 `Node.js` 与打包器**：内置 Rust OXC 转译器，只镜像你实际引入的 npm 依赖（React、Vue、Three.js、ECharts、KaTeX 等）并离线锁定。
-- **MB 级产物，毫秒级出包**：同一套源码无需本机 Rust 工具链，**30–60 ms** 输出签名 macOS `.app`（约 1.5 MB）、Windows `.exe`（约 2.4 MB）与静态 Web。
+- **MB 级产物，毫秒级出包**：同一套源码无需本机 Rust 工具链，**30–60 ms** 输出签名 macOS `.app`（约 1.6 MB）、Windows `.exe`（约 2.7 MB）与静态 Web。
 - **开箱即用的原生能力，零 UI 侵入**：权限沙箱化的 `potto:sys` 提供文件读写与 `fs.watch`、SQLite、原生 PTY 终端、随包 Sidecar、多窗口、托盘/菜单/快捷键与流式 HTTP，绝不侵入你的 `<body>`。
 
 ## 快速开始
@@ -53,7 +53,7 @@
 ```
 
 Agent 会在后台自动跑完整个闭环（Apple Silicon macOS 实测）：  
-`check` **7 ms** → 无头 `eval` **386 ms**（热重载 **43 ms**）→ `verify` **~850 ms**（Win11 **~1.8 s**）→ `pack` **30–60 ms**（约 **1.5 MB** `.app` · 约 **2.4 MB** `.exe` · **18 KB** 静态 Web）。
+`check` **7 ms** → 无头 `eval` **386 ms**（热重载 **43 ms**）→ `verify` **~850 ms**（Win11 **~1.8 s**）→ `pack` **30–60 ms**（约 **1.6 MB** `.app` · 约 **2.7 MB** `.exe` · **18 KB** 静态 Web）。
 
 > 需要手动安装（`brew` / `install.sh` / `install.ps1`）或直接调用 CLI / MCP 命令？请查看完整命令、`app.toml` 与 `potto:sys` 参考手册：**[`llms.txt`](llms.txt)**（[在线版](https://potto.aiware.store/llms.txt)）。
 
@@ -77,7 +77,7 @@ Agent 会在后台自动跑完整个闭环（Apple Silicon macOS 实测）：
 | :--- | :--- | :--- | :--- |
 | **本机工具链** | `Node.js` + `npm` | `Node.js` + Rust + 系统 SDK | **单个 `potto` 二进制** |
 | **常见工作区体积** | 300 MB – 1 GB+ | 2 – 20 GB+（`target/` + `node_modules`） | **50 MB 以内**（仅锁定 ESM） |
-| **最小桌面包体积**<sup>*</sup> | 约 100 – 150 MB | 约 3 – 10 MB | **约 1.5 MB `.app` / 约 2.4 MB `.exe`** |
+| **最小桌面包体积**<sup>*</sup> | 约 100 – 150 MB | 约 3 – 10 MB | **约 1.6 MB `.app` / 约 2.7 MB `.exe`** |
 | **构建与打包耗时** | 数十秒 | 数秒至数分钟 | **30–60 ms** |
 | **AI 自动化验收闭环** | 需外挂 Playwright | 需外挂外部工具 | **内置无头 `eval` + `verify` + MCP** |
 | **原生后端能力** | Node.js + C++ 原生模块 | 自定义 Rust 代码 | **`potto:sys`（文件/监听、SQLite、PTY、Sidecar）** |

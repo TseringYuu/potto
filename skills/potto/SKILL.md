@@ -60,6 +60,8 @@ exec = []          # bare binary names only; shells are unconditionally blocked
 pty = false        # false | true (OS shell + exec allowlist) | ["zsh", "bash"]
 net = []           # exact hostnames or *.domain.com
 clipboard = "none" # none | read | write | readwrite
+notify = false     # true for desktop notifications
+shortcut = false   # true for global hotkeys
 events = true
 
 # Optional bundled prebuilt sidecar binaries or multi-file runtime dirs (zero compilation; macOS/Windows)
@@ -69,6 +71,7 @@ events = true
 # windows_x64 = "sidecars/backend-windows-x64.exe"
 # protocol = "jsonl"   # "jsonl" (RPC) | "http" (loopback + auto HTTP/WS CSP) | "raw"
 # restart = "on-failure"
+# entitlements = "srv.plist"  # optional macOS entitlements; by default the binary keeps those it was signed with
 ```
 
 ---
@@ -81,6 +84,8 @@ Add npm ESM packages without Node.js (mirrors offline to `.potto/pkg/` + SHA-256
 potto add --dir <app> react@19.0.0 react-dom@19.0.0 echarts@5.6.0 lucide-react@0.468.0 --json
 potto sync <app> --json
 ```
+
+Commit `potto.lock`. It is binding: files in `.potto/pkg/` that differ are restored, versions behind ranges stay, and other code from the registry is an error until `potto sync --force` accepts it.
 
 **On-Demand Tree-Shaking Best Practice**:
 - Import modular subpaths (`echarts/core`, `echarts/charts`, `echarts/components`, `highlight.js/lib/core`, `antd/es/button`, `date-fns/format`, `lucide-react`) rather than monolithic roots. `potto` scans your TS/JS/JSX/TSX AST via embedded `oxc` to mirror only used modules, prune pure & star barrels, and mirror CSS `@import`/`url()` `.woff2` fonts offline.
@@ -100,15 +105,15 @@ import {
 ```
 
 - **Always guard desktop-only capabilities (`db`, `exec`, `pty`, `sidecar`, `fs.watch`) with `if (env === "desktop")`** and provide a clean Web fallback (e.g., `fs.readText`/`fs.writeText` with `$DATA/...` automatically maps to `localStorage` in Web builds!).
-- **App Paths & Updater (`app`)**: `app.paths()` (`{ appData, home }`), `app.checkUpdate(manifestUrl)` (SemVer check against allowlisted JSON `{ version, notes?, url? }`).
+- **App Paths & Updater (`app`)**: `app.paths()` (`{ appId, name, version, dataDir, cacheDir, appDir }`; the directories are `null` without a file, `exec` or `pty` permission), `app.checkUpdate(manifestUrl)` (SemVer check against allowlisted JSON `{ version, notes?, url? }`).
 - **Filesystem & Native Watcher (`fs`)**: `readText`, `readBytes`, `writeText`, `writeBytes`, `list` (with `mtime_ms`), `glob`, `stat`, `exists`, `dataDir` (`$DATA`), `homeDir`, `rename`, `mkdir`, `trash`, `remove`, `url`, plus native debounced `watch(path, { recursive?, debounceMs?, ignore? })`, `unwatch(id)`, `onWatch(cb)` (macOS FSEvents / Windows `ReadDirectoryChangesW`, reuses `fs_read` sandbox).
-- **SQLite (`db`)**: `exec(sql, params?)`, `query(sql, params?)`, `queryOne(sql, params?)`, `queryExternal(path, sql, params?)` (read-only query against any `$DIALOG`/`$DROPPED`/allowlisted `.db` file).
-- **Network & Streaming SSE (`net`)**: `net.fetch(url, opts)` and true chunked streaming `net.fetchStream(url, opts)` (returns an `AsyncIterable<string>` handle with `.abort()` and `.onChunk(cb)` / `.onDone(cb)` / `.onError(cb)` — zero CORS on desktop, native `fetch` stream on Web).
+- **SQLite (`db`)**: `exec(sql, params?)`, `query(sql, params?)`, `queryOne(sql, params?)`, `queryExternal(path, sql, params?)` (read-only query against any `$DIALOG`/`$DROPPED`/allowlisted `.db` file). One statement per call with `params` and for `query`; `ATTACH` only works with in-memory databases.
+- **Network & Streaming SSE (`net`)**: `net.fetch(url, opts)` and true chunked streaming `net.fetchStream(url, opts)` (returns an `AsyncIterable<string>` handle with `.abort()` and `.onChunk(cb)` / `.onEnd(cb)` / `.onError(cb)` — zero CORS on desktop, native `fetch` stream on Web).
 - **Streaming child processes (`exec`)**: `run`, `which`, `spawn`, `write`, `closeStdin`, `kill`, `onOutput(cb)`, `onExit(cb)` — strict byte-level `\n` framing, enriched GUI `PATH`, allowlisted bare binary names only (shells unconditionally blocked), and automatic child reaping on exit.
 - **Native Interactive PTY (`pty`)**: `spawn({ program?, args?, cwd?, cols?, rows?, env? })`, `write(id, data)`, `resize(id, cols, rows)`, `kill(id)`, `list()`, `onData(cb)`, `onExit(cb)` — POSIX PTY on macOS / ConPTY on Windows, gated by `[permissions].pty` (`true` or allowlist), auto-reaped on exit.
 - **Bundled Sidecar Backends (`sidecar`)**: declare prebuilt Go/Rust/Zig/Python/Node/LSP binaries or multi-file runtime directories (`bundle_dir`) under `[sidecars.<name>]` in `app.toml`; host provides `start`/`stop`/`status`/`list`, `call(name, method, params)` (`protocol = "jsonl"` RPC + push `onMessage`), `fetch(name, path, opts)` (`protocol = "http"` ephemeral `127.0.0.1:<port>` + `X-Potto-Sidecar-Token` + automatic `127.0.0.1` HTTP/WebSocket CSP & `win.open({ url: sc.url })`), and `send(name, data)` (`protocol = "raw"`), with `restart = "on-failure"` and automatic macOS `.app` recursive codesign + Windows `sidecars/`/`.zip`/NSIS bundling (never compiled by potto, never duplicated in `app.pak`).
-- **Multi-Window & Drag-Drop (`win`, `drop`)**: `win.label`, `win.open({ label, title?, url?, width?, height?, resizable?, titlebar? })`, `win.list()`, `win.focus(label?)`, `win.emit(target, event, payload)` (`target`: window label or `"*"`), `win.onMessage(cb)`, `win.setTitle(title, label?)`, `win.resize(w, h, label?)`, `win.setZoom(scale, label?)`, `win.isFullscreen(label?)`, `win.onFullscreenChanged(cb)`, `win.setCloseGuard(enabled, label?)`, `win.onCloseRequested(cb)`, `win.close(label?)`; `drop.onFileDrop(cb)` and `drop.onDragEvent(cb)`.
-- **Native Desktop Chrome (`menu`, `tray`, `shortcut`, `notify`)**: `menu.set(menus)` / `menu.onClick(cb)`; `tray.set({ title?, tooltip?, icon?, items? })` / `tray.remove()` / `tray.onClick(cb)`; `shortcut.register(accel)` / `shortcut.unregister(accel)` / `shortcut.list()` / `shortcut.onTrigger(cb)`; `notify.send({ title, body?, subtitle? })` (graceful no-op / Web Notification fallback on Web).
+- **Multi-Window & Drag-Drop (`win`, `drop`)**: `win.label`, `win.open({ label, title?, url?, width?, height?, resizable?, titlebar? })`, `win.list()`, `win.focus(label?)`, `win.emit(target, event, payload)` (`target`: window label or `"*"`), `win.onMessage(cb)`, `win.setTitle(title, label?)`, `win.resize(w, h, label?)`, `win.setZoom(scale, label?)`, `win.isFullscreen(label?)`, `win.onFullscreenChanged(cb)`, `win.setCloseGuard(enabled, label?)`, `win.onCloseRequested(cb)`, `win.close(label?)`; `drop.onFileDrop(cb)` and `drop.onDragEvent(cb)`. Every HTML page of the app can use `potto:sys`. Links to other sites open in the default browser; `window.open` and `target="_blank"` open no windows, use `win.open`.
+- **Native Desktop Chrome (`menu`, `tray`, `shortcut`, `notify`)**: `menu.set(menus)` / `menu.onClick(cb)`; `tray.set({ title?, tooltip?, icon?, items? })` / `tray.remove()` / `tray.onClick(cb)`; `shortcut.register(accel)` / `shortcut.unregister(accel)` / `shortcut.list()` / `shortcut.onTrigger(cb)`; `notify.send({ title, body?, subtitle? })` (graceful no-op / Web Notification fallback on Web). `shortcut` and `notify` need `true` under `[permissions]`.
 - **Dialogs (`dialog`)**: `openFile({ multiple?, filters?, title? })` (returns `{ path, paths }`), `openDir`, `saveFile` — seamlessly falling back to `<input type="file">` / Blob download on Web.
 
 ---
@@ -144,8 +149,9 @@ potto act --dir <app> key "w+Shift" --hold-ms 400 --json
 potto act --dir <app> mock-dialog /tmp/export.json --json
 potto act --dir <app> eval-js "document.title" --json
 
-# 3. Atomic self-healing edit (auto-rolls back on syntax/runtime/layout error)
+# 3. Atomic self-healing edit (any failure restores the app; exit code 1, `stage` names the step)
 potto patch <app> --file src/App.tsx --target "old" --replace "new" --atomic --inspect --json
+potto rollback <app> [snapshot_id] --json   # `backup` in the output leads back again
 
 # 4. Clean daemon shutdown when done
 potto stop <app> --json
@@ -192,7 +198,7 @@ Visually inspect your PNG screenshot to confirm zero layout glitches, blank char
 ## 5. Multi-Platform Packaging & Local Web Preview
 
 ```bash
-# macOS standalone .app (~1.4 MB / 1.35 MiB potto-runtime stub + app.pak + .icns + ad-hoc codesign)
+# macOS standalone .app (~1.6 MB / 1.54 MiB potto-runtime stub + app.pak + .icns + ad-hoc codesign)
 # Add `--verified` (opt-in gate), `--dmg` (UDZO installer DMG), `--sign <identity>`, `--notarize <profile>`
 potto pack <app> --target macos -o <app>/dist --json
 potto pack <app> --target macos -o <app>/dist --verified --dmg --json
@@ -201,7 +207,7 @@ potto pack <app> --target macos -o <app>/dist --verified --dmg --json
 potto pack <app> --target web -o <app>/dist --json
 potto serve <app>/dist/<name>-web --port 4173
 
-# Windows standalone .exe (~2.4 MB / 2.38 MiB PE overlay + embedded .ico & VS_VERSION_INFO; `--installer` builds NSIS + portable zip)
+# Windows standalone .exe (~2.7 MB / 2.6 MiB PE overlay + embedded .ico & VS_VERSION_INFO; `--installer` builds NSIS + portable zip)
 potto pack <app> --target windows -o <app>/dist --json
 ```
 

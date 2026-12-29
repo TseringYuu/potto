@@ -27,6 +27,7 @@
 
 - `potto` scans your actual ES imports with embedded `oxc_parser` and mirrors only referenced subpaths and named exports into `.potto/pkg/` + `potto.lock`.
 - Barrel re-export modules (such as `lucide-react` and `echarts/charts`) are pruned automatically at sync time, keeping mirrored payloads and final `.app` / Web bundles tiny.
+- `potto.lock` is binding: files that differ from it are restored, and versions behind ranges stay until `POTTO_NO_CACHE=1 potto sync --force` updates them.
 - Downloaded ESM modules are cached globally across projects (`~/Library/Caches/potto/pkg` on macOS, `%LOCALAPPDATA%\potto\pkg` on Windows; override via `POTTO_CACHE_DIR`).
 
 ## Known Non-Goals

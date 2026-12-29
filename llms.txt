@@ -5,15 +5,16 @@ Canonical llms.txt: https://potto.aiware.store/llms.txt
 Repository: https://github.com/TseringYuu/potto
 License: MIT
 Current version: 0.9.0
+Not in that version yet: what `CHANGELOG.md` lists under `Unreleased`, which this file already describes
 Targets: macOS (`.app`, `.dmg`), Windows (`.exe`, portable `.zip`, NSIS installer), Static Web (CSR/SPA)
 
 ## What potto is
 
 `potto` is a minimal, zero-Node, 100% content-agnostic application builder and runtime for macOS, Windows, and Static Web. Like Electron and Tauri, it turns standard web code (HTML, CSS, JS, TS, JSX, TSX) into native desktop applications and static web bundles — without `Node.js`, without `node_modules`, without user-side Rust toolchains, and without injecting any CSS or DOM into `<body>`.
 
-It ships **only two core native binaries** (zero official compiler plugins; macOS `potto-runtime` is `1.35 MiB`, Windows `2.38 MiB`):
+It ships **only two core native binaries** (zero official compiler plugins; macOS `potto-runtime` is `1.54 MiB`, Windows `2.6 MiB`):
 - `potto` (~`5.0 MB` macOS / ~`6.0 MB` Windows): developer & AI-agent CLI + 14-tool MCP server (`init`, `add`, `sync`, `check`, `verify`, `eval`, `inspect`, `act`, `patch`, `rollback`, `events`, `pack`, `migrate`, `plugin`, `serve`, `dev`, `stop`, `mcp`).
-- `potto-runtime` (`1.35 MiB` macOS / `2.38 MiB` Windows): ultra-lean standalone runtime stub embedded into packaged macOS `.app` and Windows `.exe` bundles.
+- `potto-runtime` (`1.54 MiB` macOS / `2.6 MiB` Windows): ultra-lean standalone runtime stub embedded into packaged macOS `.app` and Windows `.exe` bundles.
 - External Plugin Hook Protocol (`potto plugin <list|install|remove|run>`, declared in `app.toml [plugins]`): lets users, communities, or AI agents plug in any external precompiler binary speaking `--plugin-manifest` / `--plugin-run` JSON without bloating `potto` core. Potto does **not** maintain official plugins; see `examples/plugins/potto-plugin-tailwind` for a standalone reference demo.
 
 ### Scope & intentional non-goals
@@ -48,7 +49,7 @@ Installer options:
 - macOS/Unix `install.sh`: `--version v0.9.0`, `--dir <bin_dir>`, `--from-source`, `--skills-only`, `--no-skills`.
 - Windows `install.ps1`: `-Version v0.9.0`, `-InstallDir <bin_dir>`, `-FromSource`, `-SkillsOnly`, `-NoSkills`.
 - Both installers verify `SHA256SUMS.txt` from GitHub Releases.
-- On macOS, `install.sh` also caches the Windows runtime stub at `~/Library/Caches/potto/runtimes/potto-runtime-windows-x64.exe` to enable 5 ms macOS -> Windows `.exe` cross-packing.
+- On macOS, `install.sh` also caches the Windows runtime stub at `~/Library/Caches/potto/runtimes/potto-runtime-v<version>-windows-x64.exe` to enable 5 ms macOS -> Windows `.exe` cross-packing.
 
 ### 2. Build from source (Offline / Custom Build, requires Rust stable)
 
@@ -147,7 +148,7 @@ Always prefer `--json` for structured machine-readable output.
    potto verify my-app --profile migrated --json             # zero-false-positive profile for migrated apps
    potto verify my-app --static-only --json                  # <10 ms static AST/spec/import/asset/CSP/permission/deps proof
    ```
-   By default `--fresh-storage` isolates WebView storage, SQLite, `$DATA`, and relative `./data` writes so consecutive runs never leak state (pass `--keep-storage` to opt out). Writes a source-hash-bound receipt at `.potto/verdict.json` (with `perf`, per-viewport `viewports`, and optional `visual_diff`; never packaged into `.app`/`.exe`/Web) and flags `regression: true` with a `potto rollback` hint if a previously passing verdict regresses.
+   By default `--fresh-storage` isolates WebView storage, SQLite, `$DATA`, and relative `./data` writes so consecutive runs never leak state (pass `--keep-storage` to opt out). Writes a source-hash-bound receipt at `.potto/verdict.json` (with `perf`, per-viewport `viewports`, and optional `visual_diff`; never packaged into `.app`/`.exe`/Web) and flags `regression: true` if a previously passing verdict regresses, with the `potto rollback` command that leads back to the version that passed.
 5. Granular headless launch, inspect, and interaction (when debugging or driving custom flows):
    ```bash
    potto eval my-app --headless --json
@@ -163,10 +164,12 @@ Always prefer `--json` for structured machine-readable output.
    potto act --dir my-app mock-dialog /tmp/sample.json --json
    potto act --dir my-app eval-js "document.title" --json
    ```
-6. Atomic self-healing edits (auto-rolls back to previous snapshot on syntax, runtime, or layout error):
+   A page that has not started after 10 seconds (Windows: 15), for example because of an endless loop, is reported as an error. Fix the code and run `potto eval` again; the session goes on.
+6. Atomic self-healing edits:
    ```bash
    potto patch my-app --file index.html --target "Old" --replace "New" --atomic --inspect --json
    ```
+   When a step fails, the app is back in the state before the edit (`rolled_back: true`) and the exit code is 1. `stage` names the step: `write`, `manifest`, `deps`, `syntax`, `runtime`, `inspect` or `snapshot`. `--no-atomic` keeps the edit; `potto rollback my-app <snapshot_id>` still undoes it. A rollback loses nothing either: `backup` in its output is the snapshot of the state it replaced.
 7. Package for macOS, Windows, and/or Static Web (`--verified` is optional; plain `potto pack` never blocks):
    ```bash
    potto pack my-app --target macos -o dist --verified --json
@@ -175,6 +178,7 @@ Always prefer `--json` for structured machine-readable output.
    potto pack my-app --target web -o dist --verified --json
    potto serve dist/my-app-web --port 4173
    ```
+   `POTTO_SMOKE_TEST=1 "dist/My App.app/Contents/MacOS/<executable>"` (or the `.exe`) starts a packed app without a visible window and quits once its page has started; the exit code is 1 if it did not, or had errors. Look at `warnings` in the output of `pack` for files that could not be included.
 8. Clean up the background headless daemon when done:
    ```bash
    potto stop my-app --json
@@ -186,7 +190,7 @@ Always prefer `--json` for structured machine-readable output.
 
 `potto verify` runs 4 deterministic layers (all isolated in `dev-cli`; zero bytes added to `potto-runtime`):
 1. **Layer 0–1 Static proofs (`oxc` + spec validation)**: `syntax.oxc`, `spec.invalid_contract` (validates viewports, ignore_rects, duplicate contracts, predicates, and action ops even in `--static-only`), `static.missing_local_import`, `static.missing_html_asset`, `csp.no_dynamic_eval` (third-party `.potto/pkg/` is always Advisory), `permissions.undeclared_api` (including static literal `exec`/`net` policy checks), and `deps.unlocked_import`.
-2. **Layer 2 Full-DOM & media runtime invariants**: audits up to 4,000 nodes / depth 32 (decoupled from the compact 160-node DOM tree) checking uncaught runtime exceptions & rejections, protocol-level 4xx/5xx requests (`runtime.missing_local_resource`), `runtime.stylesheet_failed`, `ui.font_load_failed`, `ui.broken_image` (`naturalWidth == 0`, opt-out `data-potto-ignore-image`), `ui.placeholder_leak` (`NaN` / `[object Object]` / `undefined` outside code/editors, opt-out `data-potto-ignore-text`), `ui.empty_root`, automatic solid-color `ui.blank_screenshot` guard, `ui.blank_canvas`, `ui.viewport_overflow_x`, `ui.no_text_truncation`, and overlay-aware `ui.no_overlap` (ignoring intentional overlays, `pointer-events: none`, and `aria-hidden="true"`).
+2. **Layer 2 Full-DOM & media runtime invariants**: audits up to 4,000 nodes / depth 32 (decoupled from the compact 160-node DOM tree) checking uncaught runtime exceptions & rejections, protocol-level 4xx/5xx requests (`runtime.missing_local_resource`), `runtime.stylesheet_failed`, `ui.font_load_failed`, `ui.broken_image` (`naturalWidth == 0`, opt-out `data-potto-ignore-image`), `ui.placeholder_leak` (`NaN` / `[object Object]` / `undefined` outside code/editors, opt-out `data-potto-ignore-text`), `ui.empty_root`, automatic solid-color `ui.blank_screenshot` guard, `ui.blank_canvas`, `ui.viewport_overflow_x`, `ui.no_text_truncation`, and overlay-aware `ui.no_overlap` (ignoring intentional overlays, `pointer-events: none`, and `aria-hidden="true"`). `runtime.blocked_by_app_csp` (a blocker in `strict`) names what a `<meta http-equiv="Content-Security-Policy">` of the app itself has blocked: potto applies such a policy on top of its own.
 3. **Layer 3 Declarative behavioral contracts (`[[contract]]`) + DPR-agnostic visual diff + seeded `--fuzz N`**: evaluates `requires → actions → ensures` with automatic async settle-polling (`requires` up to `wait_for_ms`, default `2500ms`; `ensures`/`assert` up to `ensure_timeout_ms`, default `500ms`), DPR-agnostic `mask_selectors` / `ignore_rects` visual diffing, and seeded fuzz exploration catching both crashes (`fuzz.runtime_exception`) and hidden 404s (`fuzz.missing_resource`).
 4. **Layer 4 Source-bound verdict (`.potto/verdict.json`)**: binds `source_sha256` (auto-refreshed after in-app screenshots/diffs) so optional `potto pack --verified` rejects stale or failing builds.
 
@@ -289,6 +293,8 @@ exec = []                         # bare binary names only; shell interpreters a
 pty = false                       # false | true (OS login shell + exec allowlist) | ["zsh", "bash"]
 net = []                          # exact hostnames or "*.example.com"
 clipboard = "write"               # "none" | "read" | "write" | "readwrite"
+notify = false                    # true for desktop notifications
+shortcut = false                  # true for global hotkeys
 events = true                     # bidirectional GUI <-> Agent event bus
 
 # Optional bundled prebuilt sidecar binaries or multi-file runtime dirs (zero compilation; desktop-only)
@@ -301,6 +307,7 @@ events = true                     # bidirectional GUI <-> Agent event bus
 # auto_start = false              # optional: spawn on host boot
 # restart = "on-failure"          # "never" (default) | "on-failure" (backoff up to 5x)
 # health_path = "/health"         # optional for protocol = "http"
+# entitlements = "srv.plist"      # optional macOS entitlements; by default the binary keeps those it was signed with
 
 [verify]
 profile = "standard"              # optional: "migrated" | "standard" | "strict"
@@ -313,6 +320,9 @@ Permission tokens:
 - `$DIALOG` grants access to paths explicitly chosen by the user via `dialog.openFile` / `openDir` (directory-tree read + write) / `saveFile` (or headless `act mock-dialog`).
 - `$DROPPED` grants read access to paths dropped onto the window via `drop.onFileDrop` / `drop.onDragEvent`.
 - `exec` rejects shells (`sh`, `bash`, `zsh`, `cmd`, `powershell`, `pwsh`, etc.) and path-prefixed commands.
+- `notify` and `shortcut` are off by default. Without them, `notify.send` and `shortcut.register` reject with `PERMISSION_DENIED`, and `potto verify` reports calls as `permissions.undeclared_api`.
+- `fs.homeDir()`, `fs.dataDir()` and the directories in `app.paths()` need `app_data`, `exec`, `pty` or any `fs` permission.
+- Files the app writes to a directory in `fs_write` do not make `potto dev` reload.
 
 ---
 
@@ -330,6 +340,7 @@ Permission tokens:
 - Use standard npm packages (`react`, `preact`, `vue`, `antd`, `echarts`, `recharts`, `three`, `katex`, `highlight.js`, `marked`, `lucide-react`, `zustand`, `zod`, `date-fns`, `@tanstack/react-table`, `d3`, `immer`, `clsx`, `xlsx`, `leaflet`, `mermaid`, `@codemirror/*`, etc.) by declaring them in `[deps]` or running `potto add`. See `docs/compatibility.md` for the live-measured 16/16 compatibility matrix.
 - Downloaded ESM modules are cached globally across projects (`~/Library/Caches/potto/pkg` on macOS, `%LOCALAPPDATA%\potto\pkg` on Windows; override via `POTTO_CACHE_DIR`, disable via `POTTO_NO_CACHE=1`, customize registries via `POTTO_REGISTRY` / `POTTO_FALLBACK_REGISTRY`).
 - Embedded `oxc` parses JS/JSX/TS/TSX ASTs to mirror only actually imported subpaths and dynamic `import()` targets, prunes pure and star barrels locally, bridges dynamic CJS named exports, mirrors CSS `.woff2` fonts offline, and records SHA-256 hashes in `potto.lock`.
+- Commit `potto.lock`: every command that uses the dependencies checks `.potto/pkg/` against it and restores files that differ. A version range, in `[deps]` or within a package, keeps the version it was locked with, also when another package is added; `POTTO_NO_CACHE=1 potto sync --force` moves ranges to their latest version. If the registry has other code for unchanged dependencies, that is an error until `potto sync --force` accepts it.
 - CSS imports (`import "./style.css"` or `import "katex/dist/katex.min.css"`) work natively in both desktop runtime and `potto pack --target web`.
 
 ---
@@ -348,9 +359,9 @@ import {
 | Module | Desktop (`env === "desktop"`, gated by `[permissions]`) | Static Web (`env === "web"`) |
 | :--- | :--- | :--- |
 | `env` | `"desktop"` | `"web"` |
-| `app` | `paths()` (`{ appData, home }`), `checkUpdate(manifestUrl)` (SemVer check against allowlisted JSON `{ version, notes?, url? }`) | `paths()` returns virtual paths; `checkUpdate` uses `fetch` |
-| `fs` | `readText(p)`, `readBytes(p)`, `writeText(p, s)`, `writeBytes(p, b64)`, `list(p?)` (incl. `mtime_ms`), `glob(pat)`, `stat(p)` (incl. `mtime_ms`), `exists(p)`, `dataDir()` (`$DATA`), `homeDir()`, `rename(a, b)`, `mkdir(p)`, `trash(p)` (OS Trash), `remove(p)`, `url(p)`, **`watch(p, { recursive?, debounceMs?, ignore? })`**, **`unwatch(id)`**, **`onWatch(cb)`** (native FSEvents / `ReadDirectoryChangesW`, reuses `fs_read` sandbox) | `localStorage` virtual FS (`$DATA/...`) + picked/dropped `File` handles (`watch` rejects `UNSUPPORTED_IN_WEB`) |
-| `db` | `exec(sql, params?)`, `query(sql, params?)`, `queryOne(sql, params?)`, `queryExternal(path, sql, params?)` (persistent SQLite WAL connection) | Rejects with `UNSUPPORTED_IN_WEB` (guard with `env === "desktop"`) |
+| `app` | `paths()` (`{ appId, name, version, dataDir, cacheDir, appDir }`), `checkUpdate(manifestUrl)` (SemVer check against allowlisted JSON `{ version, notes?, url? }`) | `paths()` returns virtual paths; `checkUpdate` uses `fetch` |
+| `fs` | `readText(p)`, `readBytes(p)`, `writeText(p, s)`, `writeBytes(p, b64)`, `list(p?)` (incl. `mtime_ms`), `glob(pat)`, `stat(p)` (incl. `mtime_ms`), `exists(p)`, `dataDir()` (`$DATA`), `homeDir()`, `rename(a, b)`, `mkdir(p)`, `trash(p)` (OS Trash; rejects if the file cannot go there), `remove(p)`, `url(p)` (for `<img>`, `<video>`, `<audio>` and `fetch`, with `Range` support), **`watch(p, { recursive?, debounceMs?, ignore? })`**, **`unwatch(id)`**, **`onWatch(cb)`** (native FSEvents / `ReadDirectoryChangesW`, reuses `fs_read` sandbox) | `localStorage` virtual FS (`$DATA/...`) + picked/dropped `File` handles (`watch` rejects `UNSUPPORTED_IN_WEB`) |
+| `db` | `exec(sql, params?)`, `query(sql, params?)`, `queryOne(sql, params?)`, `queryExternal(path, sql, params?)` (persistent SQLite WAL connection; one statement per call with `params` and for `query`, `ATTACH` only for in-memory databases) | Rejects with `UNSUPPORTED_IN_WEB` (guard with `env === "desktop"`) |
 | `dialog` | `openFile({ multiple?, filters?, title? })` (`{ path, paths }`), `openDir(opts?)`, `saveFile(opts?)` (grants `$DIALOG`; testable via `act mock-dialog`) | `<input type="file">` (incl. `multiple`) / Blob download |
 | `clipboard` | `readText()`, `writeText(text)` | `navigator.clipboard` |
 | `exec` | `run(prog, args?, opts?)`, `which(prog)`, `spawn(prog, args?, opts?)`, `write(id, data)`, `closeStdin(id)`, `kill(id)`, `onOutput(cb)`, `onExit(cb)` (allowlisted bare names only, shells blocked, enriched GUI PATH, reaped on exit) | Rejects with `UNSUPPORTED_IN_WEB` |
@@ -364,7 +375,7 @@ Developers only describe the app or features they want — **do NOT ask them abo
 - **Interactive terminal**: enable `[permissions].pty = true` and wire `potto:sys` `pty` (`spawn`/`write`/`resize`/`kill`/`onData`).
 - **Real-time file / workspace sync**: use `potto:sys` `fs.watch` / `onWatch`.
 - **Full-fidelity heavy backend / extension host / LSP / local AI runtime** (e.g. migrating VS Code with `vscode-reh-web`, custom Rust/Go/Python server, Node `.vsix` host): **preserve real upstream code** instead of silently faking a toy clone — build/bundle the upstream runtime under `[sidecars.<name>]` (single binary or `bundle_dir`, `protocol = "jsonl"` for RPC or `"http"` for HTTP/WebSocket). `potto` handles loopback ports, tokens (`POTTO_SIDECAR_TOKEN`), HTTP/WS CSP, macOS `NSAllowsLocalNetworking`, crash restarts, macOS recursive codesigning, Windows `.zip`/NSIS packaging, and shutdown cleanup automatically. For full-screen HTTP sidecars that authenticate via `SameSite=Lax` cookies (e.g. VS Code Server), navigate top-level via `window.location.replace(info.url + '?tkn=' + encodeURIComponent(info.token))` instead of a cross-origin `<iframe>` (`potto` auto-injects `window.potto` and `potto verify` on loopback top-level pages; set `[verify] wait_for = ".your-app-root"` in `potto.verify.toml` so initial DOM auditing waits until the redirected app mounts).
-| `net` | `fetch(url, opts?)` (allowlisted hosts, SSRF redirect check, 8 MB cap), `fetchStream(url, opts?)` (true chunked SSE `AsyncIterable<string>` handle with `.abort()`/`.onChunk`/`.onDone`/`.onError`, zero CORS) | `window.fetch` / `ReadableStream` SSE |
+| `net` | `fetch(url, opts?)` (allowlisted hosts, SSRF redirect check, 8 MB cap), `fetchStream(url, opts?)` (true chunked SSE `AsyncIterable<string>` handle with `.abort()`/`.onChunk`/`.onEnd`/`.onError`, also as options; `.onDone` is the same as `.onEnd`; zero CORS) | `window.fetch` / `ReadableStream` SSE |
 | `win` | `label`, `open({ label, title?, url?, width?, height?, resizable?, titlebar? })`, `list()`, `focus(label?)`, `emit(target, event, payload)`, `onMessage(cb)`, `setTitle(title, label?)`, `resize(w, h, label?)`, `setZoom(scale, label?)`, `isFullscreen(label?)`, `onFullscreenChanged(cb)`, `setCloseGuard(bool, label?)`, `onCloseRequested(cb)`, `startDragging()`, `toggleMaximize()`, `close(label?)` (auto drag on `[data-potto-drag-region]` / `[data-tauri-drag-region]` / `-webkit-app-region: drag`) | `document.title` / `fullscreenElement` / CSS zoom / `BroadcastChannel` |
 | `menu` | `set(menus)`, `onClick(cb)` (native application menu bar) | Graceful no-op |
 | `tray` | `set({ title?, tooltip?, icon?, items? })`, `remove()`, `onClick(cb)` (native system tray / status bar) | Graceful no-op |
@@ -373,12 +384,18 @@ Developers only describe the app or features they want — **do NOT ask them abo
 | `drop` | `onFileDrop((paths, pos) => ...)` and `onDragEvent((ev) => ...)` (`enter`/`over`/`drop`/`leave`; grants `$DROPPED`) | Browser drag-and-drop `DataTransfer` |
 | `events` | `emit(action, payload?)`, `on((evt) => ...)` | In-page event bus |
 
+Pages and windows:
+- Every HTML page of the app can use `potto:sys`, in windows and in same-origin frames, and so can the page of an HTTP sidecar that fills a window. In a frame from another origin, calls reject with `UNSUPPORTED_IN_FRAME`.
+- Links to other sites (`http`, `https`, `mailto`, `tel`) open in the default browser and leave the window as it is; in headless mode they only log a warning. `window.open` and `target="_blank"` open no windows of the app: use `win.open`.
+- When a page reloads, navigates or its window closes, the processes, terminals, watchers and streams it started end, and its close guard is off. Sidecars go on until `sidecar.stop` or the end of the app.
+- With `win.setCloseGuard(true)`, `win.onCloseRequested` also hears about quitting on macOS (Cmd+Q, Dock, logout).
+
 ---
 
 ## Packaging & Web Preview
 
 ```bash
-# macOS standalone .app (~1.4 MB / 1.35 MiB potto-runtime + app.pak + .png->.icns + ad-hoc codesign)
+# macOS standalone .app (~1.6 MB / 1.54 MiB potto-runtime + app.pak + .png->.icns + ad-hoc codesign)
 potto pack <dir> --target macos -o dist --verified --json
 
 # macOS distribution DMG + Apple Developer ID codesign + notarization
@@ -390,7 +407,7 @@ potto pack <dir> --target windows -o dist --verified --installer --json
 # Static Web SPA (transpiled JS, materialized CSS shims, embedded web_bridge.js, offline __pkg__)
 potto pack <dir> --target web -o dist --verified --json
 
-# Zero-Node HTTP/1.1 static preview server with SPA fallback and symlink containment
+# Zero-Node HTTP/1.1 static preview server with SPA fallback and symlink containment (hidden files are not served)
 potto serve dist/<name>-web --port 4173
 ```
 
@@ -398,7 +415,14 @@ Windows runtime stub resolution order when cross-packing from macOS:
 1. `--runtime <path/to/potto-runtime.exe>`
 2. `POTTO_WINDOWS_RUNTIME` environment variable
 3. Sibling `potto-runtime.exe` next to `potto`
-4. `~/Library/Caches/potto/runtimes/potto-runtime-windows-x64.exe`
+4. `~/Library/Caches/potto/runtimes/potto-runtime-v<version>-windows-x64.exe`; `--download-runtime` puts it there
+
+The runtime has to be of the same version as `potto`. A download is checked against the `SHA256SUMS.txt` of the release. For another source, set `POTTO_WINDOWS_RUNTIME_URL` and, unless there is a `SHA256SUMS.txt` next to the file, `POTTO_WINDOWS_RUNTIME_SHA256`.
+
+Good to know:
+- **macOS signing**: if `--sign`, `--notarize` or stapling fails, so does `potto pack`. The parts of a sidecar are signed before the app, with the entitlements they had or those of `[sidecars.<name>] entitlements`.
+- **Windows signing**: run `signtool` on the finished `.exe`; the app keeps working. If a packed app cannot start, for example without the WebView2 Runtime, it says so in a dialog.
+- **Static Web**: the output works at the root of a host and in a subdirectory. Every HTML page gets the browser version of `potto:sys`.
 
 ---
 
@@ -418,6 +442,8 @@ Automatically handled:
 - Rewrites `tsconfig` / `vite.config` `@/*` path aliases to relative imports.
 - Converts `.env` `VITE_*` / `NEXT_PUBLIC_*` variables and `import.meta.env` references.
 - Rewrites `.json` imports and static asset imports; copies `public/` assets cleanly.
+- Removes a `<meta http-equiv="Content-Security-Policy">` that was written for the previous platform (`HTML_CSP_REMOVED` in `todos[]`).
+- Without `--out`, the project is changed in place. The original of every file that is changed or removed goes to `backup_dir` (`.potto/migrate-backup`) first.
 - Emits structured `todos[]` (plus `user_decision_required` when Tailwind CSS is detected so the agent asks the user whether to refactor CSS or attach an optional external `[plugins]` precompiler), and writes `[verify] profile = "migrated"` into `app.toml` so verification never falsely blocks legacy code.
 
 After migration, run `potto sync` -> `potto verify --screenshot shot.png` -> `potto pack`.
@@ -431,21 +457,21 @@ Every CLI subcommand supports `-h` / `--help` and `--json`.
 | CLI Command | MCP Tool | Purpose |
 | :--- | :--- | :--- |
 | `potto init [dir] [--template minimal\|ts\|react] [--name <t>]` | `potto_init` | Scaffold a zero-Node app with native CSS, `potto.verify.toml`, and `.potto/potto-sys.d.ts` |
-| `potto add [--dir <d>] <pkg[@ver]...>` | `potto_add` | Add npm ESM package(s) to `[deps]` and mirror offline to `.potto/pkg/` + `potto.lock` |
-| `potto sync [dir] [--force]` | `potto_sync` | Sync `[deps]` with AST on-demand tree-shaking and cross-project offline cache |
+| `potto add [--dir <d>] <pkg[@ver]...>` | `potto_add` | Add npm ESM package(s) to `[deps]` and mirror offline to `.potto/pkg/` + `potto.lock` (other packages keep their version, `app.toml` its comments) |
+| `potto sync [dir] [--force]` | `potto_sync` | Sync `[deps]` with AST on-demand tree-shaking and cross-project offline cache; `--force` accepts dependencies that have changed since `potto.lock` |
 | `potto check [dir]` | `potto_check` | Validate `app.toml` schema, permissions, and JS/JSX/TS/TSX syntax |
 | `potto verify [dir] [--profile <p>] [--static-only] [--viewport <WxH>] [--fuzz <n>] [--seed <s>] [--initial-screenshot <png>] [--screenshot <png>] [--baseline <png>] [--max-diff-pct <f>] [--diff-out <png>] [--wait-ms <n>] [--fresh-storage\|--keep-storage]` | `potto_verify` | Contract-first static + headless runtime verification, media/blank-screen guards, perf probes, DPR-agnostic visual diff, `[[contract]]`, and `.potto/verdict.json` |
 | `potto eval [dir] [--headless\|--visible]` | `potto_eval` | Snapshot + launch or hot-reload persistent WebView session |
 | `potto inspect [dir] [--screenshot <png>]` | `potto_inspect` | Shadow-piercing DOM/ARIA/geometry audit + native GPU PNG screenshot |
 | `potto act [--dir <d>] <op> ...` | `potto_act` | `click [--pointer]`, `drag`, `type`, `set`, `key [--hold-ms]`, `scroll`, `resize`, `mock-dialog`, `eval-js` |
-| `potto patch [dir] --file <rel> --target <t> --replace <r> [--atomic] [--inspect]` | `potto_patch` | Atomic file edit with eval/inspect and auto-rollback on error |
-| `potto rollback [dir] [snapshot_id]` | `potto_rollback` | Restore a previous snapshot and hot-reload |
+| `potto patch [dir] --file <rel> --target <t> --replace <r> [--atomic] [--inspect]` | `potto_patch` | Atomic file edit with eval/inspect and auto-rollback on any failure (exit code 1) |
+| `potto rollback [dir] [snapshot_id]` | `potto_rollback` | Restore a snapshot, by default the one before the current state, and hot-reload; `backup` is the snapshot of the current state |
 | `potto events [dir] [--wait-ms <n>\|--push <json>]` | `potto_events` | Drain GUI -> Agent events or push Agent -> GUI events |
 | `potto pack [dir] --target <macos\|windows\|web> [-o <dir>] [--runtime <bin>] [--sign <id>] [--notarize <profile>] [--dmg] [--installer] [--verified]` | `potto_pack` | Zero-compiler bundle to macOS `.app`/`.dmg`, Windows `.exe`/`.zip`/NSIS installer, or static Web (optional `--verified` verdict gate) |
 | `potto migrate [src] [--out <dst>] [--dry-run] [--no-sync]` | `potto_migrate` | Migrate a Node.js + Vite + React/Preact/Vue app to zero-Node `potto` |
 | `potto plugin <list\|install\|remove\|run> [args]` | `potto_plugin` | Manage optional external precompile plugins (`--plugin-manifest` / `--plugin-run`) |
-| `potto serve [dir] [--port 4173]` | — | Zero-Node static Web preview server with SPA fallback |
-| `potto dev [dir]` | — | Visible native window with automatic file-change hot-reload |
+| `potto serve [dir] [--port 4173]` | — | Zero-Node static Web preview server with SPA fallback, without hidden files and CORS headers |
+| `potto dev [dir]` | — | Visible native window with automatic file-change hot-reload; ends a session of the same app that is already running |
 | `potto stop [dir]` | — | Stop the background headless session daemon |
 | `potto mcp` | — | JSON-RPC 2.0 MCP server over stdio (14 tools) |
 
