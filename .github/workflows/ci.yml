@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  # A release has to pass as well.
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   check-and-test:
@@ -14,19 +19,23 @@ jobs:
         include:
           - os: macos-15
             runtime_bin: potto-runtime
+            runtime_args: --bin potto-runtime --no-default-features
             pack_target: macos
             max_runtime_bytes: 2097152
           - os: windows-latest
             runtime_bin: potto-runtime.exe
+            runtime_args: --bin potto-runtime --no-default-features --features sqlite-bundled
             pack_target: windows
             max_runtime_bytes: 3670016
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      # Actions are pinned to a commit, since a tag can be moved to other code.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Check formatting (rustfmt)
         run: cargo fmt --check
@@ -58,22 +67,26 @@ jobs:
       - name: Run unit tests (bins)
         run: cargo test --locked --bins
 
+      # Packed apps run this build: other features, and system libraries in place of bundled ones.
+      - name: Run unit tests (potto-runtime)
+        run: cargo test --locked ${{ matrix.runtime_args }}
+
       - name: Run live WebView E2E tests (verify_e2e)
         run: cargo test --locked --test verify_e2e -- --test-threads=2
 
       - name: Run clippy (-D warnings)
-        run: cargo clippy --all-targets -- -D warnings
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked ${{ matrix.runtime_args }} --all-targets -- -D warnings
 
       - name: Build dev CLI & standalone runtime stub
         shell: bash
         run: |
           set -euo pipefail
           cargo build --release --locked --bin potto
-          if [[ "${{ matrix.os }}" == windows-* ]]; then
-            cargo build --release --locked --bin potto-runtime --no-default-features --features sqlite-bundled
-          else
-            cargo build --release --locked --bin potto-runtime --no-default-features
-          fi
+          cargo build --release --locked ${{ matrix.runtime_args }}
 
       - name: Check potto-runtime binary size budget
         shell: bash
@@ -89,6 +102,19 @@ jobs:
             exit 1
           fi
 
+      # Packed apps promise to start on macOS 13.3, which comes with SQLite 3.39. A function that is
+      # newer than that keeps them from starting there, but not on the system of this runner.
+      - name: Check that potto-runtime gets along with the SQLite of macOS 13.3
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          nm -u target/release/potto-runtime > undefined.txt
+          grep -q _sqlite3_open_v2 undefined.txt
+          if grep -E '_sqlite3_(is_interrupted|stmt_explain|[gs]et_clientdata|setlk_timeout|db_status64|carray_bind)' undefined.txt; then
+            echo "::error::potto-runtime needs a newer SQLite than macOS 13.3 has"
+            exit 1
+          fi
+
       - name: Headless WebView E2E verify & verified pack
         shell: bash
         run: |
@@ -96,6 +122,34 @@ jobs:
           TMP_APP=$(mktemp -d)
           ./target/release/potto init "$TMP_APP" --template minimal --name "CI Smoke" --id "dev.potto.cismoke" --no-sync --json
           ./target/release/potto verify "$TMP_APP" --json
-          ./target/release/potto pack "$TMP_APP" --target "${{ matrix.pack_target }}" --verified --json
+          ./target/release/potto pack "$TMP_APP" --target "${{ matrix.pack_target }}" --verified --json | tee packed.json
           ./target/release/potto pack "$TMP_APP" --target web --verified --json
           ./target/release/potto stop "$TMP_APP" --json
+
+          APP=$(jq -r .output packed.json | tr -d '\r')
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            codesign --verify --deep --strict "$APP"
+            APP="$APP/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Contents/Info.plist")"
+          fi
+          echo "PACKED_APP=$APP" >> "$GITHUB_ENV"
+
+      # `POTTO_SMOKE_TEST` keeps the window hidden and ends the app once its page has started.
+      - name: Start the packed app
+        shell: bash
+        timeout-minutes: 5
+        run: POTTO_SMOKE_TEST=1 "$PACKED_APP"
+
+      # A signature goes to the end of the file, where the app looks for its contents.
+      - name: Sign the packed app (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=potto CI" -CertStoreLocation Cert:\CurrentUser\My
+          Set-AuthenticodeSignature $env:PACKED_APP $certificate
+          if (-not (Get-AuthenticodeSignature $env:PACKED_APP).SignerCertificate) { throw "The app was not signed" }
+
+      - name: Start the signed app (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        timeout-minutes: 5
+        run: POTTO_SMOKE_TEST=1 "$PACKED_APP"
