@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
-## [Unreleased]
+## [0.10.0] - 2026-12-29
 
 Fixes from a review of the whole repository: who may call `potto:sys`, failures that were reported as `ok: true`, and code that only packaged apps run and no test covered. `potto-runtime` is **1.54 MiB** on macOS arm64.
 

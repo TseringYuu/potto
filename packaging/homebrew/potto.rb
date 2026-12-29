@@ -1,8 +1,8 @@
-# Homebrew Formula for TseringYuu/homebrew-tap (synced with GitHub Release v0.9.0 SHA256SUMS.txt)
+# Homebrew Formula for TseringYuu/homebrew-tap (synced with GitHub Release v0.10.0 SHA256SUMS.txt)
 class Potto < Formula
   desc "Minimal zero-Node app builder and runtime (macOS, Windows & Web)"
   homepage "https://potto.aiware.store"
-  version "0.9.0"
+  version "0.10.0"
   license "MIT"
 
   on_macos do
