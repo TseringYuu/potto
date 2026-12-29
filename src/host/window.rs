@@ -3,6 +3,7 @@ use crate::core::deps;
 use crate::core::manifest::{AppManifest, TitlebarStyle};
 use crate::core::pak::{PakArchive, StandaloneLock, LOCK_FILE_NAME};
 use crate::core::policy::{resolve_app_data_dir, PermissionPolicy};
+use crate::host::navigation::{is_own_page, Gatekeeper};
 use crate::host::protocol::handle_protocol_request;
 #[cfg(feature = "dev-cli")]
 use crate::host::protocol::INSPECT_JS;
@@ -28,6 +29,7 @@ use std::path::PathBuf;
 #[cfg(feature = "dev-cli")]
 use std::sync::Mutex;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 #[cfg(feature = "dev-cli")]
 use std::time::Instant;
 use tao::dpi::LogicalSize;
@@ -44,15 +46,14 @@ use wry::WebViewBuilderExtWindows;
 use wry::{WebView, WebViewBuilder};
 
 #[cfg(target_os = "macos")]
-use tao::platform::macos::WindowBuilderExtMacOS;
-#[cfg(all(target_os = "macos", feature = "dev-cli"))]
-use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS, WindowBuilderExtMacOS};
 
 const MAX_WINDOWS: usize = 12;
 
 struct WindowSlot {
     window: Window,
     webview: WebView,
+    has_page: bool,
     close_guard: bool,
     last_fullscreen: bool,
 }
@@ -73,19 +74,68 @@ impl WindowManager {
             WindowSlot {
                 window,
                 webview,
+                has_page: false,
                 close_guard: false,
                 last_fullscreen,
             },
         );
     }
 
-    fn remove(&mut self, label: &str) -> Option<WindowSlot> {
+    /// Closes a window and ends everything its page had started.
+    fn close(&mut self, label: &str) {
         if let Some(slot) = self.slots.remove(label) {
             self.id_to_label.remove(&slot.window.id());
-            Some(slot)
-        } else {
-            None
+            crate::sys::release_page(label);
+            self.update_quit_guard();
         }
+    }
+
+    /// Gives a window a new web view, which starts over with nothing left of the previous page.
+    #[cfg(feature = "dev-cli")]
+    fn replace_webview(
+        &mut self,
+        label: &str,
+        build: impl FnOnce(&Window) -> anyhow::Result<WebView>,
+    ) -> anyhow::Result<()> {
+        let slot = self
+            .slots
+            .remove(label)
+            .ok_or_else(|| anyhow!("{label} window closed"))?;
+        self.id_to_label.remove(&slot.window.id());
+        crate::sys::release_page(label);
+        // On Windows, a window can only take the next web view once this one is gone.
+        drop(slot.webview);
+        let webview = build(&slot.window)?;
+        self.insert(label.to_string(), slot.window, webview);
+        self.update_quit_guard();
+        Ok(())
+    }
+
+    fn set_close_guard(&mut self, label: &str, enabled: bool) {
+        if let Some(slot) = self.slots.get_mut(label) {
+            slot.close_guard = enabled;
+            self.update_quit_guard();
+        }
+    }
+
+    fn update_quit_guard(&self) {
+        #[cfg(target_os = "macos")]
+        crate::host::macos_hooks::require_consent_to_quit(
+            self.slots.values().any(|slot| slot.close_guard),
+        );
+    }
+
+    /// Lets the page of a guarded window decide whether to close. Returns `false` if the window
+    /// has no guard.
+    fn ask_to_close(&self, label: &str) -> bool {
+        let guarded = self.slots.get(label).is_some_and(|slot| slot.close_guard);
+        if guarded {
+            self.eval_target(
+                Some(label),
+                "window.__pottoInternal && window.__pottoInternal.dispatchWindowEvent({type:'close_requested'});",
+            );
+        }
+        guarded
     }
 
     fn label_for_id(&self, id: WindowId) -> Option<String> {
@@ -140,7 +190,32 @@ struct WindowSpec<'a> {
     initial_url: &'a str,
 }
 
-pub fn run_standalone(pak: PakArchive) -> anyhow::Result<()> {
+impl<'a> WindowSpec<'a> {
+    fn main(
+        manifest: &'a AppManifest,
+        initial_url: &'a str,
+        headless: bool,
+        incognito: bool,
+    ) -> Self {
+        Self {
+            label: "main",
+            title: &manifest.name,
+            width: manifest.window.width,
+            height: manifest.window.height,
+            min_width: manifest.window.min_width,
+            min_height: manifest.window.min_height,
+            resizable: manifest.window.resizable,
+            titlebar: manifest.window.titlebar,
+            background: manifest.window_background_rgba(),
+            headless,
+            incognito,
+            initial_url,
+        }
+    }
+}
+
+/// With `smoke_test` the app stays hidden, and quits once its page has started.
+pub fn run_standalone(pak: PakArchive, smoke_test: bool) -> anyhow::Result<()> {
     let raw_toml = pak
         .get_text("app.toml")
         .ok_or_else(|| anyhow!("embedded app.pak is missing app.toml"))?;
@@ -158,7 +233,14 @@ pub fn run_standalone(pak: PakArchive) -> anyhow::Result<()> {
         &manifest.permissions,
         app_data_dir.clone(),
     )?;
-    run_standalone_loop(app_data_dir, manifest, policy, import_map, Arc::new(pak))
+    run_standalone_loop(
+        app_data_dir,
+        manifest,
+        policy,
+        import_map,
+        Arc::new(pak),
+        smoke_test,
+    )
 }
 
 fn build_window_and_webview<T: 'static>(
@@ -174,6 +256,11 @@ fn build_window_and_webview<T: 'static>(
         .with_resizable(spec.resizable);
     if spec.headless {
         wb = wb.with_focused(false).with_focusable(false);
+        // A session needs its window on screen to take pictures of it, so that one only becomes
+        // transparent. The smoke test of a packed app takes none.
+        if shared.read().is_ok_and(|state| state.pak.is_some()) {
+            wb = wb.with_visible(false);
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -192,9 +279,25 @@ fn build_window_and_webview<T: 'static>(
         // declared viewport on Frame 1.
         window.set_inner_size(LogicalSize::new(spec.width, spec.height));
     }
+    let webview = build_webview(&window, proxy, shared, spec)?;
+    Ok((window, webview))
+}
+
+fn build_webview(
+    window: &Window,
+    proxy: &EventLoopProxy<HostEvent>,
+    shared: &Arc<RwLock<SharedAppState>>,
+    spec: &WindowSpec<'_>,
+) -> anyhow::Result<WebView> {
     let proto_state = shared.clone();
+    let proto_proxy = proxy.clone();
+    let gatekeeper = Gatekeeper::new(shared, proxy, spec.label);
+    let ipc_gatekeeper = gatekeeper.clone();
+    let new_window_gatekeeper = gatekeeper.clone();
     let ipc_proxy = proxy.clone();
     let ipc_label = spec.label.to_string();
+    let page_proxy = proxy.clone();
+    let page_label = spec.label.to_string();
     let drop_state = shared.clone();
     let drop_proxy = proxy.clone();
     let drop_label = spec.label.to_string();
@@ -244,13 +347,28 @@ fn build_window_and_webview<T: 'static>(
     let mut builder = base_builder
         .with_initialization_script(&init_label_script)
         .with_asynchronous_custom_protocol(PROTOCOL_SCHEME.into(), move |_id, req, resp| {
-            handle_protocol_request(proto_state.clone(), req, resp);
+            handle_protocol_request(proto_state.clone(), &proto_proxy, req, resp);
         })
         .with_ipc_handler(move |req| {
+            if !ipc_gatekeeper.accepts_messages_from(&req.uri().to_string()) {
+                return;
+            }
             let _ = ipc_proxy.send_event(HostEvent::WebViewIpc {
                 label: ipc_label.clone(),
                 raw: req.into_body(),
             });
+        })
+        .with_navigation_handler(move |url| gatekeeper.lets_window_load(&url))
+        .with_new_window_req_handler(move |url, _features| {
+            new_window_gatekeeper.handle_new_window(&url);
+            wry::NewWindowResponse::Deny
+        })
+        .with_on_page_load_handler(move |event, _url| {
+            if matches!(event, wry::PageLoadEvent::Started) {
+                let _ = page_proxy.send_event(HostEvent::PageCommitted {
+                    label: page_label.clone(),
+                });
+            }
         })
         .with_drag_drop_handler(move |ev| {
             match ev {
@@ -329,14 +447,19 @@ fn build_window_and_webview<T: 'static>(
         builder = builder.with_background_color(rgba);
     }
 
-    let webview = builder.build(&window)?;
+    let webview = builder.build(window)?;
     #[cfg(target_os = "macos")]
     {
+        crate::host::macos_hooks::watch_navigations(&webview);
         if let Some(rgba) = spec.background {
             crate::host::macos_menu::apply_window_background(&webview, rgba);
         }
     }
-    Ok((window, webview))
+    #[cfg(feature = "dev-cli")]
+    if spec.headless {
+        platform::apply_headless_window_style(&webview);
+    }
+    Ok(webview)
 }
 
 fn open_child_window<T: 'static>(
@@ -378,15 +501,13 @@ fn open_child_window<T: 'static>(
     let origin = app_origin_for_id(&manifest.id);
 
     let raw_url = options.get("url").and_then(Value::as_str).unwrap_or("/");
-    let is_active_sidecar_http = crate::sys::sidecar::is_active_http_sidecar_url(raw_url);
-    if raw_url.contains("://") && !raw_url.starts_with(&origin) && !is_active_sidecar_http {
+    let full_url = if is_own_page(raw_url, &origin) {
+        raw_url.to_string()
+    } else if raw_url.contains("://") {
         return Err(
             "child window url must be a relative path within the app origin or an active HTTP sidecar url"
                 .into(),
         );
-    }
-    let full_url = if raw_url.starts_with(&origin) || is_active_sidecar_http {
-        raw_url.to_string()
     } else {
         let rel = raw_url.trim_start_matches("./");
         if rel.starts_with('/') {
@@ -446,20 +567,12 @@ fn open_child_window<T: 'static>(
     };
     let (win, wv) =
         build_window_and_webview(target, proxy, shared, &spec).map_err(|e| e.to_string())?;
-    #[cfg(feature = "dev-cli")]
-    if headless {
-        platform::apply_headless_window_style(&wv);
-    }
     wm.insert(label.clone(), win, wv);
     Ok(json!({ "ok": true, "label": label, "url": full_url, "alreadyOpen": false }))
 }
 
 fn cleanup_all_resources() {
-    crate::sys::exec::kill_all_blocking();
-    crate::sys::pty::kill_all_blocking();
-    crate::sys::watch::stop_all_blocking();
-    crate::sys::sidecar::stop_all_blocking();
-    crate::sys::net::abort_all_blocking();
+    crate::sys::shut_down();
     #[cfg(target_os = "macos")]
     {
         crate::host::macos_menu::remove_tray();
@@ -487,6 +600,30 @@ fn handle_common_host_event<T: 'static>(
             wm.eval_target(label.as_deref(), &script);
             None
         }
+        HostEvent::AssetReady {
+            responder,
+            response,
+        } => {
+            responder.respond(response);
+            None
+        }
+        HostEvent::PageCommitted { label } => {
+            let slot = wm.slots.get_mut(&label);
+            // Another window may already have set a guard for the first page.
+            if slot.is_some_and(|slot| std::mem::replace(&mut slot.has_page, true)) {
+                crate::sys::release_page(&label);
+                // Nobody would answer `close_requested` any more.
+                wm.set_close_guard(&label, false);
+            }
+            None
+        }
+        #[cfg(target_os = "macos")]
+        HostEvent::QuitRequested => {
+            for label in wm.labels() {
+                wm.ask_to_close(&label);
+            }
+            None
+        }
         HostEvent::SetTitle { label, title } => {
             if let Some(slot) = wm.slots.get(&label) {
                 slot.window.set_title(&title);
@@ -510,9 +647,7 @@ fn handle_common_host_event<T: 'static>(
             None
         }
         HostEvent::SetCloseGuard { label, enabled } => {
-            if let Some(slot) = wm.slots.get_mut(&label) {
-                slot.close_guard = enabled;
-            }
+            wm.set_close_guard(&label, enabled);
             None
         }
         HostEvent::StartDragging { label } => {
@@ -722,13 +857,20 @@ fn run_standalone_loop(
     policy: PermissionPolicy,
     import_map: BTreeMap<String, String>,
     pak: Arc<PakArchive>,
+    smoke_test: bool,
 ) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
 
-    let event_loop: EventLoop<HostEvent> = EventLoopBuilder::<HostEvent>::with_user_event().build();
+    #[allow(unused_mut)]
+    let mut event_loop: EventLoop<HostEvent> =
+        EventLoopBuilder::<HostEvent>::with_user_event().build();
+    #[cfg(target_os = "macos")]
+    if smoke_test {
+        event_loop.set_activation_policy(ActivationPolicy::Accessory);
+    }
     let proxy = event_loop.create_proxy();
 
     let events = Arc::new(EventBus::new());
@@ -742,7 +884,8 @@ fn run_standalone_loop(
         import_map,
         session_token: Uuid::new_v4().simple().to_string(),
         reload_epoch: 1,
-        headless: false,
+        headless: smoke_test,
+        io: rt.handle().clone(),
         #[cfg(feature = "dev-cli")]
         mock_dialogs: Arc::new(Mutex::new(VecDeque::new())),
         #[cfg(feature = "dev-cli")]
@@ -751,24 +894,22 @@ fn run_standalone_loop(
 
     let initial_origin = app_origin_for_id(&manifest.id);
     let main_url = format!("{initial_origin}/");
-    let main_spec = WindowSpec {
-        label: "main",
-        title: &manifest.name,
-        width: manifest.window.width,
-        height: manifest.window.height,
-        min_width: manifest.window.min_width,
-        min_height: manifest.window.min_height,
-        resizable: manifest.window.resizable,
-        titlebar: manifest.window.titlebar,
-        background: manifest.window_background_rgba(),
-        headless: false,
-        incognito: false,
-        initial_url: &main_url,
-    };
+    let main_spec = WindowSpec::main(&manifest, &main_url, smoke_test, false);
     crate::sys::sidecar::boot_auto_start(&rt, shared.clone(), proxy.clone());
     let (window, webview) = build_window_and_webview(&event_loop, &proxy, &shared, &main_spec)?;
     #[cfg(target_os = "macos")]
-    crate::host::macos_menu::install_default_menu(&manifest.name);
+    if !smoke_test {
+        crate::host::macos_menu::install_default_menu(&manifest.name);
+        crate::host::macos_hooks::watch_quit(&proxy);
+    }
+    if smoke_test {
+        rt.spawn(async {
+            tokio::time::sleep(SMOKE_TEST_TIMEOUT).await;
+            eprintln!("potto: the page did not start in {SMOKE_TEST_TIMEOUT:?}");
+            cleanup_all_resources();
+            std::process::exit(1);
+        });
+    }
 
     let mut wm = WindowManager::default();
     wm.insert("main".into(), window, webview);
@@ -782,17 +923,13 @@ fn run_standalone_loop(
                 ..
             } => {
                 let Some(label) = wm.label_for_id(window_id) else { return };
-                let guarded = wm.slots.get(&label).map(|s| s.close_guard).unwrap_or(false);
-                if guarded {
-                    wm.eval_target(
-                        Some(&label),
-                        "window.__pottoInternal && window.__pottoInternal.dispatchWindowEvent({type:'close_requested'});",
-                    );
+                if wm.ask_to_close(&label) {
+                    // Up to the page now.
                 } else if label == "main" {
                     cleanup_all_resources();
                     *control_flow = ControlFlow::Exit;
                 } else {
-                    wm.remove(&label);
+                    wm.close(&label);
                 }
             }
             Event::WindowEvent {
@@ -814,7 +951,7 @@ fn run_standalone_loop(
                 }
             }
             Event::UserEvent(ev) => {
-                let Some(rem) = handle_common_host_event(ev, target, &proxy, &shared, &mut wm, false, false) else {
+                let Some(rem) = handle_common_host_event(ev, target, &proxy, &shared, &mut wm, smoke_test, false) else {
                     return;
                 };
                 match rem {
@@ -823,7 +960,7 @@ fn run_standalone_loop(
                             cleanup_all_resources();
                             *control_flow = ControlFlow::Exit;
                         } else {
-                            wm.remove(&label);
+                            wm.close(&label);
                         }
                     }
                     HostEvent::WebViewIpc { label, raw } => {
@@ -845,6 +982,13 @@ fn run_standalone_loop(
                                 let params = msg.get("params").cloned().unwrap_or(Value::Null);
                                 dispatch_sys_rpc(&rt, shared.clone(), proxy.clone(), label, id, method, params);
                             }
+                            "boot_ready" if smoke_test && label == "main" => {
+                                let errors = msg["errors"].as_array().map_or(&[][..], Vec::as_slice);
+                                for error in errors {
+                                    eprintln!("potto: error in the page: {}", error.as_str().unwrap_or_default());
+                                }
+                                *control_flow = ControlFlow::ExitWithCode(i32::from(!errors.is_empty()));
+                            }
                             _ => {}
                         }
                     }
@@ -858,6 +1002,8 @@ fn run_standalone_loop(
         }
     });
 }
+
+const SMOKE_TEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[cfg(feature = "dev-cli")]
 pub fn run_host(
@@ -922,10 +1068,6 @@ fn run_event_loop(
     }
 
     let proxy = event_loop.create_proxy();
-    if watch_dev && pak.is_none() {
-        spawn_dev_watcher(&rt, app_dir.clone(), proxy.clone());
-    }
-
     let events = Arc::new(EventBus::new());
     let shared = Arc::new(RwLock::new(SharedAppState {
         app_dir: app_dir.clone(),
@@ -938,30 +1080,20 @@ fn run_event_loop(
         session_token: Uuid::new_v4().simple().to_string(),
         reload_epoch: 1,
         headless,
+        io: rt.handle().clone(),
         mock_dialogs: Arc::new(Mutex::new(VecDeque::new())),
         failed_requests: Arc::new(Mutex::new(Vec::new())),
     }));
+    if watch_dev {
+        spawn_dev_watcher(&rt, shared.clone(), proxy.clone());
+    }
     crate::sys::sidecar::boot_auto_start(&rt, shared.clone(), proxy.clone());
 
     let mut current_origin = app_origin_for_id(&manifest.id);
     let main_url = format!("{current_origin}/");
-    let main_spec = WindowSpec {
-        label: "main",
-        title: &manifest.name,
-        width: manifest.window.width,
-        height: manifest.window.height,
-        min_width: manifest.window.min_width,
-        min_height: manifest.window.min_height,
-        resizable: manifest.window.resizable,
-        titlebar: manifest.window.titlebar,
-        background: manifest.window_background_rgba(),
-        headless,
-        incognito,
-        initial_url: &main_url,
-    };
+    let main_spec = WindowSpec::main(&manifest, &main_url, headless, incognito);
     let (window, webview) = build_window_and_webview(&event_loop, &proxy, &shared, &main_spec)?;
     if headless {
-        platform::apply_headless_window_style(&webview);
         #[cfg(target_os = "windows")]
         window.set_inner_size(LogicalSize::new(
             manifest.window.width,
@@ -969,7 +1101,10 @@ fn run_event_loop(
         ));
     } else {
         #[cfg(target_os = "macos")]
-        crate::host::macos_menu::install_default_menu(&manifest.name);
+        {
+            crate::host::macos_menu::install_default_menu(&manifest.name);
+            crate::host::macos_hooks::watch_quit(&proxy);
+        }
     }
 
     let mut wm = WindowManager::default();
@@ -981,12 +1116,13 @@ fn run_event_loop(
         spawn_socket_server(&rt, sock.clone(), proxy.clone())?;
     }
 
-    let mut boot_ready = false;
+    let mut boot = Boot::Starting;
+    let mut boot_since = Instant::now();
     let mut initial_eval_consumed = false;
     let mut pending_until_boot: Vec<(SessionCommand, oneshot::Sender<SessionReply>)> = Vec::new();
-    schedule_boot_timeout(&rt, &proxy, 1);
+    schedule_boot_check(&rt, &proxy, 1, BOOT_TIMEOUT);
 
-    let mut pending_eval: Option<(Instant, oneshot::Sender<SessionReply>)> = None;
+    let mut pending_evals: Vec<(Instant, oneshot::Sender<SessionReply>)> = Vec::new();
     let mut pending_inspect: HashMap<String, PendingInspect> = HashMap::new();
     let mut pending_act: HashMap<String, oneshot::Sender<SessionReply>> = HashMap::new();
     let mut next_req: u64 = 1;
@@ -1001,12 +1137,8 @@ fn run_event_loop(
                 ..
             } => {
                 let Some(label) = wm.label_for_id(window_id) else { return };
-                let guarded = wm.slots.get(&label).map(|s| s.close_guard).unwrap_or(false);
-                if guarded {
-                    wm.eval_target(
-                        Some(&label),
-                        "window.__pottoInternal && window.__pottoInternal.dispatchWindowEvent({type:'close_requested'});",
-                    );
+                if wm.ask_to_close(&label) {
+                    // Up to the page now.
                 } else if label == "main" {
                     cleanup_all_resources();
                     if let Some(ref p) = cleanup_sock {
@@ -1014,7 +1146,7 @@ fn run_event_loop(
                     }
                     *control_flow = ControlFlow::Exit;
                 } else {
-                    wm.remove(&label);
+                    wm.close(&label);
                 }
             }
             Event::WindowEvent {
@@ -1036,6 +1168,11 @@ fn run_event_loop(
                 }
             }
             Event::UserEvent(ev) => {
+                if matches!(&ev, HostEvent::PageCommitted { label } if label == "main")
+                    && boot == Boot::Replacing
+                {
+                    boot = Boot::Starting;
+                }
                 let Some(rem) = handle_common_host_event(ev, target, &proxy, &shared, &mut wm, headless, incognito) else {
                     return;
                 };
@@ -1048,61 +1185,77 @@ fn run_event_loop(
                             }
                             *control_flow = ControlFlow::Exit;
                         } else {
-                            wm.remove(&label);
+                            wm.close(&label);
                         }
                     }
                     HostEvent::DevReload => {
-                        if let Ok((m, p, imap)) = reload_manifest_and_policy(
+                        let reloaded = reload_manifest_and_policy(
                             &app_dir,
                             data_dir_override.as_deref(),
                             incognito && data_dir_override.is_some(),
-                        ) {
-                            if let Ok(epoch) = update_shared(&shared, m.clone(), p, imap) {
-                                let next_origin = app_origin_for_id(&m.id);
-                                let same_origin = next_origin == current_origin;
-                                current_origin = next_origin.clone();
-                                let was_booted = boot_ready;
-                                boot_ready = false;
-                                schedule_boot_timeout(&rt, &proxy, epoch);
-                                if let Some(main_slot) = wm.slots.get("main") {
-                                    main_slot.window.set_title(&m.name);
-                                    let _ = reload_webview_clean(
-                                        &main_slot.webview,
-                                        &next_origin,
-                                        same_origin && was_booted,
-                                    );
-                                }
+                        );
+                        let (m, p, imap) = match reloaded {
+                            Ok(reloaded) => reloaded,
+                            Err(e) => {
+                                eprintln!("[potto dev] still showing the version before: {e}");
+                                return;
                             }
+                        };
+                        if let Ok(epoch) = update_shared(&shared, m.clone(), p, imap) {
+                            let next_origin = app_origin_for_id(&m.id);
+                            let same_origin = next_origin == current_origin;
+                            current_origin = next_origin;
+                            if let Some(main_slot) = wm.slots.get("main") {
+                                main_slot.window.set_title(&m.name);
+                            }
+                            boot = load_main_page(&mut wm, &proxy, &shared, incognito, boot, same_origin)
+                                .unwrap_or(Boot::Stuck);
+                            boot_since = Instant::now();
+                            schedule_boot_check(&rt, &proxy, epoch, REPLACE_TIMEOUT);
                         }
                     }
-                    HostEvent::BootTimeout { epoch } => {
-                        let cur_epoch = shared.read().map(|g| g.reload_epoch).unwrap_or(0);
-                        if cur_epoch == epoch && !boot_ready {
-                            boot_ready = true;
-                            if let Some((started, tx)) = pending_eval.take() {
-                                let _ = tx.send(SessionReply::ok(json!({
-                                    "duration_ms": started.elapsed().as_millis(),
-                                    "reload_epoch": cur_epoch,
-                                    "runtime_error_count": 0,
-                                    "boot_timeout": true,
-                                })));
+                    HostEvent::BootCheck { epoch } => {
+                        if shared.read().map(|g| g.reload_epoch).unwrap_or(0) != epoch {
+                            return;
+                        }
+                        let waited = boot_since.elapsed();
+                        let failure = match boot {
+                            Boot::Ready | Boot::Stuck => return,
+                            Boot::Starting if waited < BOOT_TIMEOUT => {
+                                schedule_boot_check(&rt, &proxy, epoch, BOOT_TIMEOUT - waited);
+                                return;
                             }
-                            for (queued_cmd, queued_reply) in pending_until_boot.drain(..) {
-                                let _ = proxy.send_event(HostEvent::SessionCall {
-                                    command: queued_cmd,
-                                    reply: queued_reply,
-                                });
+                            Boot::Starting => describe_stuck_page(&shared),
+                            // The previous page is too busy to notice that it should go.
+                            Boot::Replacing => {
+                                match load_main_page(&mut wm, &proxy, &shared, incognito, Boot::Stuck, true) {
+                                    Ok(next) => {
+                                        boot = next;
+                                        boot_since = Instant::now();
+                                        schedule_boot_check(&rt, &proxy, epoch, BOOT_TIMEOUT);
+                                        return;
+                                    }
+                                    Err(e) => format!("reload failed: {e}"),
+                                }
                             }
+                        };
+                        boot = Boot::Stuck;
+                        for (_, tx) in pending_evals.drain(..) {
+                            let _ = tx.send(SessionReply::err(failure.clone()));
+                        }
+                        for (_, tx) in pending_until_boot.drain(..) {
+                            let _ = tx.send(SessionReply::err(failure.clone()));
                         }
                     }
                     HostEvent::WebViewIpc { label, raw } => {
                         let Ok(msg) = serde_json::from_str::<Value>(&raw) else { return };
                         match msg.get("type").and_then(Value::as_str).unwrap_or("") {
-                            "boot_ready" if label == "main" => {
-                                boot_ready = true;
-                                if let Some((started, tx)) = pending_eval.take() {
-                                    let epoch = shared.read().map(|g| g.reload_epoch).unwrap_or(0);
-                                    let errs = msg.get("errorCount").and_then(Value::as_u64).unwrap_or(0);
+                            // While a page is being replaced, this comes from the previous one.
+                            "boot_ready" if label == "main" && boot != Boot::Replacing => {
+                                boot = Boot::Ready;
+                                let epoch = shared.read().map(|g| g.reload_epoch).unwrap_or(0);
+                                let errs = msg["errors"].as_array().map_or(0, Vec::len);
+                                for (started, tx) in pending_evals.drain(..) {
                                     let _ = tx.send(SessionReply::ok(json!({
                                         "duration_ms": started.elapsed().as_millis(),
                                         "reload_epoch": epoch,
@@ -1216,6 +1369,15 @@ fn run_event_loop(
                             _ => {}
                         }
                     }
+                    HostEvent::SessionCall { command, reply }
+                        if boot != Boot::Ready && command.needs_page() =>
+                    {
+                        if boot == Boot::Stuck {
+                            let _ = reply.send(SessionReply::err(describe_stuck_page(&shared)));
+                        } else {
+                            pending_until_boot.push((command, reply));
+                        }
+                    }
                     HostEvent::SessionCall { command, reply } => match command {
                         SessionCommand::Ping => {
                             let info = shared.read().map(|g| json!({
@@ -1234,15 +1396,21 @@ fn run_event_loop(
                             // `localStorage` counters) and avoids redundant cold reloads on every verify.
                             if !initial_eval_consumed && incognito && data_dir_override.is_some() {
                                 initial_eval_consumed = true;
-                                if boot_ready {
-                                    let epoch = shared.read().map(|g| g.reload_epoch).unwrap_or(1);
-                                    let _ = reply.send(SessionReply::ok(json!({
-                                        "duration_ms": 0,
-                                        "reload_epoch": epoch,
-                                        "runtime_error_count": 0,
-                                    })));
-                                } else {
-                                    pending_eval = Some((Instant::now(), reply));
+                                match boot {
+                                    Boot::Ready => {
+                                        let epoch = shared.read().map(|g| g.reload_epoch).unwrap_or(1);
+                                        let _ = reply.send(SessionReply::ok(json!({
+                                            "duration_ms": 0,
+                                            "reload_epoch": epoch,
+                                            "runtime_error_count": 0,
+                                        })));
+                                    }
+                                    Boot::Stuck => {
+                                        let _ = reply.send(SessionReply::err(describe_stuck_page(&shared)));
+                                    }
+                                    Boot::Starting | Boot::Replacing => {
+                                        pending_evals.push((Instant::now(), reply));
+                                    }
                                 }
                                 return;
                             }
@@ -1256,25 +1424,22 @@ fn run_event_loop(
                                     Ok(epoch) => {
                                         let next_origin = app_origin_for_id(&m.id);
                                         let same_origin = next_origin == current_origin;
-                                        current_origin = next_origin.clone();
-                                        let was_booted = boot_ready;
-                                        boot_ready = false;
-                                        schedule_boot_timeout(&rt, &proxy, epoch);
+                                        current_origin = next_origin;
                                         if let Some(main_slot) = wm.slots.get("main") {
                                             main_slot.window.set_title(&m.name);
                                             main_slot.window.set_inner_size(LogicalSize::new(m.window.width, m.window.height));
-                                            pending_eval = Some((Instant::now(), reply));
-                                            if let Err(e) = reload_webview_clean(
-                                                &main_slot.webview,
-                                                &next_origin,
-                                                same_origin && was_booted,
-                                            ) {
-                                                if let Some((_, tx)) = pending_eval.take() {
-                                                    let _ = tx.send(SessionReply::err(format!("reload failed: {e}")));
-                                                }
+                                        }
+                                        boot_since = Instant::now();
+                                        match load_main_page(&mut wm, &proxy, &shared, incognito, boot, same_origin) {
+                                            Ok(next) => {
+                                                boot = next;
+                                                pending_evals.push((boot_since, reply));
+                                                schedule_boot_check(&rt, &proxy, epoch, REPLACE_TIMEOUT);
                                             }
-                                        } else {
-                                            let _ = reply.send(SessionReply::err("main window closed"));
+                                            Err(e) => {
+                                                boot = Boot::Stuck;
+                                                let _ = reply.send(SessionReply::err(format!("reload failed: {e}")));
+                                            }
                                         }
                                     }
                                     Err(e) => { let _ = reply.send(SessionReply::err(e)); }
@@ -1283,10 +1448,6 @@ fn run_event_loop(
                             }
                         }
                         SessionCommand::Inspect { screenshot } => {
-                            if !boot_ready {
-                                pending_until_boot.push((SessionCommand::Inspect { screenshot }, reply));
-                                return;
-                            }
                             let req_id = format!("ins_{next_req}");
                             next_req += 1;
                             let wait_paint = screenshot.is_some();
@@ -1331,10 +1492,6 @@ fn run_event_loop(
                                     "op": "mock_dialog",
                                     "queued_path": mocked.map(|p| p.to_string_lossy().into_owned()),
                                 })));
-                                return;
-                            }
-                            if !boot_ready {
-                                pending_until_boot.push((SessionCommand::Act { action }, reply));
                                 return;
                             }
                             let req_id = format!("act_{next_req}");
@@ -1399,9 +1556,10 @@ fn run_event_loop(
                             let _ = reply.send(SessionReply::ok(json!({ "ok": true })));
                         }
                         SessionCommand::Stop => {
+                            // Before the reply, so that the next command starts a new session.
+                            if let Some(ref p) = cleanup_sock { let _ = std::fs::remove_file(p); }
                             cleanup_all_resources();
                             let _ = reply.send(SessionReply::ok(json!({ "stopped": true })));
-                            if let Some(ref p) = cleanup_sock { let _ = std::fs::remove_file(p); }
                             *control_flow = ControlFlow::Exit;
                         }
                     },
@@ -1479,21 +1637,92 @@ fn finish_inspect(item: PendingInspect) {
     let _ = item.reply.send(SessionReply::ok(report));
 }
 
+/// How far the main window has come with loading the current version of the app.
 #[cfg(feature = "dev-cli")]
-fn schedule_boot_timeout(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Boot {
+    /// The previous page has not made way yet.
+    Replacing,
+    Starting,
+    Ready,
+    /// The page did not finish starting in time.
+    Stuck,
+}
+
+/// The bridge reports in 1.5 seconds after it runs at the latest, unless a script keeps it from
+/// doing so.
+#[cfg(feature = "dev-cli")]
+const BOOT_TIMEOUT: Duration = Duration::from_secs(if cfg!(windows) { 15 } else { 10 });
+#[cfg(feature = "dev-cli")]
+const REPLACE_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[cfg(feature = "dev-cli")]
+fn schedule_boot_check(
     rt: &tokio::runtime::Runtime,
-    proxy: &tao::event_loop::EventLoopProxy<HostEvent>,
+    proxy: &EventLoopProxy<HostEvent>,
     epoch: u64,
+    after: Duration,
 ) {
-    let p = proxy.clone();
+    let proxy = proxy.clone();
     rt.spawn(async move {
-        #[cfg(target_os = "windows")]
-        const BOOT_TIMEOUT_MS: u64 = 6000;
-        #[cfg(not(target_os = "windows"))]
-        const BOOT_TIMEOUT_MS: u64 = 2500;
-        tokio::time::sleep(std::time::Duration::from_millis(BOOT_TIMEOUT_MS)).await;
-        let _ = p.send_event(HostEvent::BootTimeout { epoch });
+        tokio::time::sleep(after).await;
+        let _ = proxy.send_event(HostEvent::BootCheck { epoch });
     });
+}
+
+/// Loads the current version of the app into the main window.
+#[cfg(feature = "dev-cli")]
+fn load_main_page(
+    wm: &mut WindowManager,
+    proxy: &EventLoopProxy<HostEvent>,
+    shared: &Arc<RwLock<SharedAppState>>,
+    incognito: bool,
+    previous: Boot,
+    same_origin: bool,
+) -> anyhow::Result<Boot> {
+    let (manifest, headless) = shared
+        .read()
+        .map(|g| (g.manifest.clone(), g.headless))
+        .map_err(|_| anyhow!("shared app state lock poisoned"))?;
+    let origin = app_origin_for_id(&manifest.id);
+    if previous == Boot::Stuck {
+        // A page that blocks its thread does not react to a reload.
+        let url = format!("{origin}/");
+        let spec = WindowSpec::main(&manifest, &url, headless, incognito);
+        wm.replace_webview("main", |window| build_webview(window, proxy, shared, &spec))?;
+        return Ok(Boot::Starting);
+    }
+    let slot = wm
+        .slots
+        .get("main")
+        .ok_or_else(|| anyhow!("main window closed"))?;
+    reload_webview_clean(
+        &slot.webview,
+        &origin,
+        same_origin && previous == Boot::Ready,
+    )?;
+    Ok(Boot::Replacing)
+}
+
+#[cfg(feature = "dev-cli")]
+fn describe_stuck_page(shared: &Arc<RwLock<SharedAppState>>) -> String {
+    let mut text = format!(
+        "the page did not finish starting within {} seconds; a script may be running in an endless loop",
+        BOOT_TIMEOUT.as_secs()
+    );
+    let failed: Vec<String> = shared
+        .read()
+        .ok()
+        .and_then(|g| g.failed_requests.lock().ok().map(|list| list.clone()))
+        .unwrap_or_default()
+        .iter()
+        .take(5)
+        .map(|(status, path)| format!("{path} ({status})"))
+        .collect();
+    if !failed.is_empty() {
+        text.push_str(&format!("; failed to load: {}", failed.join(", ")));
+    }
+    text
 }
 
 /// Reloads the WebView without injecting `?__potto_reload=N` query params so HashRouter

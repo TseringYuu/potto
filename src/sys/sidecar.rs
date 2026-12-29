@@ -11,20 +11,21 @@
 
 use crate::core::manifest::{SidecarConfig, SidecarProtocol, SidecarRestartPolicy};
 use crate::host::{HostEvent, SharedAppState};
+use crate::sys::child::{for_each_line, ManagedChild};
 use crate::sys::exec::{build_enriched_path, configure_no_window, parse_args};
-use crate::sys::{required_str, SysResult};
+use crate::sys::{lock, required_str, SysResult};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use tao::event_loop::EventLoopProxy;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{oneshot, watch, Mutex};
+use tokio::process::Command;
+use tokio::sync::{oneshot, watch};
 
 const MAX_ACTIVE_SIDECARS: usize = 8;
 const MAX_AUTO_RESTARTS: u32 = 5;
@@ -32,8 +33,12 @@ const DEFAULT_CALL_TIMEOUT_MS: u64 = 30_000;
 const MAX_CALL_TIMEOUT_MS: u64 = 120_000;
 const DEFAULT_HTTP_READY_MS: u64 = 10_000;
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// How long a sidecar may take to leave on its own after `sidecar.stop` closed its stdin.
+const STOP_GRACE: Duration = Duration::from_millis(500);
+/// How long to wait for the exit status once its stdout closed.
+const EXIT_GRACE: Duration = Duration::from_millis(1500);
 
-type PendingCalls = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, (String, String)>>>>>;
+type CallReply = Result<Value, (String, String)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReadyState {
@@ -42,80 +47,152 @@ enum ReadyState {
     Failed(String),
 }
 
+/// What `sidecar.start` asked for on top of `app.toml`. An automatic restart reuses it.
+#[derive(Debug, Clone, Default)]
+struct LaunchOptions {
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    cwd: Option<String>,
+}
+
+/// An automatic restart: the instance that crashed, and which attempt this is.
+#[derive(Debug, Clone, Copy)]
+struct Restart {
+    of: u64,
+    attempt: u32,
+}
+
 struct LiveSidecar {
     instance_id: u64,
-    name: String,
     protocol: SidecarProtocol,
     pid: Option<u32>,
     port: Option<u16>,
     token: Option<String>,
     bin_path: PathBuf,
-    child: Child,
-    stdin: Option<ChildStdin>,
-    pending_calls: PendingCalls,
-    ready_tx: watch::Sender<ReadyState>,
-    ready_rx: watch::Receiver<ReadyState>,
-    explicitly_stopped: bool,
+    process: ManagedChild,
+    pending_calls: Mutex<HashMap<String, oneshot::Sender<CallReply>>>,
+    ready: watch::Sender<ReadyState>,
     restart_count: u32,
-    extra_args: Vec<String>,
-    extra_env: Vec<(String, String)>,
-    cwd_override: Option<String>,
+    options: LaunchOptions,
 }
 
-static SIDECARS: OnceLock<Arc<Mutex<HashMap<String, LiveSidecar>>>> = OnceLock::new();
-static SPAWN_GATE: OnceLock<Mutex<()>> = OnceLock::new();
+impl LiveSidecar {
+    fn is_ready(&self) -> bool {
+        *self.ready.borrow() == ReadyState::Ready
+    }
+
+    fn url(&self) -> Option<String> {
+        self.port.map(|p| format!("http://127.0.0.1:{p}"))
+    }
+
+    async fn wait_ready(&self) -> Result<(), (&'static str, String)> {
+        let mut updates = self.ready.subscribe();
+        let settled = updates
+            .wait_for(|state| *state != ReadyState::Starting)
+            .await
+            .map(|state| state.clone());
+        match settled {
+            Ok(ReadyState::Ready) => Ok(()),
+            Ok(ReadyState::Failed(msg)) => Err(("SIDECAR_EXITED", msg)),
+            _ => Err((
+                "SIDECAR_EXITED",
+                "sidecar stopped before becoming ready".into(),
+            )),
+        }
+    }
+
+    /// Refuses further input and answers everyone still waiting on this instance. Input closes
+    /// first: a call that got in before that is in `pending_calls` by now, so none is missed.
+    fn fail(&self, code: &str, msg: &str) {
+        self.process.close_stdin();
+        self.ready.send_replace(ReadyState::Failed(msg.to_string()));
+        for (_, waiting) in lock(&self.pending_calls).drain() {
+            let _ = waiting.send(Err((code.to_string(), msg.to_string())));
+        }
+    }
+
+    fn started_reply(&self, name: &str, already_running: bool) -> Value {
+        json!({
+            "name": name,
+            "pid": self.pid,
+            "protocol": protocol_str(self.protocol),
+            "port": self.port,
+            "url": self.url(),
+            "token": self.token,
+            "alreadyRunning": already_running,
+            "ready": true,
+            "binaryPath": self.bin_path.to_string_lossy(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct Registry {
+    live: HashMap<String, Arc<LiveSidecar>>,
+    /// Stopped or crashed instances not yet seen exiting, by instance id, so a quit still ends
+    /// them.
+    leaving: HashMap<u64, Arc<LiveSidecar>>,
+    /// The crashed instance each sidecar is about to be restarted for. Removing the entry cancels
+    /// that restart.
+    restarting: HashMap<String, u64>,
+}
+
+impl Registry {
+    /// Takes `name` out of service, but only if it is still `instance` when one is given.
+    fn retire(&mut self, name: &str, instance: Option<u64>) -> Option<Arc<LiveSidecar>> {
+        let current = self.live.get(name)?.instance_id;
+        if instance.is_some_and(|wanted| wanted != current) {
+            return None;
+        }
+        let sc = self.live.remove(name)?;
+        self.leaving.insert(current, sc.clone());
+        Some(sc)
+    }
+
+    fn may_restart(&self, name: &str, restart: Option<Restart>) -> bool {
+        restart.is_none_or(|r| self.restarting.get(name) == Some(&r.of))
+    }
+}
+
+/// Held only to look up or move an entry, never across a write or a wait.
+static SIDECARS: OnceLock<Mutex<Registry>> = OnceLock::new();
+static SPAWN_GATE: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(1);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
-fn sidecar_registry() -> &'static Arc<Mutex<HashMap<String, LiveSidecar>>> {
-    SIDECARS.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+fn sidecar_registry() -> &'static Mutex<Registry> {
+    SIDECARS.get_or_init(Mutex::default)
 }
 
-fn spawn_gate() -> &'static Mutex<()> {
-    SPAWN_GATE.get_or_init(|| Mutex::new(()))
+fn spawn_gate() -> &'static tokio::sync::Mutex<()> {
+    SPAWN_GATE.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-async fn wait_for_ready_state(
-    rx: &mut watch::Receiver<ReadyState>,
-) -> Result<(), (&'static str, String)> {
-    loop {
-        match rx.borrow().clone() {
-            ReadyState::Ready => return Ok(()),
-            ReadyState::Failed(msg) => return Err(("SIDECAR_EXITED", msg)),
-            ReadyState::Starting => {}
-        }
-        if rx.changed().await.is_err() {
-            return Err((
-                "SIDECAR_EXITED",
-                "sidecar stopped before becoming ready".into(),
-            ));
-        }
+/// The port of an `http://127.0.0.1:<port>` URL, or `None` for any other address.
+pub fn loopback_http_port(url: &str) -> Option<u16> {
+    let rest = url.strip_prefix("http://127.0.0.1:")?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let (port, after) = rest.split_at(digits);
+    if !after.is_empty() && !after.starts_with(['/', '?', '#']) {
+        return None;
     }
+    port.parse().ok()
 }
 
 /// Returns true if `url` targets the `http://127.0.0.1:<port>` origin of a currently active
-/// managed HTTP sidecar (used to permit `win.open` / child navigation without opening arbitrary URLs).
+/// managed HTTP sidecar (used to permit `win.open` and calls from a full-screen sidecar page
+/// without trusting arbitrary URLs).
 pub fn is_active_http_sidecar_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://127.0.0.1:") else {
+    let Some(port) = loopback_http_port(url) else {
         return false;
     };
-    let port_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    let Ok(port) = port_str.parse::<u16>() else {
-        return false;
-    };
-    let after = &rest[port_str.len()..];
-    if !after.is_empty() && !after.starts_with('/') && !after.starts_with('?') {
-        return false;
-    }
-    if let Some(reg) = SIDECARS.get() {
-        if let Ok(map) = reg.try_lock() {
-            return map
-                .values()
-                .any(|sc| sc.protocol == SidecarProtocol::Http && sc.port == Some(port));
-        }
-    }
-    false
+    SIDECARS.get().is_some_and(|reg| {
+        lock(reg)
+            .live
+            .values()
+            .any(|sc| sc.protocol == SidecarProtocol::Http && sc.port == Some(port))
+    })
 }
 
 /// Resets shutdown flag on fresh host startup and spawns any `auto_start = true` sidecars.
@@ -142,18 +219,8 @@ pub fn boot_auto_start(
         let st = state.clone();
         let px = proxy.clone();
         rt.spawn(async move {
-            if let Err((code, msg)) =
-                start_sidecar_internal(&st, &px, &name, Vec::new(), Vec::new(), None, 0).await
-            {
-                dispatch_sidecar_event(
-                    &px,
-                    &json!({
-                        "name": name,
-                        "type": "error",
-                        "code": code,
-                        "message": msg,
-                    }),
-                );
+            if let Err((code, msg)) = ensure_running(&st, &px, &name).await {
+                dispatch_start_error(&px, &name, code, &msg);
             }
         });
     }
@@ -167,7 +234,7 @@ pub async fn handle(
 ) -> SysResult {
     match method {
         "sidecar.start" => handle_start(state, proxy, params).await,
-        "sidecar.stop" => handle_stop(params).await,
+        "sidecar.stop" => handle_stop(proxy, params).await,
         "sidecar.status" => handle_status(state, params).await,
         "sidecar.list" => handle_list(state).await,
         "sidecar.call" => handle_call(state, proxy, params).await,
@@ -185,55 +252,53 @@ async fn handle_start(
     proxy: &EventLoopProxy<HostEvent>,
     params: &Value,
 ) -> SysResult {
-    SHUTTING_DOWN.store(false, Ordering::SeqCst);
     let name = required_str(params, "name")?.to_string();
-    let extra_args = parse_args(params);
-    let extra_env = collect_safe_env(params);
-    let cwd_override = params.get("cwd").and_then(Value::as_str).map(String::from);
-    start_sidecar_internal(state, proxy, &name, extra_args, extra_env, cwd_override, 0).await
+    let options = LaunchOptions {
+        args: parse_args(params),
+        env: collect_safe_env(params),
+        cwd: params.get("cwd").and_then(Value::as_str).map(String::from),
+    };
+    let (sc, already_running) = start_instance(state, proxy, &name, options, None).await?;
+    Ok(sc.started_reply(&name, already_running))
 }
 
-async fn handle_stop(params: &Value) -> SysResult {
+async fn handle_stop(proxy: &EventLoopProxy<HostEvent>, params: &Value) -> SysResult {
     let name = required_str(params, "name")?;
-    let entry = {
-        let mut reg = sidecar_registry().lock().await;
-        if let Some(mut sc) = reg.remove(name) {
-            sc.explicitly_stopped = true;
-            Some(sc)
-        } else {
-            None
-        }
+    let (running, restart_cancelled) = {
+        let mut reg = lock(sidecar_registry());
+        let cancelled = reg.restarting.remove(name).is_some();
+        (reg.retire(name, None), cancelled)
     };
-    if let Some(mut sc) = entry {
-        let _ = sc
-            .ready_tx
-            .send(ReadyState::Failed("sidecar stopped".into()));
-        fail_all_pending(&sc.pending_calls, "SIDECAR_STOPPED", "sidecar stopped").await;
-        drop(sc.stdin.take());
-        let waited = tokio::time::timeout(Duration::from_millis(500), sc.child.wait()).await;
-        if waited.is_err() {
-            let _ = sc.child.kill().await;
-        }
-        Ok(json!({ "ok": true, "stopped": true, "name": name }))
-    } else {
-        Ok(json!({ "ok": true, "stopped": false, "name": name }))
+    if let Some(sc) = &running {
+        stop_retired(sc).await;
+    } else if restart_cancelled {
+        // The page was told `restarting: true`; this one is not coming back after all.
+        dispatch_exit(proxy, name, None, false);
     }
+    let stopped = running.is_some() || restart_cancelled;
+    Ok(json!({ "ok": true, "stopped": stopped, "name": name }))
+}
+
+/// Ends an instance that was already taken out of service with `Registry::retire`.
+async fn stop_retired(sc: &LiveSidecar) {
+    sc.fail("SIDECAR_STOPPED", "sidecar stopped");
+    sc.process.stop(STOP_GRACE).await;
+    lock(sidecar_registry()).leaving.remove(&sc.instance_id);
 }
 
 async fn handle_status(state: &Arc<RwLock<SharedAppState>>, params: &Value) -> SysResult {
     let name = required_str(params, "name")?;
     let cfg = lookup_sidecar_config(state, name)?;
-    let reg = sidecar_registry().lock().await;
-    if let Some(sc) = reg.get(name) {
-        let is_ready = matches!(*sc.ready_rx.borrow(), ReadyState::Ready);
+    let reg = lock(sidecar_registry());
+    if let Some(sc) = reg.live.get(name) {
         Ok(json!({
             "name": name,
             "running": true,
-            "ready": is_ready,
+            "ready": sc.is_ready(),
             "pid": sc.pid,
             "protocol": protocol_str(sc.protocol),
             "port": sc.port,
-            "url": sc.port.map(|p| format!("http://127.0.0.1:{p}")),
+            "url": sc.url(),
             "restarts": sc.restart_count,
             "binaryPath": sc.bin_path.to_string_lossy(),
         }))
@@ -263,20 +328,19 @@ async fn handle_list(state: &Arc<RwLock<SharedAppState>>) -> SysResult {
             .map(|(k, v)| (k.clone(), v.protocol))
             .collect()
     };
-    let reg = sidecar_registry().lock().await;
+    let reg = lock(sidecar_registry());
     let items: Vec<Value> = declared
         .into_iter()
         .map(|(name, proto)| {
-            if let Some(sc) = reg.get(&name) {
-                let is_ready = matches!(*sc.ready_rx.borrow(), ReadyState::Ready);
+            if let Some(sc) = reg.live.get(&name) {
                 json!({
                     "name": name,
                     "running": true,
-                    "ready": is_ready,
+                    "ready": sc.is_ready(),
                     "pid": sc.pid,
                     "protocol": protocol_str(sc.protocol),
                     "port": sc.port,
-                    "url": sc.port.map(|p| format!("http://127.0.0.1:{p}")),
+                    "url": sc.url(),
                     "restarts": sc.restart_count,
                 })
             } else {
@@ -321,10 +385,9 @@ async fn handle_call(
         ));
     }
 
-    ensure_running(state, proxy, &name).await?;
+    let sc = ensure_running(state, proxy, &name).await?;
 
     let call_id = format!("sc_{}", NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed));
-    let (tx, rx) = oneshot::channel();
     let payload_line = format!(
         "{}\n",
         serde_json::to_string(&json!({
@@ -335,46 +398,45 @@ async fn handle_call(
         .unwrap_or_else(|_| "{}".into())
     );
 
-    let pending_ref = {
-        let mut reg = sidecar_registry().lock().await;
-        let sc = reg
-            .get_mut(&name)
-            .ok_or(("NOT_FOUND", format!("sidecar '{name}' is not running")))?;
-        let pending = sc.pending_calls.clone();
-        {
-            let mut map = pending.lock().await;
-            map.insert(call_id.clone(), tx);
-        }
-        let stdin = sc
-            .stdin
-            .as_mut()
-            .ok_or(("IO_ERROR", format!("sidecar '{name}' stdin is closed")))?;
-        if let Err(e) = stdin.write_all(payload_line.as_bytes()).await {
-            pending.lock().await.remove(&call_id);
-            return Err(("IO_ERROR", format!("sidecar '{name}' write failed: {e}")));
-        }
-        if let Err(e) = stdin.flush().await {
-            pending.lock().await.remove(&call_id);
-            return Err(("IO_ERROR", format!("sidecar '{name}' flush failed: {e}")));
-        }
-        pending
-    };
-
-    match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
-        Ok(Ok(Ok(result))) => Ok(result),
-        Ok(Ok(Err((code, msg)))) => Err((leak_or_map_code(&code), msg)),
-        Ok(Err(_)) => Err((
+    let budget = Duration::from_millis(timeout_ms);
+    let reply = tokio::time::timeout(budget, exchange(&sc, &call_id, payload_line)).await;
+    lock(&sc.pending_calls).remove(&call_id);
+    match reply {
+        Ok(Ok(Some(Ok(result)))) => Ok(result),
+        Ok(Ok(Some(Err((code, msg))))) => Err((leak_or_map_code(&code), msg)),
+        Ok(Ok(None)) => Err((
             "SIDECAR_EXITED",
             format!("sidecar '{name}' exited before replying to '{rpc_method}'"),
         )),
-        Err(_) => {
-            pending_ref.lock().await.remove(&call_id);
-            Err((
-                "TIMEOUT",
-                format!("sidecar '{name}' call '{rpc_method}' timed out after {timeout_ms}ms"),
-            ))
-        }
+        Ok(Err(e)) => Err(("IO_ERROR", format!("sidecar '{name}' write failed: {e}"))),
+        Err(_) => Err((
+            "TIMEOUT",
+            format!("sidecar '{name}' call '{rpc_method}' timed out after {timeout_ms}ms"),
+        )),
     }
+}
+
+/// Sends one JSONL request and waits for its reply (`None` if the sidecar went away). Giving up
+/// early never cuts the line short: the queue still delivers it whole, so the next call is not
+/// glued to half a message.
+async fn exchange(
+    sc: &LiveSidecar,
+    call_id: &str,
+    line: String,
+) -> Result<Option<CallReply>, String> {
+    let (tx, mut reply) = oneshot::channel();
+    lock(&sc.pending_calls).insert(call_id.to_string(), tx);
+    let written = sc
+        .process
+        .stdin()
+        .ok_or("its input is already closed")?
+        .push(line.into_bytes())?;
+    tokio::select! {
+        biased;
+        answered = &mut reply => return Ok(answered.ok()),
+        sent = written.finish() => sent?,
+    }
+    Ok(reply.await.ok())
 }
 
 async fn handle_send(
@@ -384,31 +446,23 @@ async fn handle_send(
 ) -> SysResult {
     let name = required_str(params, "name")?.to_string();
     let _cfg = lookup_sidecar_config(state, &name)?;
-    ensure_running(state, proxy, &name).await?;
+    let sc = ensure_running(state, proxy, &name).await?;
 
     let raw_data = match params.get("data") {
         Some(Value::String(s)) => s.clone(),
         Some(other) => format!("{}\n", serde_json::to_string(other).unwrap_or_default()),
         None => return Err(("INVALID_PARAMS", "missing param 'data'".into())),
     };
-
-    let mut reg = sidecar_registry().lock().await;
-    let sc = reg
-        .get_mut(&name)
-        .ok_or(("NOT_FOUND", format!("sidecar '{name}' is not running")))?;
-    let stdin = sc
-        .stdin
-        .as_mut()
-        .ok_or(("IO_ERROR", format!("sidecar '{name}' stdin is closed")))?;
-    stdin
-        .write_all(raw_data.as_bytes())
-        .await
-        .map_err(|e| ("IO_ERROR", format!("sidecar '{name}' write failed: {e}")))?;
-    stdin
-        .flush()
-        .await
-        .map_err(|e| ("IO_ERROR", format!("sidecar '{name}' flush failed: {e}")))?;
-    Ok(json!({ "ok": true, "bytes": raw_data.len() }))
+    let bytes = raw_data.len();
+    let failed = |e: String| ("IO_ERROR", format!("sidecar '{name}' write failed: {e}"));
+    let written = sc
+        .process
+        .stdin()
+        .ok_or_else(|| failed("its input is already closed".into()))?
+        .push(raw_data.into_bytes())
+        .map_err(failed)?;
+    written.finish().await.map_err(failed)?;
+    Ok(json!({ "ok": true, "bytes": bytes }))
 }
 
 async fn handle_fetch(
@@ -445,18 +499,11 @@ async fn handle_fetch(
         ));
     }
 
-    ensure_running(state, proxy, &name).await?;
-
-    let (port, token) = {
-        let reg = sidecar_registry().lock().await;
-        let sc = reg
-            .get(&name)
-            .ok_or(("NOT_FOUND", format!("sidecar '{name}' is not running")))?;
-        let p = sc
-            .port
-            .ok_or(("INTERNAL", format!("sidecar '{name}' has no bound port")))?;
-        (p, sc.token.clone().unwrap_or_default())
-    };
+    let sc = ensure_running(state, proxy, &name).await?;
+    let port = sc
+        .port
+        .ok_or(("INTERNAL", format!("sidecar '{name}' has no bound port")))?;
+    let token = sc.token.clone().unwrap_or_default();
 
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut has_content_type = false;
@@ -506,65 +553,51 @@ async fn ensure_running(
     state: &Arc<RwLock<SharedAppState>>,
     proxy: &EventLoopProxy<HostEvent>,
     name: &str,
-) -> Result<(), (&'static str, String)> {
-    start_sidecar_internal(state, proxy, name, Vec::new(), Vec::new(), None, 0)
+) -> Result<Arc<LiveSidecar>, (&'static str, String)> {
+    start_instance(state, proxy, name, LaunchOptions::default(), None)
         .await
-        .map(|_| ())
+        .map(|(sc, _)| sc)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn start_sidecar_internal<'a>(
+type StartOutcome = Result<(Arc<LiveSidecar>, bool), (&'static str, String)>;
+
+/// Returns the running instance of `name`, starting it if needed, once it is ready. The flag tells
+/// whether it was already running.
+fn start_instance<'a>(
     state: &'a Arc<RwLock<SharedAppState>>,
     proxy: &'a EventLoopProxy<HostEvent>,
     name: &'a str,
-    extra_args: Vec<String>,
-    extra_env: Vec<(String, String)>,
-    cwd_override: Option<String>,
-    restart_count: u32,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = SysResult> + Send + 'a>> {
+    options: LaunchOptions,
+    restart: Option<Restart>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = StartOutcome> + Send + 'a>> {
     Box::pin(async move {
         let cfg = lookup_sidecar_config(state, name)?;
 
         // Serialize check + spawn + insert so concurrent callers (e.g. `auto_start = true` racing
         // with frontend `sidecar.start()`) never double-spawn AND wait until HTTP readiness completes.
         let gate = spawn_gate().lock().await;
-        let existing_rx = {
-            let reg = sidecar_registry().lock().await;
-            if let Some(sc) = reg.get(name) {
-                Some(sc.ready_rx.clone())
-            } else {
-                if reg.len() >= MAX_ACTIVE_SIDECARS {
-                    return Err((
-                        "LIMIT_EXCEEDED",
-                        format!("maximum concurrent sidecars ({MAX_ACTIVE_SIDECARS}) reached"),
-                    ));
-                }
-                None
+        let existing = {
+            let reg = lock(sidecar_registry());
+            if !reg.may_restart(name, restart) {
+                return Err(restart_cancelled(name));
             }
+            let existing = reg.live.get(name).cloned();
+            if existing.is_none() && reg.live.len() >= MAX_ACTIVE_SIDECARS {
+                return Err((
+                    "LIMIT_EXCEEDED",
+                    format!("maximum concurrent sidecars ({MAX_ACTIVE_SIDECARS}) reached"),
+                ));
+            }
+            existing
         };
-        if let Some(mut rx) = existing_rx {
+        if let Some(sc) = existing {
             drop(gate);
-            wait_for_ready_state(&mut rx).await?;
-            let reg = sidecar_registry().lock().await;
-            let sc = reg.get(name).ok_or((
-                "SIDECAR_EXITED",
-                format!("sidecar '{name}' exited during startup"),
-            ))?;
-            return Ok(json!({
-                "name": name,
-                "pid": sc.pid,
-                "protocol": protocol_str(sc.protocol),
-                "port": sc.port,
-                "url": sc.port.map(|p| format!("http://127.0.0.1:{p}")),
-                "token": sc.token,
-                "alreadyRunning": true,
-                "ready": true,
-                "binaryPath": sc.bin_path.to_string_lossy(),
-            }));
+            sc.wait_ready().await?;
+            return Ok((sc, true));
         }
 
         let (bin_path, cwd, app_id, data_dir) =
-            resolve_sidecar_launch(state, name, &cfg, cwd_override.as_deref())?;
+            resolve_sidecar_launch(state, name, &cfg, options.cwd.as_deref())?;
 
         let (port, token) = if cfg.protocol == SidecarProtocol::Http {
             let listener = std::net::TcpListener::bind("127.0.0.1:0")
@@ -580,7 +613,7 @@ fn start_sidecar_internal<'a>(
         };
 
         let mut args = cfg.args.clone();
-        args.extend(extra_args.iter().cloned());
+        args.extend(options.args.iter().cloned());
 
         let enriched_path = build_enriched_path(bin_path.parent());
         let mut cmd = Command::new(&bin_path);
@@ -612,7 +645,7 @@ fn start_sidecar_internal<'a>(
                 cmd.env(k, v);
             }
         }
-        for (k, v) in &extra_env {
+        for (k, v) in &options.env {
             cmd.env(k, v);
         }
 
@@ -626,7 +659,6 @@ fn start_sidecar_internal<'a>(
             )
         })?;
         let pid = child.id();
-        let stdin = child.stdin.take();
         let stdout = child
             .stdout
             .take()
@@ -636,237 +668,59 @@ fn start_sidecar_internal<'a>(
             .take()
             .ok_or(("INTERNAL", "failed to capture sidecar stderr".into()))?;
 
-        let instance_id = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
-        let pending_calls: PendingCalls = Arc::new(Mutex::new(HashMap::new()));
-        let initial_ready = if cfg.protocol == SidecarProtocol::Http {
-            ReadyState::Starting
-        } else {
-            ReadyState::Ready
-        };
-        let (ready_tx, ready_rx) = watch::channel(initial_ready);
-
+        let sc = Arc::new(LiveSidecar {
+            instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+            protocol: cfg.protocol,
+            pid,
+            port,
+            token: token.clone(),
+            bin_path,
+            process: ManagedChild::new(child),
+            pending_calls: Mutex::default(),
+            ready: watch::Sender::new(if port.is_some() {
+                ReadyState::Starting
+            } else {
+                ReadyState::Ready
+            }),
+            restart_count: restart.map_or(0, |r| r.attempt),
+            options,
+        });
         {
-            let mut reg = sidecar_registry().lock().await;
-            reg.insert(
-                name.to_string(),
-                LiveSidecar {
-                    instance_id,
-                    name: name.to_string(),
-                    protocol: cfg.protocol,
-                    pid,
-                    port,
-                    token: token.clone(),
-                    bin_path: bin_path.clone(),
-                    child,
-                    stdin,
-                    pending_calls: pending_calls.clone(),
-                    ready_tx: ready_tx.clone(),
-                    ready_rx,
-                    explicitly_stopped: false,
-                    restart_count,
-                    extra_args,
-                    extra_env,
-                    cwd_override,
-                },
-            );
+            let mut reg = lock(sidecar_registry());
+            // Returning drops the only handle, which kills the process just spawned.
+            if SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return Err(("CANCELLED", "the app is quitting".into()));
+            }
+            if !reg.may_restart(name, restart) {
+                return Err(restart_cancelled(name));
+            }
+            reg.restarting.remove(name);
+            reg.live.insert(name.to_string(), sc.clone());
         }
         drop(gate);
 
-        // Stdout reader + exit monitor / on-failure auto-restart loop.
-        let name_out = name.to_string();
-        let proto_out = cfg.protocol;
-        let restart_policy = cfg.restart;
-        let state_out = state.clone();
-        let proxy_out = proxy.clone();
-        let pending_out = pending_calls.clone();
-        let ready_tx_out = ready_tx.clone();
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout);
-            let mut buf: Vec<u8> = Vec::with_capacity(4096);
-            loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf).await {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        while matches!(buf.last(), Some(b'\n' | b'\r')) {
-                            buf.pop();
-                        }
-                        let line = String::from_utf8_lossy(&buf).into_owned();
-                        if proto_out == SidecarProtocol::Jsonl {
-                            if let Ok(parsed) = serde_json::from_str::<Value>(&line) {
-                                if let Some(reply_id) = parsed.get("id").and_then(Value::as_str) {
-                                    let waiter = {
-                                        let mut map = pending_out.lock().await;
-                                        map.remove(reply_id)
-                                    };
-                                    if let Some(tx) = waiter {
-                                        if let Some(err_val) =
-                                            parsed.get("error").filter(|v| !v.is_null())
-                                        {
-                                            let code = err_val
-                                                .get("code")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or("SIDECAR_ERROR")
-                                                .to_string();
-                                            let msg = err_val
-                                                .get("message")
-                                                .and_then(Value::as_str)
-                                                .map(String::from)
-                                                .unwrap_or_else(|| err_val.to_string());
-                                            let _ = tx.send(Err((code, msg)));
-                                        } else {
-                                            let res = parsed
-                                                .get("result")
-                                                .cloned()
-                                                .unwrap_or(Value::Null);
-                                            let _ = tx.send(Ok(res));
-                                        }
-                                        continue;
-                                    }
-                                }
-                                dispatch_sidecar_event(
-                                    &proxy_out,
-                                    &json!({
-                                        "name": name_out,
-                                        "type": "message",
-                                        "stream": "stdout",
-                                        "data": parsed,
-                                    }),
-                                );
-                                continue;
-                            }
-                        }
-                        dispatch_sidecar_event(
-                            &proxy_out,
-                            &json!({
-                                "name": name_out,
-                                "type": "message",
-                                "stream": "stdout",
-                                "data": line,
-                            }),
-                        );
-                    }
-                    Err(_) => break,
-                }
-            }
+        tokio::spawn(supervise(
+            state.clone(),
+            proxy.clone(),
+            name.to_string(),
+            cfg.restart,
+            sc.clone(),
+            stdout,
+        ));
 
-            // Process stdout closed — reap exit status if this instance is still registered.
-            let removed = {
-                let mut reg = sidecar_registry().lock().await;
-                if reg
-                    .get(&name_out)
-                    .is_some_and(|sc| sc.instance_id == instance_id)
-                {
-                    reg.remove(&name_out)
-                } else {
-                    None
-                }
-            };
-
-            let mut exit_code: Option<i32> = None;
-            let mut should_restart = false;
-            let mut next_attempt = 0u32;
-            let mut saved_args = Vec::new();
-            let mut saved_env = Vec::new();
-            let mut saved_cwd = None;
-
-            if let Some(mut sc) = removed {
-                drop(sc.stdin.take());
-                exit_code = match tokio::time::timeout(Duration::from_millis(1500), sc.child.wait())
-                    .await
-                {
-                    Ok(Ok(st)) => st.code(),
-                    _ => {
-                        let _ = sc.child.kill().await;
-                        None
-                    }
-                };
-                let _ = ready_tx_out.send(ReadyState::Failed(format!(
-                    "sidecar '{}' exited ({:?})",
-                    sc.name, exit_code
-                )));
-                fail_all_pending(
-                    &sc.pending_calls,
-                    "SIDECAR_EXITED",
-                    &format!("sidecar '{}' exited ({:?})", sc.name, exit_code),
-                )
-                .await;
-
-                let failed_exit = exit_code != Some(0);
-                if !sc.explicitly_stopped
-                    && !SHUTTING_DOWN.load(Ordering::SeqCst)
-                    && restart_policy == SidecarRestartPolicy::OnFailure
-                    && failed_exit
-                    && sc.restart_count < MAX_AUTO_RESTARTS
-                {
-                    should_restart = true;
-                    next_attempt = sc.restart_count + 1;
-                    saved_args = sc.extra_args;
-                    saved_env = sc.extra_env;
-                    saved_cwd = sc.cwd_override;
-                }
-            } else {
-                let _ = ready_tx_out.send(ReadyState::Failed("sidecar stopped".into()));
-                fail_all_pending(&pending_out, "SIDECAR_EXITED", "sidecar stopped").await;
-            }
-
-            dispatch_sidecar_event(
-                &proxy_out,
-                &json!({
-                    "name": name_out,
-                    "type": "exit",
-                    "code": exit_code,
-                    "restarting": should_restart,
-                }),
-            );
-
-            if should_restart {
-                let backoff_ms = (200u64 << (next_attempt.saturating_sub(1).min(4))).min(5000);
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                if !SHUTTING_DOWN.load(Ordering::SeqCst) {
-                    let _ = start_sidecar_internal(
-                        &state_out,
-                        &proxy_out,
-                        &name_out,
-                        saved_args,
-                        saved_env,
-                        saved_cwd,
-                        next_attempt,
-                    )
-                    .await;
-                }
-            }
-        });
-
-        // Stderr reader
         let name_err = name.to_string();
         let proxy_err = proxy.clone();
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr);
-            let mut buf: Vec<u8> = Vec::with_capacity(1024);
-            loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf).await {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        while matches!(buf.last(), Some(b'\n' | b'\r')) {
-                            buf.pop();
-                        }
-                        let line = String::from_utf8_lossy(&buf).into_owned();
-                        dispatch_sidecar_event(
-                            &proxy_err,
-                            &json!({
-                                "name": name_err,
-                                "type": "stderr",
-                                "stream": "stderr",
-                                "data": line,
-                            }),
-                        );
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
+        tokio::spawn(for_each_line(stderr, move |line| {
+            dispatch_sidecar_event(
+                &proxy_err,
+                &json!({
+                    "name": name_err,
+                    "type": "stderr",
+                    "stream": "stderr",
+                    "data": line,
+                }),
+            );
+        }));
 
         // For `http` protocol sidecars, wait for the loopback server to accept connections/health check
         // BEFORE transitioning ReadyState::Ready so concurrent `sidecar.start()` callers never race.
@@ -877,7 +731,7 @@ fn start_sidecar_internal<'a>(
                 .clamp(200, 60_000);
             if let Err((code, msg)) = wait_for_http_ready(
                 name,
-                instance_id,
+                sc.instance_id,
                 bound_port,
                 cfg.health_path.as_deref(),
                 token.as_deref(),
@@ -885,26 +739,183 @@ fn start_sidecar_internal<'a>(
             )
             .await
             {
-                let _ = ready_tx.send(ReadyState::Failed(msg.clone()));
-                // Clean up failed HTTP sidecar immediately.
-                let _ = handle_stop(&json!({ "name": name })).await;
+                // Only this instance: if it crashed, its automatic restart may already be underway.
+                let hung = lock(sidecar_registry()).retire(name, Some(sc.instance_id));
+                if let Some(sc) = hung {
+                    sc.ready.send_replace(ReadyState::Failed(msg.clone()));
+                    stop_retired(&sc).await;
+                }
                 return Err((code, msg));
             }
-            let _ = ready_tx.send(ReadyState::Ready);
+            // Not if it was stopped in the meantime.
+            sc.ready.send_if_modified(|state| {
+                let starting = *state == ReadyState::Starting;
+                if starting {
+                    *state = ReadyState::Ready;
+                }
+                starting
+            });
+            sc.wait_ready().await?;
         }
 
-        Ok(json!({
-            "name": name,
-            "pid": pid,
-            "protocol": protocol_str(cfg.protocol),
-            "port": port,
-            "url": port.map(|p| format!("http://127.0.0.1:{p}")),
-            "token": token,
-            "alreadyRunning": false,
-            "ready": true,
-            "binaryPath": bin_path.to_string_lossy(),
-        }))
+        Ok((sc, false))
     })
+}
+
+fn restart_cancelled(name: &str) -> (&'static str, String) {
+    (
+        "SIDECAR_STOPPED",
+        format!("the restart of sidecar '{name}' was cancelled"),
+    )
+}
+
+/// Relays stdout until the process ends, then reports the exit and restarts it if it crashed.
+async fn supervise(
+    state: Arc<RwLock<SharedAppState>>,
+    proxy: EventLoopProxy<HostEvent>,
+    name: String,
+    policy: SidecarRestartPolicy,
+    sc: Arc<LiveSidecar>,
+    stdout: tokio::process::ChildStdout,
+) {
+    for_each_line(stdout, |line| handle_stdout_line(&proxy, &name, &sc, line)).await;
+
+    // `None` if it was stopped on purpose. A restart is announced before the exit status is known,
+    // so a `sidecar.stop` arriving in between still finds something to cancel.
+    let crashed = {
+        let mut reg = lock(sidecar_registry());
+        let crashed = reg.retire(&name, Some(sc.instance_id));
+        if crashed.is_some()
+            && policy == SidecarRestartPolicy::OnFailure
+            && sc.restart_count < MAX_AUTO_RESTARTS
+            && !SHUTTING_DOWN.load(Ordering::SeqCst)
+        {
+            reg.restarting.insert(name.clone(), sc.instance_id);
+        }
+        crashed
+    };
+    if crashed.is_none() {
+        dispatch_exit(&proxy, &name, None, false);
+        return;
+    }
+
+    let status = sc.process.stop(EXIT_GRACE).await;
+    let exit_code = status.and_then(|s| s.code());
+    let restarting = {
+        let mut reg = lock(sidecar_registry());
+        reg.leaving.remove(&sc.instance_id);
+        let announced = reg.restarting.get(&name) == Some(&sc.instance_id);
+        if announced && exit_code == Some(0) {
+            reg.restarting.remove(&name);
+        }
+        announced && exit_code != Some(0)
+    };
+    sc.fail(
+        "SIDECAR_EXITED",
+        &format!("sidecar '{name}' exited ({exit_code:?})"),
+    );
+    dispatch_exit(&proxy, &name, exit_code, restarting);
+    if !restarting {
+        return;
+    }
+
+    let restart = Restart {
+        of: sc.instance_id,
+        attempt: sc.restart_count + 1,
+    };
+    let backoff_ms = (200u64 << (restart.attempt.saturating_sub(1).min(4))).min(5000);
+    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+    let options = sc.options.clone();
+    if let Err((code, msg)) = start_instance(&state, &proxy, &name, options, Some(restart)).await {
+        // The entry is gone if the restart was cancelled, or if the new instance came up far enough
+        // to report on itself. Otherwise nobody else tells the page that it is not coming back.
+        let gave_up = {
+            let mut reg = lock(sidecar_registry());
+            let ours = reg.may_restart(&name, Some(restart));
+            if ours {
+                reg.restarting.remove(&name);
+            }
+            ours
+        };
+        if gave_up {
+            dispatch_start_error(&proxy, &name, code, &msg);
+        }
+    }
+}
+
+fn handle_stdout_line(
+    proxy: &EventLoopProxy<HostEvent>,
+    name: &str,
+    sc: &LiveSidecar,
+    line: String,
+) {
+    let mut data = Value::String(line);
+    if sc.protocol == SidecarProtocol::Jsonl {
+        if let Some(parsed) = data
+            .as_str()
+            .and_then(|l| serde_json::from_str::<Value>(l).ok())
+        {
+            let waiting = parsed
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| lock(&sc.pending_calls).remove(id));
+            if let Some(tx) = waiting {
+                let _ = tx.send(parse_call_reply(&parsed));
+                return;
+            }
+            data = parsed;
+        }
+    }
+    dispatch_sidecar_event(
+        proxy,
+        &json!({
+            "name": name,
+            "type": "message",
+            "stream": "stdout",
+            "data": data,
+        }),
+    );
+}
+
+fn parse_call_reply(reply: &Value) -> CallReply {
+    let Some(err) = reply.get("error").filter(|v| !v.is_null()) else {
+        return Ok(reply.get("result").cloned().unwrap_or(Value::Null));
+    };
+    let code = err.get("code").and_then(Value::as_str);
+    let msg = err.get("message").and_then(Value::as_str);
+    Err((
+        code.unwrap_or("SIDECAR_ERROR").to_string(),
+        msg.map_or_else(|| err.to_string(), String::from),
+    ))
+}
+
+fn dispatch_exit(
+    proxy: &EventLoopProxy<HostEvent>,
+    name: &str,
+    code: Option<i32>,
+    restarting: bool,
+) {
+    dispatch_sidecar_event(
+        proxy,
+        &json!({
+            "name": name,
+            "type": "exit",
+            "code": code,
+            "restarting": restarting,
+        }),
+    );
+}
+
+fn dispatch_start_error(proxy: &EventLoopProxy<HostEvent>, name: &str, code: &str, msg: &str) {
+    dispatch_sidecar_event(
+        proxy,
+        &json!({
+            "name": name,
+            "type": "error",
+            "code": code,
+            "message": msg,
+        }),
+    );
 }
 
 async fn wait_for_http_ready(
@@ -918,14 +929,15 @@ async fn wait_for_http_ready(
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         // Abort early if process already died.
-        {
-            let reg = sidecar_registry().lock().await;
-            if reg.get(name).is_none_or(|sc| sc.instance_id != instance_id) {
-                return Err((
-                    "SIDECAR_EXITED",
-                    format!("HTTP sidecar '{name}' exited before listening on 127.0.0.1:{port}"),
-                ));
-            }
+        let current = lock(sidecar_registry())
+            .live
+            .get(name)
+            .map(|sc| sc.instance_id);
+        if current != Some(instance_id) {
+            return Err((
+                "SIDECAR_EXITED",
+                format!("HTTP sidecar '{name}' exited before listening on 127.0.0.1:{port}"),
+            ));
         }
 
         if let Some(hp) = health_path {
@@ -1291,13 +1303,6 @@ fn leak_or_map_code(code: &str) -> &'static str {
     }
 }
 
-async fn fail_all_pending(pending: &PendingCalls, code: &str, msg: &str) {
-    let mut map = pending.lock().await;
-    for (_, tx) in map.drain() {
-        let _ = tx.send(Err((code.to_string(), msg.to_string())));
-    }
-}
-
 fn dispatch_sidecar_event(proxy: &EventLoopProxy<HostEvent>, payload: &Value) {
     let serialized = serde_json::to_string(payload)
         .unwrap_or_else(|_| "null".into())
@@ -1313,14 +1318,14 @@ fn dispatch_sidecar_event(proxy: &EventLoopProxy<HostEvent>, payload: &Value) {
 
 pub fn stop_all_blocking() {
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
-    if let Some(reg) = SIDECARS.get() {
-        if let Ok(mut map) = reg.try_lock() {
-            for (_, mut sc) in map.drain() {
-                sc.explicitly_stopped = true;
-                drop(sc.stdin.take());
-                let _ = sc.child.start_kill();
-            }
-        }
+    let Some(reg) = SIDECARS.get() else { return };
+    let mut reg = lock(reg);
+    reg.restarting.clear();
+    for (_, sc) in reg.live.drain() {
+        sc.process.kill_now();
+    }
+    for (_, sc) in reg.leaving.drain() {
+        sc.process.kill_now();
     }
 }
 
@@ -1380,5 +1385,76 @@ mod tests {
         server.await.unwrap();
         assert_eq!(res["status"], 200);
         assert_eq!(res["json"]["pong"], true);
+    }
+
+    /// A sidecar that waits for input.
+    #[cfg(unix)]
+    fn idle_sidecar(instance_id: u64) -> Arc<LiveSidecar> {
+        let child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        Arc::new(LiveSidecar {
+            instance_id,
+            protocol: SidecarProtocol::Http,
+            pid: child.id(),
+            port: None,
+            token: None,
+            bin_path: "cat".into(),
+            process: ManagedChild::new(child),
+            pending_calls: Mutex::default(),
+            ready: watch::Sender::new(ReadyState::Starting),
+            restart_count: 0,
+            options: LaunchOptions::default(),
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_registry_tells_instances_of_a_sidecar_apart() {
+        let mut registry = Registry::default();
+        registry.live.insert("db".into(), idle_sidecar(2));
+        // The first instance hung and is reported late, when the second one is running already.
+        assert!(registry.retire("db", Some(1)).is_none());
+        assert!(registry.retire("other", None).is_none());
+        let retired = registry.retire("db", Some(2)).unwrap();
+        assert_eq!(retired.instance_id, 2);
+        assert!(registry.live.is_empty());
+        assert!(
+            registry.leaving.contains_key(&2),
+            "quitting has to end it as long as it runs"
+        );
+
+        let restart = |of| Some(Restart { of, attempt: 1 });
+        assert!(!registry.may_restart("db", restart(2)));
+        registry.restarting.insert("db".into(), 2);
+        assert!(registry.may_restart("db", restart(2)));
+        assert!(!registry.may_restart("db", restart(1)));
+        // `sidecar.stop` while the restart is due. Starting it by hand is still possible.
+        registry.restarting.remove("db");
+        assert!(!registry.may_restart("db", restart(2)));
+        assert!(registry.may_restart("db", None));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_a_sidecar_answers_everyone_who_waits_for_it() {
+        let sc = idle_sidecar(u64::MAX);
+        let (sender, call) = oneshot::channel();
+        lock(&sc.pending_calls).insert("1".into(), sender);
+        let waiting = tokio::spawn({
+            let sc = sc.clone();
+            async move { sc.wait_ready().await }
+        });
+        tokio::task::yield_now().await;
+        stop_retired(&sc).await;
+        assert_eq!(call.await.unwrap().unwrap_err().0, "SIDECAR_STOPPED");
+        assert_eq!(waiting.await.unwrap().unwrap_err().0, "SIDECAR_EXITED");
+        let stdin = sc.process.stdin().unwrap();
+        assert!(stdin.push(b"late".to_vec()).is_err());
+        let pid = sc.pid.unwrap() as i32;
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "still running");
     }
 }

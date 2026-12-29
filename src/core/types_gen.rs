@@ -264,6 +264,8 @@ export interface PottoNetFetchResponse {
 export interface PottoNetStreamOptions extends PottoNetFetchOptions {
   onChunk?: (chunk: string) => void;
   onEnd?: (info: { totalBytes: number }) => void;
+  /** Same as `onEnd`. */
+  onDone?: (info: { totalBytes: number }) => void;
   onError?: (error: Error) => void;
 }
 
@@ -275,6 +277,12 @@ export interface PottoNetStreamHandle extends AsyncIterable<string> {
   readonly headers: Record<string, string>;
   readonly done: Promise<{ totalBytes: number }>;
   abort(): Promise<{ ok: true; aborted: boolean }>;
+  /** Callbacks added here first get what arrived before. */
+  onChunk(cb: (chunk: string) => void): PottoNetStreamHandle;
+  onEnd(cb: (info: { totalBytes: number }) => void): PottoNetStreamHandle;
+  /** Same as `onEnd`. */
+  onDone(cb: (info: { totalBytes: number }) => void): PottoNetStreamHandle;
+  onError(cb: (error: Error) => void): PottoNetStreamHandle;
 }
 
 export interface PottoNetApi {
@@ -287,9 +295,10 @@ export interface PottoAppPaths {
   appId: string;
   name: string;
   version: string;
-  dataDir: string;
-  cacheDir: string;
-  appDir: string;
+  /** The directories are `null` for apps without any permission that lets them use a path. */
+  dataDir: string | null;
+  cacheDir: string | null;
+  appDir: string | null;
 }
 
 export interface PottoUpdateCheckResult {

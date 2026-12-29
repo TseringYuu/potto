@@ -103,18 +103,20 @@ pub fn send_if_running(app_dir: &Path, command: SessionCommand) -> Result<Option
         .enable_all()
         .build()?;
     rt.block_on(async {
-        let sock = socket_path_for_dir(app_dir);
-        if !sock.exists() {
-            return Ok(None);
-        }
-        match send_raw(&sock, &command).await {
+        match send_raw(&socket_path_for_dir(app_dir), &command).await {
             Ok(rep) => Ok(Some(rep)),
-            Err(_) => {
-                let _ = std::fs::remove_file(&sock);
-                Ok(None)
-            }
+            Err(e) if is_nobody_there(&e) => Ok(None),
+            Err(e) => Err(e),
         }
     })
+}
+
+/// Whether sending failed because no host is running. A host that crashed leaves its socket behind.
+fn is_nobody_there(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| matches!(e.kind(), ConnectionRefused | NotFound))
 }
 
 fn spawn_host_daemon(

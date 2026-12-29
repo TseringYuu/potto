@@ -55,19 +55,17 @@ pub fn inject_runtime_head_with_options(
     };
     let bridge = "<script src=\"/__potto__/bridge.js\"></script>";
 
-    let html_no_old_csp = strip_existing_csp_metas(raw_html);
-    let (html_after_map, had_importmap) =
-        merge_existing_importmap(&html_no_old_csp, &resolved_imports);
+    // A policy the page brings along stays in force: it can only tighten the one above, and as
+    // everything here goes first, it does not affect the bridge.
+    let (html_after_map, had_importmap) = merge_existing_importmap(raw_html, &resolved_imports);
     let mut head_snippet = String::new();
-    // For nested desktop HTML entries (e.g. `src/renderer/index.html`) served at `/`,
+    // For nested HTML entries (e.g. `src/renderer/index.html`) served at `/`,
     // inject `<base href="/src/renderer/">` so relative `./index.tsx` and `./favicon.ico` resolve cleanly.
-    if origin != "." {
-        if let Some(entry) = entry_rel {
-            let clean = entry.trim_start_matches("./").trim_start_matches('/');
-            if let Some((dir, _)) = clean.rsplit_once('/') {
-                if !dir.is_empty() && !html_after_map.to_ascii_lowercase().contains("<base ") {
-                    head_snippet.push_str(&format!("<base href=\"/{dir}/\">\n"));
-                }
+    if let Some(entry) = entry_rel {
+        let clean = entry.trim_start_matches("./").trim_start_matches('/');
+        if let Some((dir, _)) = clean.rsplit_once('/') {
+            if !dir.is_empty() && !html_after_map.to_ascii_lowercase().contains("<base ") {
+                head_snippet.push_str(&format!("<base href=\"/{dir}/\">\n"));
             }
         }
     }
@@ -142,9 +140,10 @@ pub fn synthesize_js_entry_html_with_options(
     )
 }
 
-/// Removes any preexisting `<meta http-equiv="Content-Security-Policy" ...>` tags so browsers
-/// enforce only Potto's unified CSP rather than the stricter intersection of stale Electron/Vite CSPs.
-fn strip_existing_csp_metas(html: &str) -> String {
+/// Removes `<meta http-equiv="Content-Security-Policy" ...>` tags. For `potto migrate`: a policy
+/// written for Electron or a dev server would block parts of the migrated app.
+#[cfg(any(feature = "dev-cli", test))]
+pub fn strip_csp_metas(html: &str) -> String {
     let lower = html.to_ascii_lowercase();
     if !lower.contains("content-security-policy") {
         return html.to_string();
@@ -326,18 +325,22 @@ mod tests {
     }
 
     #[test]
-    fn strips_existing_csp_meta_and_allows_data_blob_styles() {
-        let raw = "<!doctype html><html><head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'\"><title>X</title></head><body></body></html>";
+    fn keeps_the_policy_of_the_page_behind_the_bridge() {
+        let raw = "<!doctype html><html><head><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self'\"><title>X</title></head><body></body></html>";
         let out = inject_runtime_head(raw, "potto://dev.test.app", &BTreeMap::new());
-        assert_eq!(
-            out.matches("Content-Security-Policy").count(),
-            1,
-            "expected single CSP, got: {out}"
-        );
-        assert!(
-            !out.contains("default-src 'none'"),
-            "stale CSP must be stripped: {out}"
-        );
+        let own = out.find("content=\"script-src 'self'\"").expect("kept");
+        assert!(out.find("importmap").unwrap() < own, "got: {out}");
+        assert!(out.find("bridge.js").unwrap() < own, "got: {out}");
+
+        let migrated = strip_csp_metas(raw);
+        assert!(!migrated.contains("Content-Security-Policy"));
+        assert!(migrated.contains("<title>X</title>"));
+    }
+
+    #[test]
+    fn allows_data_blob_styles_and_loopback_for_http_sidecars_only() {
+        let raw = "<!doctype html><html><head><title>X</title></head><body></body></html>";
+        let out = inject_runtime_head(raw, "potto://dev.test.app", &BTreeMap::new());
         assert!(
             out.contains("style-src 'self' 'unsafe-inline' data: blob:"),
             "got: {out}"

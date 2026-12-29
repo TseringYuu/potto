@@ -1,11 +1,14 @@
+mod backup;
 mod config;
 mod transform;
 
 use crate::core::deps;
+use crate::core::html_inject::strip_csp_metas;
 use crate::core::import_scan;
 use crate::core::manifest::AppManifest;
 use crate::core::transpiler::{self, TranspileConfig};
 use anyhow::{bail, Context, Result};
+use backup::Backup;
 use config::{
     classify_package_deps, discover_aliases, extract_html_title, humanize_name,
     read_package_lock_versions, read_pnpm_workspace_catalog, read_vite_env_files, rescue_used_deps,
@@ -306,6 +309,8 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
         None => src_dir.clone(),
     };
 
+    // In place, every file is saved before it is changed or removed.
+    let mut backup = Backup::new((in_place && !opts.dry_run).then_some(&dst_dir));
     if !opts.dry_run {
         if let Some(ref out) = opts.out_dir {
             if out.exists() && fs::read_dir(out)?.next().is_some() {
@@ -319,14 +324,8 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
             let keep_root_build = html_references_root_dir(&src_dir, "build");
             copy_project_tree(&src_dir, &src_dir, out, keep_root_dist, keep_root_build)?;
         } else {
-            let backup = dst_dir.join(".potto/migrate-backup");
-            fs::create_dir_all(&backup)?;
-            if has_pkg_json {
-                let _ = fs::copy(&pkg_path, backup.join("package.json"));
-            }
-            if dst_dir.join("index.html").is_file() {
-                let _ = fs::copy(dst_dir.join("index.html"), backup.join("index.html"));
-            }
+            backup.save("package.json")?;
+            backup.save("index.html")?;
         }
     }
 
@@ -425,11 +424,13 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
             &mut converted_json_originals,
             &mut stats,
             &mut todos,
+            &mut backup,
         )?;
         if outcome.used_env {
             uses_env_shim = true;
         }
         if !opts.dry_run && outcome.changed {
+            backup.save(rel)?;
             fs::write(&full, outcome.code)?;
         }
     }
@@ -438,6 +439,7 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
     // importers of the same `.json` file all rewrite cleanly to `.json.ts`.
     if !opts.dry_run {
         for json_rel in &converted_json_originals {
+            backup.save(json_rel)?;
             let _ = fs::remove_file(dst_dir.join(json_rel));
         }
     }
@@ -477,6 +479,7 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
         } else {
             "__potto_env__.ts"
         };
+        backup.save(env_rel)?;
         write_potto_env_module(&dst_dir.join(env_rel), &vite_envs)?;
         if let Some(ref entry_script) = entry_script_rel {
             let entry_full = dst_dir.join(entry_script);
@@ -485,6 +488,7 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
                 let rel_import = relative_specifier(Path::new(entry_script), Path::new(env_rel));
                 if !raw.contains("__potto_env__.ts") {
                     let injected = format!("import \"{rel_import}\";\n{raw}");
+                    backup.save(entry_script)?;
                     fs::write(&entry_full, injected)?;
                 }
             }
@@ -509,9 +513,21 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
                             .into(),
                 });
             }
+            let without_csp = strip_csp_metas(&raw);
+            if without_csp != raw {
+                todos.push(MigrateTodo {
+                    severity: "info",
+                    kind: "HTML_CSP_REMOVED",
+                    file: entry_file.clone(),
+                    line: 1,
+                    message: "The Content-Security-Policy of the page was written for its previous platform and is left out: potto applies the policy of a page on top of its own, so it would block parts of the app.".into(),
+                    hint: "Potto limits network access by `[permissions].net` in app.toml. For stricter rules, add a `<meta http-equiv=\"Content-Security-Policy\">` again and run `potto verify`.".into(),
+                });
+            }
             if !opts.dry_run {
-                let normalized = normalize_index_html(&raw);
+                let normalized = normalize_index_html(&without_csp);
                 if normalized != raw {
+                    backup.save(&entry_file)?;
                     fs::write(dst_dir.join(&entry_file), normalized)?;
                 }
             }
@@ -547,6 +563,8 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
     );
 
     if !opts.dry_run {
+        backup.save("app.toml")?;
+        backup.save(deps::LOCK_FILE)?;
         fs::write(dst_dir.join("app.toml"), &app_toml_str)?;
         let _ = crate::core::types_gen::ensure_sys_types(&dst_dir);
     }
@@ -689,6 +707,7 @@ pub fn run_migrate(opts: MigrateOptions) -> Result<Value> {
         "in_place": in_place,
         "source_dir": src_dir.to_string_lossy(),
         "output_dir": dst_dir.to_string_lossy(),
+        "backup_dir": backup.dir(),
         "duration_ms": started.elapsed().as_millis(),
         "app": {
             "id": app_id,
@@ -1637,5 +1656,77 @@ export function Card() {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_migration_in_place_keeps_every_original() {
+        let project = std::env::temp_dir().join(format!("potto-mig-{}", uuid::Uuid::new_v4()));
+        let html = r#"<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="script-src 'self'"></head><body><div id="root"></div><script type="module" src="/src/main.ts"></script></body></html>"#;
+        let files = [
+            ("package.json", "{\"name\":\"in-place\",\"version\":\"1.0.0\"}\n"),
+            ("index.html", html),
+            ("tsconfig.json", "{\"compilerOptions\":{\"paths\":{\"@/*\":[\"./src/*\"]}}}"),
+            (".env", "VITE_TAG=\"x\"\n"),
+            ("src/config.json", "{\"port\":1}\n"),
+            ("src/a.ts", "import config from \"@/config.json\";\nexport const a = config.port;\n"),
+            ("src/plain.ts", "export const plain = 1;\n"),
+            (
+                "src/main.ts",
+                "import { a } from \"@/a\";\nimport { version } from \"../package.json\";\nconsole.log(a, version, import.meta.env.VITE_TAG);\n",
+            ),
+            ("src/__potto_env__.ts", "export {};\n"),
+            ("public/robots.txt", "*\n"),
+            ("app.toml", "id = \"dev.mine\"\n"),
+            ("potto.lock", "{}\n"),
+        ];
+        for (path, content) in files {
+            let path = project.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        let migrate = |dry_run| {
+            run_migrate(MigrateOptions {
+                src_dir: project.clone(),
+                out_dir: None,
+                dry_run,
+                no_sync: true,
+            })
+            .unwrap()
+        };
+        assert_eq!(migrate(true)["backup_dir"], Value::Null);
+        assert!(!project.join(".potto").exists());
+
+        let report = migrate(false);
+        let backup = PathBuf::from(report["backup_dir"].as_str().unwrap());
+        let mut changed = Vec::new();
+        for (path, original) in files {
+            if fs::read_to_string(project.join(path)).ok().as_deref() == Some(original) {
+                continue;
+            }
+            changed.push(path);
+            let copy = fs::read_to_string(backup.join(path));
+            assert_eq!(copy.ok().as_deref(), Some(original), "{path}");
+        }
+        let expected = [
+            "package.json",
+            "index.html",
+            "src/config.json",
+            "src/a.ts",
+            "src/main.ts",
+            "src/__potto_env__.ts",
+            "app.toml",
+        ];
+        assert_eq!(changed, expected);
+        let page = fs::read_to_string(project.join("index.html")).unwrap();
+        assert!(!page.contains("Content-Security-Policy"), "{page}");
+        let todos = report["todos"].as_array().unwrap();
+        assert!(todos.iter().any(|todo| todo["kind"] == "HTML_CSP_REMOVED"));
+
+        // Another run does not replace the originals with what the first one made of them.
+        let again = migrate(false);
+        assert_ne!(again["backup_dir"], report["backup_dir"]);
+        let page = fs::read_to_string(backup.join("index.html")).unwrap();
+        assert_eq!(page, html);
+        fs::remove_dir_all(&project).unwrap();
     }
 }

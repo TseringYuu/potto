@@ -4,10 +4,11 @@
 //!   zero `ulimit -n` fd pressure, zero external crate bloat).
 //! - Windows: Overlapped Win32 `ReadDirectoryChangesW` with instant `stop_event` cancellation.
 //! - Reuses `[permissions].fs_read` sandbox (`policy.check_fs_watch`) and guarantees cleanup on
-//!   `fs.unwatch` and app exit (`stop_all_blocking`).
+//!   `fs.unwatch`, when the page goes away (`release_retired`) and app exit (`stop_all_blocking`).
 
 use crate::host::{HostEvent, SharedAppState};
-use crate::sys::{required_str, SysResult};
+use crate::sys::page::PageOwner;
+use crate::sys::{lock, required_str, SysResult};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -32,6 +33,7 @@ pub(crate) struct RawWatchEvent {
 }
 
 struct LiveWatcher {
+    owner: PageOwner,
     stop_fn: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -49,21 +51,50 @@ impl Drop for LiveWatcher {
     }
 }
 
-static WATCHERS: OnceLock<Arc<Mutex<HashMap<String, LiveWatcher>>>> = OnceLock::new();
+static WATCHERS: OnceLock<Mutex<HashMap<String, LiveWatcher>>> = OnceLock::new();
 static NEXT_WATCH_ID: AtomicU64 = AtomicU64::new(1);
 
-fn watch_registry() -> &'static Arc<Mutex<HashMap<String, LiveWatcher>>> {
-    WATCHERS.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+fn watch_registry() -> &'static Mutex<HashMap<String, LiveWatcher>> {
+    WATCHERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn check_watch_limit(reg: &HashMap<String, LiveWatcher>) -> Result<(), (&'static str, String)> {
+    if reg.len() >= MAX_WATCHERS {
+        return Err((
+            "LIMIT_EXCEEDED",
+            format!("maximum concurrent fs watchers ({MAX_WATCHERS}) reached"),
+        ));
+    }
+    Ok(())
+}
+
+/// Hands the watcher back if it may not be kept; dropping it stops it, which must not happen while
+/// the registry is locked.
+fn register_watcher(
+    id: &str,
+    watcher: LiveWatcher,
+) -> Result<(), (LiveWatcher, (&'static str, String))> {
+    let mut reg = lock(watch_registry());
+    if !watcher.owner.is_live() {
+        let gone = "the page that started this watcher is gone";
+        return Err((watcher, ("CANCELLED", gone.into())));
+    }
+    if let Err(full) = check_watch_limit(&reg) {
+        return Err((watcher, full));
+    }
+    reg.insert(id.to_string(), watcher);
+    Ok(())
 }
 
 pub fn handle(
     state: &Arc<RwLock<SharedAppState>>,
     proxy: &EventLoopProxy<HostEvent>,
+    owner: &PageOwner,
     method: &str,
     params: &Value,
 ) -> SysResult {
     match method {
-        "fs.watch" => handle_watch(state, proxy, params),
+        "fs.watch" => handle_watch(state, proxy, owner, params),
         "fs.unwatch" => handle_unwatch(params),
         _ => Err(("UNKNOWN_METHOD", format!("unknown watch method '{method}'"))),
     }
@@ -72,6 +103,7 @@ pub fn handle(
 fn handle_watch(
     state: &Arc<RwLock<SharedAppState>>,
     proxy: &EventLoopProxy<HostEvent>,
+    owner: &PageOwner,
     params: &Value,
 ) -> SysResult {
     let raw_path = required_str(params, "path")?;
@@ -126,17 +158,7 @@ fn handle_watch(
         None => DEFAULT_IGNORES.iter().map(|s| (*s).to_string()).collect(),
     };
 
-    {
-        let reg = watch_registry()
-            .lock()
-            .map_err(|_| ("INTERNAL", "watch registry poisoned".into()))?;
-        if reg.len() >= MAX_WATCHERS {
-            return Err((
-                "LIMIT_EXCEEDED",
-                format!("maximum concurrent fs watchers ({MAX_WATCHERS}) reached"),
-            ));
-        }
-    }
+    check_watch_limit(&lock(watch_registry()))?;
 
     let id = format!("watch_{}", NEXT_WATCH_ID.fetch_add(1, Ordering::Relaxed));
     let (tx, rx) = mpsc::channel::<RawWatchEvent>();
@@ -162,18 +184,11 @@ fn handle_watch(
     });
 
     let stop_fn = start_platform_watcher(&watch_dir, recursive, debounce_ms, tx)?;
-
-    {
-        let mut reg = watch_registry()
-            .lock()
-            .map_err(|_| ("INTERNAL", "watch registry poisoned".into()))?;
-        reg.insert(
-            id.clone(),
-            LiveWatcher {
-                stop_fn: Some(stop_fn),
-            },
-        );
-    }
+    let watcher = LiveWatcher {
+        owner: owner.clone(),
+        stop_fn: Some(stop_fn),
+    };
+    register_watcher(&id, watcher).map_err(|(_, reason)| reason)?;
 
     Ok(json!({
         "id": id,
@@ -184,12 +199,7 @@ fn handle_watch(
 
 fn handle_unwatch(params: &Value) -> SysResult {
     let id = required_str(params, "id")?;
-    let removed = {
-        let mut reg = watch_registry()
-            .lock()
-            .map_err(|_| ("INTERNAL", "watch registry poisoned".into()))?;
-        reg.remove(id)
-    };
+    let removed = lock(watch_registry()).remove(id);
     if let Some(mut w) = removed {
         w.stop();
         Ok(json!({ "ok": true, "removed": true }))
@@ -198,13 +208,28 @@ fn handle_unwatch(params: &Value) -> SysResult {
     }
 }
 
+/// Stops every watcher whose page was reloaded, navigated away or closed. Stopping waits for the
+/// watcher's own queue or thread, so it happens off the caller's (main) thread.
+pub fn release_retired() {
+    let Some(reg) = WATCHERS.get() else { return };
+    let retired: Vec<LiveWatcher> = {
+        let mut reg = lock(reg);
+        let ids: Vec<String> = reg
+            .iter()
+            .filter(|(_, w)| !w.owner.is_live())
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.iter().filter_map(|id| reg.remove(id)).collect()
+    };
+    if !retired.is_empty() {
+        std::thread::spawn(move || drop(retired));
+    }
+}
+
 pub fn stop_all_blocking() {
     if let Some(reg) = WATCHERS.get() {
-        if let Ok(mut map) = reg.lock() {
-            for (_, mut w) in map.drain() {
-                w.stop();
-            }
-        }
+        let all: Vec<LiveWatcher> = lock(reg).drain().map(|(_, w)| w).collect();
+        drop(all);
     }
 }
 
@@ -480,8 +505,15 @@ fn start_platform_watcher(
 
     extern "C" {
         fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> DispatchQueueT;
+        fn dispatch_sync_f(
+            queue: DispatchQueueT,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
         fn dispatch_release(object: DispatchQueueT);
     }
+
+    extern "C" fn no_op(_context: *mut c_void) {}
 
     struct CallbackBox {
         tx: mpsc::Sender<RawWatchEvent>,
@@ -607,9 +639,11 @@ fn start_platform_watcher(
         let c = ctx_addr as *mut CallbackBox;
         FSEventStreamStop(s);
         FSEventStreamInvalidate(s);
+        // Invalidate only prevents new callbacks. One may still be running on the queue, so wait
+        // for the queue to drain before freeing what it uses.
+        dispatch_sync_f(q, std::ptr::null_mut(), no_op);
         FSEventStreamRelease(s);
         dispatch_release(q);
-        // Safe to drop after FSEventStreamInvalidate returns (no callbacks can run afterwards).
         drop(Box::from_raw(c));
     }))
 }
@@ -768,8 +802,11 @@ fn start_platform_watcher(
                     offset += info.NextEntryOffset as usize;
                 }
             } else {
+                // Until the request has really ended, the system may still write to `buf` and `ov`.
+                let mut bytes = 0u32;
                 unsafe {
                     let _ = CancelIoEx(h_dir, Some(&ov));
+                    let _ = GetOverlappedResult(h_dir, &ov, &mut bytes, true);
                 }
                 break;
             }
@@ -922,5 +959,54 @@ mod tests {
             saw_file,
             "expected native watcher to observe hello.txt event"
         );
+    }
+
+    #[test]
+    fn stopping_a_busy_watcher_leaves_no_callback_behind() {
+        let dir = std::env::temp_dir().join(format!("potto-watch-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let canon = dir.canonicalize().unwrap();
+        for round in 0..20 {
+            let (tx, rx) = mpsc::channel();
+            let stop = start_platform_watcher(&canon, true, 10, tx).unwrap();
+            for n in 0..40 {
+                std::fs::write(canon.join(format!("{round}-{n}.txt")), "x").unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(12));
+            stop();
+            // The sender lives in the freed context, so a late callback could not go unnoticed.
+            while rx.try_recv().is_ok() {}
+            assert_eq!(rx.try_recv().unwrap_err(), mpsc::TryRecvError::Disconnected);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reloading_the_page_stops_its_watchers_and_refuses_late_ones() {
+        use crate::sys::page;
+        use std::sync::atomic::AtomicBool;
+
+        let owner = PageOwner::current("watch-test-reload");
+        let stopped = Arc::new(AtomicBool::new(false));
+        let watcher = |flag: &Arc<AtomicBool>| {
+            let flag = flag.clone();
+            LiveWatcher {
+                owner: owner.clone(),
+                stop_fn: Some(Box::new(move || flag.store(true, Ordering::Release))),
+            }
+        };
+        assert!(register_watcher("test_watch", watcher(&stopped)).is_ok());
+
+        page::retire("watch-test-reload");
+        release_retired();
+        assert!(!lock(watch_registry()).contains_key("test_watch"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !stopped.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline, "never stopped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let late = register_watcher("test_late", watcher(&stopped));
+        assert_eq!(late.err().map(|(_, (code, _))| code), Some("CANCELLED"));
     }
 }

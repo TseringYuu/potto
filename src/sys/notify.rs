@@ -1,5 +1,5 @@
 use crate::host::SharedAppState;
-use crate::sys::{required_str, SysResult};
+use crate::sys::{denied, required_str, SysResult};
 use serde_json::{json, Value};
 use std::sync::{Arc, RwLock};
 
@@ -29,7 +29,13 @@ async fn handle_send(state: &Arc<RwLock<SharedAppState>>, params: &Value) -> Sys
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let headless = state.read().map(|g| g.headless).unwrap_or(false);
+    let headless = {
+        let guard = state
+            .read()
+            .map_err(|_| ("INTERNAL", "state lock poisoned".into()))?;
+        guard.policy.check_notify().map_err(denied)?;
+        guard.headless
+    };
     if headless {
         return Ok(json!({ "ok": true, "delivered": false, "headless": true }));
     }

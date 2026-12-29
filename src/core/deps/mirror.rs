@@ -1,3 +1,4 @@
+use super::fetch::Fetcher;
 use super::{compute_deps_digest, LockedFile, PottoLock, LOCK_FILE, PKG_SUBDIR};
 use crate::core::import_scan::{
     analyze_and_prune_barrel, extract_all_js_specifiers, extract_css_asset_spans,
@@ -5,13 +6,14 @@ use crate::core::import_scan::{
     BarrelAction,
 };
 use crate::core::manifest::AppManifest;
+use crate::core::replace_file;
 use anyhow::{bail, Context, Result};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::Path;
+use std::sync::Arc;
 use tokio::task::JoinSet;
 use url::Url;
 
@@ -23,6 +25,38 @@ pub(super) struct MirrorStats {
     pub pruned_barrels: usize,
     pub global_cache_hits: usize,
     pub network_fetches: usize,
+}
+
+/// The dependencies of an app, ready to be installed.
+pub(super) struct Mirror {
+    pub lock: PottoLock,
+    pub stats: MirrorStats,
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+impl Mirror {
+    /// Writes the files and then the lock that names them. A failure on the way leaves an app that
+    /// the next sync completes, because the files do not match its lock.
+    pub fn install(&self, app_dir: &Path) -> Result<()> {
+        let pkg_dir = app_dir.join(PKG_SUBDIR);
+        fs::create_dir_all(&pkg_dir)?;
+        for (name, bytes) in &self.files {
+            let path = pkg_dir.join(name);
+            replace_file(&path, bytes)
+                .with_context(|| format!("failed to write {}", path.display()))?;
+        }
+        let lock = serde_json::to_vec_pretty(&self.lock)?;
+        replace_file(&app_dir.join(LOCK_FILE), &lock).context("failed to write potto.lock")?;
+        for entry in fs::read_dir(&pkg_dir)?.flatten() {
+            if !self
+                .files
+                .contains_key(entry.file_name().to_string_lossy().as_ref())
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -384,24 +418,17 @@ pub(super) fn build_on_demand_roots(
     roots
 }
 
+/// Gets everything the app imports and prepares it for offline use. The result depends on nothing
+/// but the arguments and what the fetcher returns: `potto.lock` is there to find out when the same
+/// dependencies give other files.
 pub(super) async fn mirror_all(
-    app_dir: &Path,
     manifest: &AppManifest,
     scan: &AppImportScan,
-) -> Result<(PottoLock, MirrorStats)> {
+    fetcher: Arc<Fetcher>,
+) -> Result<Mirror> {
     let registry = manifest.effective_registry();
     let all_ext = collect_externals(manifest);
     let all_pins = collect_peer_pins(manifest);
-    let client = build_http_client()?;
-    let pkg_dir = app_dir.join(PKG_SUBDIR);
-    if pkg_dir.exists() {
-        fs::remove_dir_all(&pkg_dir)?;
-    }
-    fs::create_dir_all(&pkg_dir)?;
-    let global_cache = global_cache_dir();
-    let _ = fs::create_dir_all(&global_cache);
-    let bypass_cache = env_flag_enabled("POTTO_NO_CACHE");
-    let fallback_reg = manifest.effective_fallback_registry();
 
     let mut roots = build_on_demand_roots(manifest, scan);
     let mut url_to_local: HashMap<String, String> = HashMap::new();
@@ -485,27 +512,22 @@ pub(super) async fn mirror_all(
         }
 
         let mut join_set = JoinSet::new();
-        for req_url in batch {
-            let c = client.clone();
-            let cache = global_cache.clone();
-            let primary_reg = registry.clone();
-            let fb_reg = fallback_reg.clone();
+        for (index, req_url) in batch.into_iter().enumerate() {
+            let fetcher = fetcher.clone();
             join_set.spawn(async move {
-                let res = fetch_cached(
-                    &c,
-                    &cache,
-                    &req_url,
-                    bypass_cache,
-                    &primary_reg,
-                    fb_reg.as_deref(),
-                )
-                .await;
-                (req_url, res)
+                let res = fetcher.fetch(&req_url).await;
+                (index, req_url, res)
             });
         }
-
+        // What comes first makes a difference further on, for example for the version of a package
+        // that a module names without one. It must not depend on the speed of the network.
+        let mut responses = Vec::new();
         while let Some(joined) = join_set.join_next().await {
-            let (req_url, res) = joined?;
+            responses.push(joined?);
+        }
+        responses.sort_by_key(|(index, ..)| *index);
+
+        for (_, req_url, res) in responses {
             let (mut final_url, mut bytes, mut content_type, from_global_cache) = match res {
                 Ok(v) => v,
                 Err(err) => {
@@ -619,15 +641,8 @@ pub(super) async fn mirror_all(
                             }
                             BarrelAction::MassiveStarBarrel => {
                                 let tree_url = append_exports_query(&final_url, wanted_set);
-                                if let Ok((tfu, tbytes, tct, tcached)) = fetch_cached(
-                                    &client,
-                                    &global_cache,
-                                    &tree_url,
-                                    bypass_cache,
-                                    &registry,
-                                    fallback_reg.as_deref(),
-                                )
-                                .await
+                                if let Ok((tfu, tbytes, tct, tcached)) =
+                                    fetcher.fetch(&tree_url).await
                                 {
                                     if tcached {
                                         stats.global_cache_hits += 1;
@@ -655,16 +670,8 @@ pub(super) async fn mirror_all(
                                     && !final_url.as_str().contains(".nobundle.")
                                 {
                                     if let Some((pruned_url, pruned_js, pruned_ct, hit_cache)) =
-                                        try_probe_nobundle_barrel(
-                                            &client,
-                                            &global_cache,
-                                            &req_url,
-                                            wanted_set,
-                                            bypass_cache,
-                                            &registry,
-                                            fallback_reg.as_deref(),
-                                        )
-                                        .await
+                                        try_probe_nobundle_barrel(&fetcher, &req_url, wanted_set)
+                                            .await
                                     {
                                         if hit_cache {
                                             stats.global_cache_hits += 1;
@@ -832,6 +839,7 @@ pub(super) async fn mirror_all(
     let deduped_names = dedup_identical_js_modules(&mut rewritten_js, &mut url_to_local);
 
     let mut locked_files = BTreeMap::new();
+    let mut files = BTreeMap::new();
     for (local_name, final_url, raw_opt) in final_entries {
         if raw_opt.is_none() && deduped_names.contains(&local_name) {
             continue;
@@ -844,16 +852,15 @@ pub(super) async fn mirror_all(
                 .into_bytes(),
         };
         let sha256 = hex::encode(Sha256::digest(&final_bytes));
-        let len = final_bytes.len();
-        fs::write(pkg_dir.join(&local_name), &final_bytes)?;
         locked_files.insert(
-            local_name,
+            local_name.clone(),
             LockedFile {
                 url: final_url.to_string(),
                 sha256,
-                bytes: len,
+                bytes: final_bytes.len(),
             },
         );
+        files.insert(local_name, final_bytes);
     }
 
     let mut imports = BTreeMap::new();
@@ -868,10 +875,10 @@ pub(super) async fn mirror_all(
         registry,
         deps_digest: compute_deps_digest(manifest, scan),
         imports,
+        resolved: Some(fetcher.resolved()),
         files: locked_files,
     };
-    fs::write(app_dir.join(LOCK_FILE), serde_json::to_vec_pretty(&lock)?)?;
-    Ok((lock, stats))
+    Ok(Mirror { lock, stats, files })
 }
 
 /// Iteratively collapses mirrored `.mjs` modules with identical SHA-256 content into a single
@@ -969,25 +976,12 @@ fn append_no_bundle_query(raw_url: &str) -> Option<String> {
 }
 
 async fn try_probe_nobundle_barrel(
-    client: &reqwest::Client,
-    global_cache: &Path,
+    fetcher: &Fetcher,
     req_url: &str,
     wanted: &BTreeSet<String>,
-    bypass_cache: bool,
-    primary_registry: &str,
-    fallback_registry: Option<&str>,
 ) -> Option<(Url, String, String, bool)> {
     let nb_url = append_no_bundle_query(req_url)?;
-    let (mut cur_url, mut cur_bytes, mut cur_ct, mut cached) = fetch_cached(
-        client,
-        global_cache,
-        &nb_url,
-        bypass_cache,
-        primary_registry,
-        fallback_registry,
-    )
-    .await
-    .ok()?;
+    let (mut cur_url, mut cur_bytes, mut cur_ct, mut cached) = fetcher.fetch(&nb_url).await.ok()?;
     for _hop in 0..2 {
         let text = std::str::from_utf8(&cur_bytes).ok()?;
         match analyze_and_prune_barrel(text, wanted) {
@@ -997,16 +991,7 @@ async fn try_probe_nobundle_barrel(
             BarrelAction::Passthrough(target)
             | BarrelAction::StripPreloadsAndPassthrough { target, .. } => {
                 let next_url = resolve_remote_spec(&cur_url, &target)?;
-                let (nu, nb, nct, nc) = fetch_cached(
-                    client,
-                    global_cache,
-                    &next_url,
-                    bypass_cache,
-                    primary_registry,
-                    fallback_registry,
-                )
-                .await
-                .ok()?;
+                let (nu, nb, nct, nc) = fetcher.fetch(&next_url).await.ok()?;
                 cur_url = nu;
                 cur_bytes = nb;
                 cur_ct = nct;
@@ -1016,349 +1001,6 @@ async fn try_probe_nobundle_barrel(
         }
     }
     None
-}
-
-async fn resolve_pkg_exports_404_fallback(client: &reqwest::Client, url: &str) -> Option<String> {
-    let parsed = Url::parse(url).ok()?;
-    let path = parsed.path().trim_start_matches('/');
-    let (pkg_ver, subpath) = if path.starts_with('@') {
-        let mut parts = path.splitn(3, '/');
-        let scope = parts.next()?;
-        let name_ver = parts.next()?;
-        let sub = parts.next()?;
-        (format!("{scope}/{name_ver}"), sub)
-    } else {
-        let (name_ver, sub) = path.split_once('/')?;
-        (name_ver.to_string(), sub)
-    };
-    if subpath.is_empty() || subpath == "package.json" {
-        return None;
-    }
-    let origin = parsed.origin().ascii_serialization();
-    let pkg_json_url = format!("{origin}/{pkg_ver}/package.json");
-    let (_, raw_bytes, _) = fetch_with_retry(client, &pkg_json_url).await.ok()?;
-    let pkg_json: serde_json::Value = serde_json::from_slice(&raw_bytes).ok()?;
-    let resolved_rel = resolve_exports_subpath_from_pkg_json(&pkg_json, subpath)?;
-    let clean_rel = resolved_rel
-        .trim_start_matches("./")
-        .trim_start_matches('/');
-    let mut out = format!("{origin}/{pkg_ver}/{clean_rel}");
-    if let Some(q) = parsed.query() {
-        out.push('?');
-        out.push_str(q);
-    }
-    Some(out)
-}
-
-fn resolve_exports_subpath_from_pkg_json(
-    pkg_json: &serde_json::Value,
-    subpath: &str,
-) -> Option<String> {
-    let exports = pkg_json.get("exports")?.as_object()?;
-    let key_dot = format!("./{}", subpath.trim_start_matches("./"));
-    let target = exports.get(&key_dot).or_else(|| exports.get(subpath))?;
-    extract_export_target_string(target)
-}
-
-fn extract_export_target_string(val: &serde_json::Value) -> Option<String> {
-    match val {
-        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
-        serde_json::Value::Object(map) => {
-            for key in [
-                "production",
-                "style",
-                "default",
-                "import",
-                "browser",
-                "development",
-            ] {
-                if let Some(v) = map.get(key) {
-                    if let Some(found) = extract_export_target_string(v) {
-                        return Some(found);
-                    }
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-async fn fetch_cached(
-    client: &reqwest::Client,
-    cache_dir: &Path,
-    url: &str,
-    bypass_cache: bool,
-    primary_registry: &str,
-    fallback_registry: Option<&str>,
-) -> Result<(Url, Vec<u8>, String, bool)> {
-    let key = hex::encode(Sha256::digest(url.as_bytes()));
-    let meta_path = cache_dir.join(format!("{key}.meta.json"));
-    let body_path = cache_dir.join(format!("{key}.body"));
-    if !bypass_cache && meta_path.is_file() && body_path.is_file() {
-        if let (Ok(meta_raw), Ok(body)) = (fs::read(&meta_path), fs::read(&body_path)) {
-            if !body.is_empty() {
-                if let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&meta_raw) {
-                    if let (Some(fu), Some(ct)) = (
-                        meta.get("final_url").and_then(|v| v.as_str()),
-                        meta.get("content_type").and_then(|v| v.as_str()),
-                    ) {
-                        if let Ok(parsed) = Url::parse(fu) {
-                            return Ok((parsed, body, ct.to_string(), true));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let (final_url, bytes, content_type) = match fetch_with_retry(client, url).await {
-        Ok(ok) => ok,
-        Err(primary_err) => {
-            let mut recovered = None;
-            if primary_err.to_string().contains("HTTP 404") {
-                for compat_url in esm_sh_404_compat_fallbacks(url) {
-                    if let Ok(ok) = fetch_with_retry(client, &compat_url).await {
-                        recovered = Some(ok);
-                        break;
-                    }
-                }
-                if recovered.is_none() {
-                    if let Some(exports_url) = resolve_pkg_exports_404_fallback(client, url).await {
-                        if let Ok(ok) = fetch_with_retry(client, &exports_url).await {
-                            recovered = Some(ok);
-                        }
-                    }
-                }
-            }
-            if let Some(ok) = recovered {
-                ok
-            } else if let Some(fb_url) =
-                rewrite_to_fallback_registry(url, primary_registry, fallback_registry)
-            {
-                fetch_with_retry(client, &fb_url).await.with_context(|| {
-                    format!("primary fetch failed ({primary_err}); fallback {fb_url} also failed")
-                })?
-            } else {
-                return Err(primary_err);
-            }
-        }
-    };
-
-    let meta = serde_json::json!({
-        "final_url": final_url.as_str(),
-        "content_type": content_type,
-    });
-    let nonce = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
-    let tmp_body = cache_dir.join(format!("{key}.{nonce}.body.tmp"));
-    let tmp_meta = cache_dir.join(format!("{key}.{nonce}.meta.tmp"));
-    if fs::write(&tmp_body, &bytes).is_ok() {
-        let _ = fs::rename(&tmp_body, &body_path);
-    }
-    if fs::write(&tmp_meta, serde_json::to_vec(&meta).unwrap_or_default()).is_ok() {
-        let _ = fs::rename(&tmp_meta, &meta_path);
-    }
-    Ok((final_url, bytes, content_type, false))
-}
-
-async fn fetch_with_retry(client: &reqwest::Client, url: &str) -> Result<(Url, Vec<u8>, String)> {
-    const MAX_ATTEMPTS: usize = 5;
-    let mut last_err: Option<anyhow::Error> = None;
-    for attempt in 0..MAX_ATTEMPTS {
-        if attempt > 0 {
-            let backoff_ms = 250u64 * (1u64 << (attempt - 1));
-            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-        }
-        let mut req = client.get(url);
-        if attempt > 0 {
-            // Force a fresh TLS handshake on retry so dead pooled sockets never cascade-fail.
-            req = req.header(reqwest::header::CONNECTION, "close");
-        }
-        match req.send().await {
-            Ok(resp) => {
-                let status = resp.status();
-                if status.is_success() {
-                    let final_url = resp.url().clone();
-                    let content_type = resp
-                        .headers()
-                        .get(reqwest::header::CONTENT_TYPE)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("application/javascript")
-                        .to_string();
-                    match resp.bytes().await {
-                        Ok(b) => return Ok((final_url, b.to_vec(), content_type)),
-                        Err(e) => {
-                            last_err = Some(
-                                anyhow::Error::new(e)
-                                    .context(format!("failed reading body of {url}")),
-                            );
-                        }
-                    }
-                } else if status.as_u16() == 408
-                    || status.as_u16() == 429
-                    || status.is_server_error()
-                {
-                    last_err = Some(anyhow::anyhow!("HTTP {status} fetching dependency {url}"));
-                } else {
-                    bail!("HTTP {status} fetching dependency {url}");
-                }
-            }
-            Err(e) => {
-                last_err = Some(anyhow::Error::new(e).context(format!("failed to fetch {url}")));
-            }
-        }
-    }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to fetch {url}")))
-}
-
-/// Generates targeted compatibility fallback URLs when `esm.sh` returns HTTP 404 on a
-/// transitive subpath import:
-/// 1. Semver range lower-bound major pin: `date-fns@%3E=2.0.0/format/index?...` -> `date-fns@2/format/index?...`
-///    (fixes packages like `@douyinfe/semi-ui` whose `>=2.0.0` peer resolves to v4 where `/format/index` was removed).
-/// 2. Trailing `/index` strip: `pkg@ver/sub/index?...` -> `pkg@ver/sub?...`.
-fn esm_sh_404_compat_fallbacks(url: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let (base, query) = match url.split_once('?') {
-        Some((b, q)) => (b, Some(q)),
-        None => (url, None),
-    };
-    let append_q = |b: String| match query {
-        Some(q) => format!("{b}?{q}"),
-        None => b,
-    };
-
-    for marker in ["@%3E=", "@%3e=", "@>="] {
-        if let Some(idx) = base.find(marker) {
-            let after_marker = &base[idx + marker.len()..];
-            let range_end = after_marker.find('/').unwrap_or(after_marker.len());
-            let range_str = &after_marker[..range_end];
-            let major: String = range_str
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if !major.is_empty() {
-                let tail = &after_marker[range_end..];
-                let pinned = format!("{}@{major}{tail}", &base[..idx]);
-                out.push(append_q(pinned));
-            }
-            break;
-        }
-    }
-
-    if let Some(stripped) = base.strip_suffix("/index") {
-        out.push(append_q(stripped.to_string()));
-    }
-
-    out
-}
-
-fn rewrite_to_fallback_registry(
-    url: &str,
-    primary_registry: &str,
-    fallback_registry: Option<&str>,
-) -> Option<String> {
-    let fb = fallback_registry?.trim_end_matches('/');
-    let primary = primary_registry.trim_end_matches('/');
-    if fb.is_empty() || fb == primary {
-        return None;
-    }
-    url.strip_prefix(primary).map(|rest| format!("{fb}{rest}"))
-}
-
-fn env_flag_enabled(name: &str) -> bool {
-    matches!(
-        std::env::var(name).ok().as_deref().map(str::trim),
-        Some("1" | "true" | "TRUE" | "yes" | "YES")
-    )
-}
-
-pub(super) async fn resolve_latest_version(
-    client: &reqwest::Client,
-    registry: &str,
-    pkg: &str,
-) -> Result<String> {
-    match resolve_latest_from_registry(client, registry, pkg).await {
-        Ok(ver) => Ok(ver),
-        Err(primary_err) => {
-            if let Ok(fb) = std::env::var("POTTO_FALLBACK_REGISTRY") {
-                let fb = fb.trim().trim_end_matches('/');
-                if !fb.is_empty() && fb != registry.trim_end_matches('/') {
-                    return resolve_latest_from_registry(client, fb, pkg)
-                        .await
-                        .with_context(|| {
-                            format!("primary registry failed ({primary_err}); fallback {fb} also failed")
-                        });
-                }
-            }
-            Err(primary_err)
-        }
-    }
-}
-
-async fn resolve_latest_from_registry(
-    client: &reqwest::Client,
-    registry: &str,
-    pkg: &str,
-) -> Result<String> {
-    let url = format!("{registry}/{pkg}?target=es2022");
-    let mut last_err: Option<anyhow::Error> = None;
-    for attempt in 0..3 {
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_millis(300u64 * (1u64 << (attempt - 1)))).await;
-        }
-        match client.get(&url).send().await {
-            Ok(resp) => {
-                let status = resp.status();
-                if status.is_success() {
-                    if let Some(esm_path) = resp
-                        .headers()
-                        .get("x-esm-path")
-                        .and_then(|v| v.to_str().ok())
-                    {
-                        if let Some(ver) = parse_version_from_esm_path(esm_path, pkg) {
-                            return Ok(ver);
-                        }
-                    }
-                    let body = resp.text().await?;
-                    if let Some(first_line) = body.lines().next() {
-                        if let Some(ver) = parse_version_from_esm_path(first_line, pkg) {
-                            return Ok(ver);
-                        }
-                    }
-                    return Ok("latest".into());
-                } else if status.as_u16() == 408
-                    || status.as_u16() == 429
-                    || status.is_server_error()
-                {
-                    last_err = Some(anyhow::anyhow!(
-                        "failed to resolve latest version for '{pkg}' (HTTP {status})"
-                    ));
-                } else {
-                    bail!("failed to resolve latest version for '{pkg}' (HTTP {status})");
-                }
-            }
-            Err(e) => {
-                last_err =
-                    Some(anyhow::Error::new(e).context(format!("failed to resolve '{pkg}'")));
-            }
-        }
-    }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to resolve latest version for '{pkg}'")))
-}
-
-fn parse_version_from_esm_path(text: &str, pkg: &str) -> Option<String> {
-    let needle = format!("{pkg}@");
-    let idx = text.find(&needle)?;
-    let rest = &text[idx + needle.len()..];
-    let ver: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
-        .collect();
-    if ver.is_empty() {
-        None
-    } else {
-        Some(ver)
-    }
 }
 
 pub(super) fn split_pkg_spec(spec: &str) -> (String, Option<String>) {
@@ -1757,27 +1399,6 @@ fn is_safe_js_export_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
-pub(super) fn build_http_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(90))
-        .user_agent(concat!("potto/", env!("CARGO_PKG_VERSION")))
-        .build()?)
-}
-
-fn global_cache_dir() -> PathBuf {
-    if let Ok(custom) = std::env::var("POTTO_CACHE_DIR") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("potto")
-        .join("pkg")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1889,40 +1510,6 @@ import "katex/dist/katex.min.css";
         assert_eq!(
             charts.wanted.as_ref().unwrap(),
             &BTreeSet::from(["BarChart".into()])
-        );
-    }
-
-    #[test]
-    fn rewrites_url_to_fallback_registry_only_when_prefix_matches() {
-        assert_eq!(
-            rewrite_to_fallback_registry(
-                "https://esm.sh/react@19.0.0?target=es2022",
-                "https://esm.sh",
-                Some("https://esm.mirror.example/")
-            ),
-            Some("https://esm.mirror.example/react@19.0.0?target=es2022".into())
-        );
-        assert_eq!(
-            rewrite_to_fallback_registry(
-                "https://esm.sh/react@19.0.0",
-                "https://esm.sh",
-                Some("https://esm.sh")
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn generates_esm_sh_404_compat_fallbacks_for_gte_ranges_and_trailing_index() {
-        let fb = esm_sh_404_compat_fallbacks(
-            "https://esm.sh/date-fns@%3E=2.0.0/format/index?target=es2022",
-        );
-        assert_eq!(
-            fb,
-            vec![
-                "https://esm.sh/date-fns@2/format/index?target=es2022".to_string(),
-                "https://esm.sh/date-fns@%3E=2.0.0/format?target=es2022".to_string(),
-            ]
         );
     }
 
@@ -2043,25 +1630,7 @@ three = "0.160.0"
     }
 
     #[test]
-    fn resolves_package_json_exports_subpath_css_fallback() {
-        let pkg = serde_json::json!({
-            "name": "@excalidraw/excalidraw",
-            "exports": {
-                "./index.css": {
-                    "development": "./dist/dev/index.css",
-                    "production": "./dist/prod/index.css"
-                },
-                "./theme.css": "./dist/theme.css"
-            }
-        });
-        assert_eq!(
-            resolve_exports_subpath_from_pkg_json(&pkg, "index.css").as_deref(),
-            Some("./dist/prod/index.css")
-        );
-        assert_eq!(
-            resolve_exports_subpath_from_pkg_json(&pkg, "theme.css").as_deref(),
-            Some("./dist/theme.css")
-        );
+    fn asks_for_the_unbundled_version_of_a_barrel() {
         assert_eq!(
             append_no_bundle_query(
                 "https://esm.sh/lucide-react@0.468.0?target=es2022&external=react"

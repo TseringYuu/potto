@@ -124,6 +124,8 @@ function Install-FromRelease {
           throw "SHA-256 mismatch for $archive (expected $expected, got $actual)"
         }
         Write-Info "SHA-256 verified: $actual"
+      } else {
+        Write-Warn "SHA256SUMS.txt of $Version does not list $archive; skipping checksum verification."
       }
     }
 

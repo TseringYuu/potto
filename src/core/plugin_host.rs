@@ -5,7 +5,7 @@
 //! JSON stdin/stdout hook protocol (`--plugin-manifest` / `--plugin-run`) and opt in via
 //! `app.toml [plugins]`. Potto ships no official plugins (see `examples/plugins/potto-plugin-tailwind`).
 
-use crate::core::manifest::AppManifest;
+use crate::core::manifest::{set_entries, AppManifest};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -558,18 +558,8 @@ pub fn save_plugin_to_app_toml(app_dir: &Path, name: &str, version: &str) -> Res
     let manifest_path = app_dir.join("app.toml");
     let raw = fs::read_to_string(&manifest_path)
         .with_context(|| format!("failed to read {}", manifest_path.display()))?;
-    let mut doc: toml::Value = toml::from_str(&raw)?;
-    let table = doc
-        .as_table_mut()
-        .ok_or_else(|| anyhow!("app.toml root must be a table"))?;
-    let plugins_val = table
-        .entry("plugins")
-        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
-    let plugins_tbl = plugins_val
-        .as_table_mut()
-        .ok_or_else(|| anyhow!("[plugins] in app.toml must be a table"))?;
-    plugins_tbl.insert(name.to_string(), toml::Value::String(format!("^{version}")));
-    fs::write(&manifest_path, toml::to_string_pretty(&doc)?)?;
+    let entry = (name.to_string(), format!("^{version}"));
+    fs::write(&manifest_path, set_entries(&raw, "plugins", &[entry])?)?;
     Ok(())
 }
 

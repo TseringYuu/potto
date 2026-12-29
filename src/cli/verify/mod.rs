@@ -689,11 +689,25 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
         .map(|v| v.ok && (!v.static_only || opts.static_only))
         .unwrap_or(false)
         && !ok;
-    let rollback_hint = if regression {
-        Some("Previously passing verdict regressed. Run `potto rollback` to restore the last verified snapshot.".into())
-    } else {
-        None
-    };
+    let snapshots = SnapshotStore::new(&app_dir);
+    if let (true, Some(id)) = (ok, &snapshot_id) {
+        snapshots.mark_verified(id)?;
+    }
+    let rollback_hint = regression.then(|| {
+        let good = snapshots.verified().or_else(|| {
+            // A verdict of potto 0.9.0 or older, which did not mark the snapshot.
+            let id = prev_verdict.as_ref()?.snapshot_id.as_ref()?;
+            snapshots.list().ok()?.into_iter().find(|meta| &meta.id == id)
+        });
+        match good {
+            Some(good) => format!(
+                "Previously passing verdict regressed. Run `potto rollback \"{}\" {}` to restore the version that passed; the current one is kept as a snapshot.",
+                app_dir.display(),
+                good.id
+            ),
+            None => "Previously passing verdict regressed. There is no snapshot of the version that passed.".into(),
+        }
+    });
 
     let timestamp_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -800,6 +814,26 @@ fn collect_runtime_findings(
                         hint: Some(
                             "Fix the uncaught JS exception or unhandled promise rejection.".into(),
                         ),
+                    });
+                }
+                "resource"
+                    if err.get("kind").and_then(Value::as_str) == Some("ContentSecurityPolicy") =>
+                {
+                    out.push(Finding {
+                        rule: "runtime.blocked_by_app_csp".into(),
+                        severity: if profile == VerifyProfile::Strict {
+                            Severity::Blocker
+                        } else {
+                            Severity::Advisory
+                        },
+                        layer: "runtime".into(),
+                        file,
+                        line,
+                        col,
+                        selector: None,
+                        viewport: Some(viewport.into()),
+                        message: msg,
+                        hint: Some("Potto applies the <meta http-equiv=\"Content-Security-Policy\"> of the page on top of its own. Allow this source there, or remove the tag if it was written for another platform.".into()),
                     });
                 }
                 "resource" => {
@@ -1393,6 +1427,7 @@ mod tests {
                 { "stage": "runtime", "message": "ReferenceError: foo is not defined", "file": "app.js", "line": 3, "col": 5 },
                 { "stage": "resource", "message": "404", "file": "potto://app/missing.png" },
                 { "stage": "resource", "message": "CDN timeout", "file": "https://cdn.example.com/x.png" },
+                { "stage": "resource", "kind": "ContentSecurityPolicy", "message": "blocked eval", "file": "" },
                 { "stage": "console", "message": "React hydration note" }
             ],
             "failed_requests": [
@@ -1465,6 +1500,7 @@ mod tests {
         );
         for rule in [
             "runtime.external_resource_failed",
+            "runtime.blocked_by_app_csp",
             "runtime.console_error",
             "ui.font_load_failed",
             "ui.no_text_truncation",

@@ -1,16 +1,21 @@
+mod fetch;
 mod mirror;
+#[cfg(test)]
+mod tests;
 
 use crate::core::import_scan::{
     match_dep_for_specifier, scan_app_imports_excluding, AppImportScan,
 };
-use crate::core::manifest::AppManifest;
-use anyhow::{anyhow, bail, Context, Result};
-use mirror::{build_http_client, mirror_all, resolve_latest_version, split_pkg_spec};
+use crate::core::manifest::{set_entries, AppManifest};
+use anyhow::{bail, Context, Result};
+use fetch::{build_http_client, resolve_latest_version, Fetcher};
+use mirror::{mirror_all, split_pkg_spec, Mirror, MirrorStats};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 pub const LOCK_FILE: &str = "potto.lock";
@@ -22,14 +27,49 @@ pub struct PottoLock {
     pub registry: String,
     pub deps_digest: String,
     pub imports: BTreeMap<String, String>,
+    /// The versions behind the URLs with a version range. Locks from potto 0.9.0 and older do not
+    /// have them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<BTreeMap<String, String>>,
     pub files: BTreeMap<String, LockedFile>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LockedFile {
     pub url: String,
     pub sha256: String,
     pub bytes: usize,
+}
+
+impl PottoLock {
+    /// Whether the files in `.potto/pkg` are those of the lock.
+    fn is_installed(&self, app_dir: &Path) -> bool {
+        let pkg_dir = app_dir.join(PKG_SUBDIR);
+        self.files.iter().all(|(name, file)| {
+            let path = pkg_dir.join(name);
+            fs::metadata(&path).is_ok_and(|meta| meta.len() == file.bytes as u64)
+                && fs::read(&path)
+                    .is_ok_and(|bytes| hex::encode(Sha256::digest(&bytes)) == file.sha256)
+        })
+    }
+
+    /// The URLs of the files that are not the same in both locks.
+    fn differences<'a>(&'a self, other: &'a PottoLock) -> Vec<&'a str> {
+        let changed = |a: &'a PottoLock, b: &'a PottoLock| {
+            let files = a.files.iter();
+            files.filter(|(name, file)| b.files.get(*name) != Some(file))
+        };
+        let mut urls: Vec<&str> = changed(self, other)
+            .chain(changed(other, self))
+            .map(|(_, file)| file.url.as_str())
+            .collect();
+        urls.sort();
+        urls.dedup();
+        if urls.is_empty() && self.imports != other.imports {
+            urls.push("the import map");
+        }
+        urls
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -46,6 +86,8 @@ pub struct SyncReport {
     pub network_fetches: usize,
 }
 
+/// Identifies what the app needs. With the same digest, a sync must give the files that
+/// `potto.lock` lists. Raise the version when a change in potto makes others out of them.
 pub fn compute_deps_digest(manifest: &AppManifest, scan: &AppImportScan) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"potto-deps-v3\n");
@@ -86,25 +128,6 @@ pub fn load_lock(app_dir: &Path) -> Option<PottoLock> {
     serde_json::from_slice(&raw).ok()
 }
 
-/// Loads `potto.lock` once and returns `Some(lock)` only if its digest matches the
-/// current `[deps]` + AST import scan and every mirrored file exists on disk.
-pub fn load_fresh_lock(
-    app_dir: &Path,
-    manifest: &AppManifest,
-    scan: &AppImportScan,
-) -> Option<PottoLock> {
-    let lock = load_lock(app_dir)?;
-    if lock.deps_digest != compute_deps_digest(manifest, scan) {
-        return None;
-    }
-    let pkg_dir = app_dir.join(PKG_SUBDIR);
-    if lock.files.keys().all(|name| pkg_dir.join(name).is_file()) {
-        Some(lock)
-    } else {
-        None
-    }
-}
-
 pub fn ensure_synced(
     app_dir: &Path,
     manifest: &AppManifest,
@@ -131,52 +154,86 @@ pub fn ensure_synced(
     // Run any user-declared external precompile plugins before AST import scanning.
     let _ = crate::core::plugin_host::run_precompile_plugins(app_dir, manifest, "auto")?;
     let scan = scan_app_imports_excluding(app_dir, &manifest.build.raw_dirs).unwrap_or_default();
-    if !force {
-        if let Some(lock) = load_fresh_lock(app_dir, manifest, &scan) {
-            let total_bytes: usize = lock.files.values().map(|f| f.bytes).sum();
-            let on_demand_entries = lock.imports.len();
-            let module_count = lock.files.len();
-            return Ok((
-                Some(lock),
-                SyncReport {
-                    synced: true,
-                    from_cache: true,
-                    duration_ms: started.elapsed().as_millis(),
-                    dep_count: manifest.deps.len(),
-                    on_demand_entries,
-                    pruned_barrels: 0,
-                    module_count,
-                    total_bytes,
-                    global_cache_hits: 0,
-                    network_fetches: 0,
-                },
-            ));
-        }
+    let (lock, stats) = sync(app_dir, manifest, &scan, force, |use_cache| {
+        Fetcher::new(manifest, use_cache)
+    })?;
+    let report = SyncReport {
+        synced: true,
+        from_cache: stats.is_none(),
+        duration_ms: started.elapsed().as_millis(),
+        dep_count: manifest.deps.len(),
+        on_demand_entries: lock.imports.len(),
+        pruned_barrels: stats.as_ref().map_or(0, |s| s.pruned_barrels),
+        module_count: lock.files.len(),
+        total_bytes: lock.files.values().map(|f| f.bytes).sum(),
+        global_cache_hits: stats.as_ref().map_or(0, |s| s.global_cache_hits),
+        network_fetches: stats.as_ref().map_or(0, |s| s.network_fetches),
+    };
+    Ok((Some(lock), report))
+}
+
+/// Brings `.potto/pkg` and `potto.lock` up to date, or changes neither. There are no statistics if
+/// they were already.
+///
+/// As long as the app needs the same, the files must be those of the lock. If they cannot be got
+/// any more, that is an error unless `force` is set.
+fn sync(
+    app_dir: &Path,
+    manifest: &AppManifest,
+    scan: &AppImportScan,
+    force: bool,
+    new_fetcher: impl Fn(bool) -> Result<Fetcher>,
+) -> Result<(PottoLock, Option<MirrorStats>)> {
+    let locked = load_lock(app_dir).filter(|_| !force);
+    let digest = compute_deps_digest(manifest, scan);
+    let expected = locked.as_ref().filter(|lock| lock.deps_digest == digest);
+    if let Some(lock) = expected.filter(|lock| lock.is_installed(app_dir)) {
+        return Ok((lock.clone(), None));
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()?;
-    let (lock, stats) = rt.block_on(mirror_all(app_dir, manifest, &scan))?;
-    let total_bytes: usize = lock.files.values().map(|f| f.bytes).sum();
-    let on_demand_entries = lock.imports.len();
-    let module_count = lock.files.len();
-    Ok((
-        Some(lock),
-        SyncReport {
-            synced: true,
-            from_cache: false,
-            duration_ms: started.elapsed().as_millis(),
-            dep_count: manifest.deps.len(),
-            on_demand_entries,
-            pruned_barrels: stats.pruned_barrels,
-            module_count,
-            total_bytes,
-            global_cache_hits: stats.global_cache_hits,
-            network_fetches: stats.network_fetches,
-        },
-    ))
+    let mirror = |use_cache: bool| -> Result<Mirror> {
+        let mut fetcher = new_fetcher(use_cache)?;
+        if let Some(lock) = &locked {
+            fetcher.keep_versions_of(lock, expected.is_some());
+        }
+        rt.block_on(mirror_all(manifest, scan, Arc::new(fetcher)))
+    };
+    let mut result = mirror(true)?;
+    if let Some(lock) = expected {
+        let mut differences = lock.differences(&result.lock);
+        if !differences.is_empty() && lock.resolved.is_some() {
+            // Perhaps it is only the cache that has a damaged file.
+            result = mirror(false).context(
+                "the cached dependencies are not those of potto.lock, and getting them again failed",
+            )?;
+            differences = lock.differences(&result.lock);
+            if !differences.is_empty() {
+                bail!(
+                    "this is not what it was when potto.lock was written: {}. Nothing was changed. Accept it with `potto sync --force` if you know why.",
+                    first_of(&differences)
+                );
+            }
+        } else if !differences.is_empty() {
+            // The versions behind the ranges are not known for certain.
+            eprintln!(
+                "[potto sync] potto.lock is from an older version of potto, and this is different now: {}",
+                first_of(&differences)
+            );
+        }
+    }
+    result.install(app_dir)?;
+    Ok((result.lock, Some(result.stats)))
+}
+
+fn first_of(names: &[&str]) -> String {
+    match names {
+        [first, rest @ ..] if !rest.is_empty() => format!("{first} and {} more", rest.len()),
+        names => names.concat(),
+    }
 }
 
 /// Adds `pkg[@ver]` entries to `app.toml [deps]` and runs `ensure_synced`.
@@ -190,7 +247,6 @@ pub fn add_deps_to_manifest(
     let manifest_path = app_dir.join("app.toml");
     let raw = fs::read_to_string(&manifest_path)
         .with_context(|| format!("failed to read {}", manifest_path.display()))?;
-    let mut doc: toml::Value = toml::from_str(&raw)?;
     let manifest_before = AppManifest::load_for_deps(app_dir)?;
     let registry = manifest_before.effective_registry();
 
@@ -200,16 +256,6 @@ pub fn add_deps_to_manifest(
     let client = build_http_client()?;
 
     let mut added = Vec::new();
-    let table = doc
-        .as_table_mut()
-        .ok_or_else(|| anyhow!("app.toml root must be a TOML table"))?;
-    let deps_val = table
-        .entry("deps")
-        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
-    let deps_tbl = deps_val
-        .as_table_mut()
-        .ok_or_else(|| anyhow!("[deps] in app.toml must be a table"))?;
-
     for spec in specs {
         let (pkg, ver) = match split_pkg_spec(spec) {
             (p, Some(v)) => (p, v),
@@ -218,15 +264,14 @@ pub fn add_deps_to_manifest(
                 (p, resolved)
             }
         };
-        deps_tbl.insert(pkg.clone(), toml::Value::String(ver.clone()));
         added.push((pkg, ver));
     }
 
-    fs::write(&manifest_path, toml::to_string_pretty(&doc)?)?;
+    fs::write(&manifest_path, set_entries(&raw, "deps", &added)?)?;
     let sync_result = (|| -> Result<SyncReport> {
         let _ = crate::core::types_gen::ensure_sys_types(app_dir);
         let manifest_after = AppManifest::load_for_deps(app_dir)?;
-        let (_, report) = ensure_synced(app_dir, &manifest_after, true)?;
+        let (_, report) = ensure_synced(app_dir, &manifest_after, false)?;
         Ok(report)
     })();
     match sync_result {

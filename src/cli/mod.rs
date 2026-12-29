@@ -13,11 +13,13 @@ use crate::core::manifest::AppManifest;
 use crate::core::policy::PermissionPolicy;
 use crate::core::snapshot::SnapshotStore;
 use crate::core::transpiler::{self, TranspileConfig};
+use crate::host::session::SessionLock;
 use crate::host::{socket_path_for_dir, window, SessionCommand};
 use crate::pack::{run_pack, PackOptions};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub fn run(args: Vec<String>) -> Result<()> {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
@@ -647,6 +649,16 @@ fn cmd_patch(args: &[String]) -> Result<()> {
         inspect,
     })?;
     emit(&out, json_mode);
+    if out["ok"] != json!(true) {
+        if json_mode {
+            std::process::exit(1);
+        }
+        let stage = out["stage"].as_str().unwrap_or("runtime");
+        match out["rolled_back"].as_bool() {
+            Some(true) => bail!("the patch failed ({stage}); the app is as it was before"),
+            _ => bail!("the patch failed ({stage}); the app still has it"),
+        }
+    }
     Ok(())
 }
 
@@ -668,21 +680,24 @@ fn cmd_rollback(args: &[String]) -> Result<()> {
             snap_id = Some(first.clone());
         }
     }
-    let store = SnapshotStore::new(&dir);
-    let target_id = match snap_id {
-        Some(id) => id,
-        None => {
-            let all = store.list()?;
-            if all.len() < 2 {
-                bail!("no previous snapshot to roll back to");
-            }
-            all[all.len() - 2].id.clone()
-        }
-    };
-    let meta = store.restore(&target_id)?;
-    let _ = client::send_if_running(&dir, SessionCommand::Eval)?;
-    emit(&json!({ "ok": true, "restored": meta.id }), json_mode);
+    emit(&roll_back(&dir, snap_id.as_deref())?, json_mode);
     Ok(())
+}
+
+/// Restores a snapshot, by default the one before the current state, and shows it in the session of
+/// the app if there is one.
+fn roll_back(dir: &Path, id: Option<&str>) -> Result<Value> {
+    let (restored, before) = SnapshotStore::new(dir).roll_back(id)?;
+    let reload_error = match client::send_if_running(dir, SessionCommand::Eval) {
+        Ok(Some(reply)) if !reply.ok => reply.error,
+        Ok(_) => None,
+        Err(error) => Some(error.to_string()),
+    };
+    let mut out = json!({ "ok": true, "restored": restored.id, "backup": before.id });
+    if let Some(error) = reload_error {
+        out["reload_error"] = json!(error);
+    }
+    Ok(out)
 }
 
 fn cmd_events(args: &[String]) -> Result<()> {
@@ -718,6 +733,9 @@ fn cmd_events(args: &[String]) -> Result<()> {
         None => SessionCommand::Events { wait_ms },
     };
     let (rep, _) = client::ensure_session_and_send(&dir, true, cmd)?;
+    if !rep.ok {
+        bail!(rep.error.unwrap_or_else(|| "events failed".into()));
+    }
     emit(&rep.data, json_mode);
     Ok(())
 }
@@ -910,6 +928,13 @@ fn cmd_dev(args: &[String]) -> Result<()> {
         let _ = crate::core::plugin_host::run_precompile_plugins(&dir, &manifest, "auto");
     }
     let sock = socket_path_for_dir(&dir);
+    // An earlier session, such as the invisible one of `potto eval`, makes way for this one.
+    if client::send_if_running(&dir, SessionCommand::Stop)?.is_some() {
+        eprintln!("potto dev: ended the session that was already running for this app");
+    }
+    let _lock = SessionLock::acquire(&sock, Duration::from_secs(10))?.ok_or_else(|| {
+        anyhow!("another potto session for this app is still running and does not end")
+    })?;
     window::run_host(dir, Some(sock), false, true, false, None)
 }
 
@@ -936,6 +961,17 @@ fn cmd_internal_host(args: &[String]) -> Result<()> {
         }
         i += 1;
     }
+    // The sessions of `potto verify` have a data directory and a socket of their own.
+    let _lock = match &sock {
+        Some(sock) if data_dir.is_none() => {
+            match SessionLock::acquire(sock, Duration::from_secs(10))? {
+                Some(lock) => Some(lock),
+                // Two commands started a session at the same time. The other one serves both.
+                None => return Ok(()),
+            }
+        }
+        _ => None,
+    };
     window::run_host(
         dir.ok_or_else(|| anyhow!("__host missing --dir"))?,
         sock,
@@ -978,14 +1014,14 @@ fn print_subcommand_help(sub: &str) {
     let usage = match sub {
         "init" => "USAGE: potto init [dir] [--template <minimal|ts|react>] [--name <title>] [--id <reverse.dns>] [--no-sync] [--force] [--json]\nScaffold a zero-Node potto app with native CSS, potto.verify.toml, and .potto/potto-sys.d.ts.",
         "add" => "USAGE: potto add [--dir <dir>] <pkg[@ver]> ... [--json]\nAdd npm ESM packages to app.toml [deps] and mirror them offline to .potto/pkg + potto.lock.",
-        "sync" => "USAGE: potto sync [dir] [--force] [--json]\nSync app.toml [deps] with on-demand AST tree-shaking into .potto/pkg + potto.lock.",
+        "sync" => "USAGE: potto sync [dir] [--force] [--json]\nSync app.toml [deps] with on-demand AST tree-shaking into .potto/pkg + potto.lock. --force accepts dependencies that have changed since potto.lock.",
         "check" => "USAGE: potto check [dir] [--json]\nValidate app.toml schema, permissions, and JS/JSX/TS/TSX syntax via embedded oxc.",
         "verify" => "USAGE: potto verify [dir] [--profile <migrated|standard|strict>] [--static-only] [--fresh-storage|--keep-storage] [--fuzz <n>] [--seed <u64>] [--screenshot <png>] [--baseline <png>] [--max-diff-pct <f64>] [--diff-out <png>] [--verdict <path>] [--json]\nRun contract-first static + hermetic headless runtime verification, perf probes, optional visual diff against a baseline PNG, and behavioral [[contract]] assertions; writes source-bound .potto/verdict.json.",
         "eval" => "USAGE: potto eval [dir] [--headless|--visible] [--json]\nSnapshot and hot-reload app in a persistent non-focus-stealing WebView session.",
         "inspect" => "USAGE: potto inspect [dir] [--screenshot <png>] [--json]\nRun Shadow-piercing DOM/ARIA/layout audit and optional native GPU PNG screenshot.",
         "act" => "USAGE:\n  potto act [--dir <dir>] click (<@ref|css> | --at <x,y>) [--pointer] [--json]\n  potto act [--dir <dir>] pointer-click (<@ref|css> | --at <x,y>) [--json]\n  potto act [--dir <dir>] drag <from-sel|x,y> <to-sel|x,y> [--steps <n>] [--json]\n  potto act [--dir <dir>] type|set <@ref|css> <text> [--json]\n  potto act [--dir <dir>] key <key|chord> [target] [--hold-ms <ms>] [--json]\n  potto act [--dir <dir>] scroll <dx> <dy> [target] [--json]\n  potto act [--dir <dir>] resize <w> <h> [--json]\n  potto act [--dir <dir>] mock-dialog (<path> | --cancel) [--json]\n  potto act [--dir <dir>] eval-js <expr-or-async-body> [--json]",
         "patch" => "USAGE: potto patch [dir] --file <rel> (--target <s> --replace <s> | --content <s> | --content-file <p>) [--atomic|--no-atomic] [--inspect] [--json]\nAtomically edit a file with optional hot-reload/inspect and automatic rollback on failure.",
-        "rollback" => "USAGE: potto rollback [dir] [snapshot_id] [--json]\nRestore a previous snapshot and hot-reload.",
+        "rollback" => "USAGE: potto rollback [dir] [snapshot_id] [--json]\nRestore a snapshot, by default the one before the current state, and hot-reload. The current state is kept as a snapshot too: `backup` in the output is its id.",
         "events" => "USAGE: potto events [dir] [--wait-ms <ms> | --push <json>] [--json]\nDrain GUI -> Agent events or push an Agent -> GUI event.",
         "pack" => "USAGE: potto pack [dir] --target <macos|windows|web> [-o <dir>] [--runtime <bin>] [--sign <id>] [--dmg] [--notarize <profile>] [--installer] [--download-runtime] [--verified] [--json]\nZero-compiler packaging into standalone macOS .app/.dmg, Windows .exe/.zip/NSIS, or static Web (use --verified to require a fresh passing potto verify verdict).",
         "serve" => "USAGE: potto serve [dir] [--port <4173>] [--host <127.0.0.1>] [--json]\nZero-Node local HTTP/1.1 static Web preview server with SPA fallback.",

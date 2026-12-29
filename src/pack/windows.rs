@@ -1,8 +1,10 @@
 use crate::core::manifest::AppManifest;
 use crate::core::pak::{append_pak_trailer, pack_directory_with_warnings};
-use crate::pack::{resolve_runtime_bin, sanitize_bundle_name, PackOptions};
+use crate::core::pe;
+use crate::pack::{resolve_runtime_bin, sanitize_bundle_name, sidecar_dir, PackOptions};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -44,6 +46,11 @@ pub fn pack_windows(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) 
 
     // Read PE stub and embed RT_ICON / RT_GROUP_ICON / RT_VERSION BEFORE appending POTTOPAK trailer!
     let mut stub_bytes = fs::read(&stub_path)?;
+    pe::remove_signature(&mut stub_bytes);
+    // The runtime is built this way, but other files given as such, like potto.exe, are not.
+    if !pe::make_windowed(&mut stub_bytes) {
+        bail!("{} is not a Windows executable", stub_path.display());
+    }
     let ver_res = build_version_info_resource(manifest, &exe_name);
     let (icon_embedded, version_embedded) = embed_pe_resources_into_stub(
         &mut stub_bytes,
@@ -55,7 +62,7 @@ pub fn pack_windows(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) 
         &ver_res,
     );
 
-    let (pak_bytes, pak_sha256, file_count, warnings) = pack_directory_with_warnings(app_dir)?;
+    let (pak_bytes, pak_sha256, file_count, mut warnings) = pack_directory_with_warnings(app_dir)?;
     let combined = append_pak_trailer(&stub_bytes, &pak_bytes);
     fs::write(&out_path, &combined)?;
 
@@ -92,7 +99,10 @@ pub fn pack_windows(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) 
                     );
                 }
                 let dst_dir = sc_dir.join(sc_name);
-                copy_win_sidecar_dir(&src_dir, &dst_dir, sc_name, &mut bundled_sidecars)?;
+                for file in sidecar_dir::copy(&src_dir, &dst_dir, false, &mut warnings)? {
+                    let name = file.to_string_lossy().replace('\\', "/");
+                    bundled_sidecars.push((format!("{sc_name}/{name}"), dst_dir.join(file)));
+                }
                 bundled_sidecar_dirs.push(sc_name.clone());
                 sidecars_packed.push(sc_name.clone());
             } else {
@@ -508,34 +518,6 @@ fn embed_pe_resources_into_stub(
     (ok && has_icon, ok)
 }
 
-fn copy_win_sidecar_dir(
-    src: &Path,
-    dst: &Path,
-    rel_prefix: &str,
-    out_files: &mut Vec<(String, PathBuf)>,
-) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str == ".DS_Store" || name_str.starts_with("._") {
-            continue;
-        }
-        let sp = entry.path();
-        let dp = dst.join(&name);
-        let child_rel = format!("{rel_prefix}/{name_str}");
-        let ft = entry.file_type()?;
-        if ft.is_dir() {
-            copy_win_sidecar_dir(&sp, &dp, &child_rel, out_files)?;
-        } else if ft.is_file() {
-            fs::copy(&sp, &dp)?;
-            out_files.push((child_rel, dp));
-        }
-    }
-    Ok(())
-}
-
 fn write_portable_zip(
     zip_path: &Path,
     exe_name: &str,
@@ -730,11 +712,12 @@ fn resolve_windows_stub(
             }
         }
     }
+    let download = RuntimeDownload::from_env();
     let cached = dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("potto")
         .join("runtimes")
-        .join("potto-runtime-windows-x64.exe");
+        .join(download.cache_name());
     if cached.is_file() {
         return Ok((cached, "cached-windows-runtime"));
     }
@@ -743,56 +726,125 @@ fn resolve_windows_stub(
             .context("failed to locate current potto.exe");
     }
     if download_runtime {
-        download_windows_runtime_stub(&cached)?;
+        download.save_to(&cached)?;
         return Ok((cached, "downloaded-windows-runtime"));
     }
     bail!(
-        "Windows runtime stub not found. Provide --runtime <path/to/potto-runtime.exe>, \
+        "no Windows runtime for potto {} found. Provide --runtime <path/to/potto-runtime.exe>, \
          pass --download-runtime (fetches from GitHub Releases), set POTTO_WINDOWS_RUNTIME, \
          or place it at {}",
+        env!("CARGO_PKG_VERSION"),
         cached.display()
     )
 }
 
-fn download_windows_runtime_stub(dst: &Path) -> Result<()> {
-    let url = std::env::var("POTTO_WINDOWS_RUNTIME_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
+/// Where the Windows runtime comes from. By default that is the release of this very version, as an
+/// app and its runtime have to match.
+struct RuntimeDownload {
+    /// Another place, from `POTTO_WINDOWS_RUNTIME_URL`.
+    mirror: Option<String>,
+    /// The checksum from `POTTO_WINDOWS_RUNTIME_SHA256`. Otherwise the list next to the file counts.
+    sha256: Option<String>,
+}
+
+impl RuntimeDownload {
+    fn from_env() -> Self {
+        let get = |name| {
+            let value = std::env::var(name).unwrap_or_default().trim().to_string();
+            (!value.is_empty()).then_some(value)
+        };
+        Self {
+            mirror: get("POTTO_WINDOWS_RUNTIME_URL"),
+            sha256: get("POTTO_WINDOWS_RUNTIME_SHA256"),
+        }
+    }
+
+    fn cache_name(&self) -> String {
+        let version = env!("CARGO_PKG_VERSION");
+        match &self.mirror {
+            None => format!("potto-runtime-v{version}-windows-x64.exe"),
+            Some(url) => {
+                let digest = hex::encode(Sha256::digest(url));
+                format!("potto-runtime-v{version}-windows-x64-{}.exe", &digest[..8])
+            }
+        }
+    }
+
+    fn url(&self) -> String {
+        self.mirror.clone().unwrap_or_else(|| {
             format!(
                 "https://github.com/TseringYuu/potto/releases/download/v{ver}/potto-runtime-v{ver}-x86_64-pc-windows-msvc.exe",
                 ver = env!("CARGO_PKG_VERSION")
             )
-        });
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let bytes = rt.block_on(async {
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("potto/", env!("CARGO_PKG_VERSION")))
-            .timeout(std::time::Duration::from_secs(60))
+        })
+    }
+
+    fn save_to(&self, dst: &Path) -> Result<()> {
+        let url = self.url();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()?;
-        let resp = client
-            .get(&url)
-            .send()
-            .await
-            .with_context(|| format!("failed to download Windows runtime from {url}"))?;
-        if !resp.status().is_success() {
+        let (runtime, expected) = rt.block_on(async {
+            let client = reqwest::Client::builder()
+                .user_agent(concat!("potto/", env!("CARGO_PKG_VERSION")))
+                .timeout(std::time::Duration::from_secs(60))
+                .build()?;
+            let runtime = download(&client, &url).await?;
+            let expected = match &self.sha256 {
+                Some(sha256) => sha256.to_ascii_lowercase(),
+                None => {
+                    let (directory, name) = url
+                        .rsplit_once('/')
+                        .context("POTTO_WINDOWS_RUNTIME_URL is not a URL")?;
+                    let list = download(&client, &format!("{directory}/SHA256SUMS.txt"))
+                        .await
+                        .and_then(|list| {
+                            find_checksum(&String::from_utf8_lossy(&list), name)
+                                .with_context(|| format!("SHA256SUMS.txt does not list {name}"))
+                        });
+                    list.context(
+                        "cannot verify the Windows runtime; if you know its checksum, set POTTO_WINDOWS_RUNTIME_SHA256",
+                    )?
+                }
+            };
+            Ok::<_, anyhow::Error>((runtime, expected))
+        })?;
+        let actual = hex::encode(Sha256::digest(&runtime));
+        if actual != expected {
             bail!(
-                "failed to download Windows runtime from {url} (HTTP {})",
-                resp.status()
+                "the file at {url} is not the expected one (SHA-256 {actual}, expected {expected})"
             );
         }
-        Ok::<Vec<u8>, anyhow::Error>(resp.bytes().await?.to_vec())
-    })?;
-    if bytes.len() < 2 || &bytes[..2] != b"MZ" {
-        bail!("downloaded file from {url} is not a valid Windows PE executable");
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // An interrupted download must not leave half a runtime under the final name.
+        let partial = dst.with_extension(format!("{}.part", std::process::id()));
+        fs::write(&partial, runtime)?;
+        fs::rename(&partial, dst)?;
+        Ok(())
     }
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
+}
+
+async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("failed to download {url}"))?;
+    if !response.status().is_success() {
+        bail!("failed to download {url} (HTTP {})", response.status());
     }
-    fs::write(dst, bytes)?;
-    Ok(())
+    Ok(response.bytes().await?.to_vec())
+}
+
+/// Looks up a file in the output of `sha256sum`.
+fn find_checksum(list: &str, name: &str) -> Option<String> {
+    list.lines().find_map(|line| {
+        let (checksum, file) = line.split_once(char::is_whitespace)?;
+        let file = file.trim().trim_start_matches('*');
+        (file == name).then(|| checksum.to_ascii_lowercase())
+    })
 }
 
 #[cfg(test)]
@@ -859,6 +911,94 @@ mod tests {
             .flat_map(u16::to_le_bytes)
             .collect();
         assert!(res.windows(needle.len()).any(|w| w == needle.as_slice()));
+    }
+
+    /// Serves files over HTTP until the test ends.
+    fn serve(files: Vec<(&'static str, Vec<u8>)>) -> String {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = BufReader::new(stream.try_clone().unwrap()).lines();
+                let line = request.next().unwrap().unwrap();
+                while !request.next().unwrap().unwrap().is_empty() {}
+                let path = line.split(' ').nth(1).unwrap_or_default();
+                let found = files.iter().find(|(name, _)| *name == path);
+                let status = if found.is_some() {
+                    "200 OK"
+                } else {
+                    "404 Not Found"
+                };
+                let body = found.map_or(&[][..], |(_, body)| body);
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+        format!("http://{address}")
+    }
+
+    #[test]
+    fn only_keeps_a_runtime_that_has_the_published_checksum() {
+        let runtime = b"MZ the real one".to_vec();
+        let checksum = hex::encode(Sha256::digest(&runtime));
+        let list = format!("{}  other.exe\n{checksum} *rt.exe\n", "0".repeat(64));
+        let server = serve(vec![
+            ("/good/rt.exe", runtime.clone()),
+            ("/good/SHA256SUMS.txt", list.clone().into_bytes()),
+            ("/swapped/rt.exe", b"MZ something else".to_vec()),
+            ("/swapped/SHA256SUMS.txt", list.into_bytes()),
+            ("/bare/rt.exe", runtime.clone()),
+        ]);
+        let dir = std::env::temp_dir().join(format!("potto-stub-{}", uuid::Uuid::new_v4()));
+        let fetch = |directory: &str, sha256: Option<&str>| {
+            let download = RuntimeDownload {
+                mirror: Some(format!("{server}/{directory}/rt.exe")),
+                sha256: sha256.map(String::from),
+            };
+            let dst = dir.join(download.cache_name());
+            let result = download.save_to(&dst).map_err(|e| format!("{e:#}"));
+            assert_eq!(result.is_ok(), dst.is_file());
+            result.map(|()| fs::read(&dst).unwrap())
+        };
+
+        assert_eq!(fetch("good", None).unwrap(), runtime);
+        let error = fetch("swapped", None).unwrap_err();
+        assert!(error.contains("not the expected one"), "{error}");
+        let error = fetch("bare", None).unwrap_err();
+        assert!(error.contains("POTTO_WINDOWS_RUNTIME_SHA256"), "{error}");
+        assert!(fetch("bare", Some(&"0".repeat(64))).is_err());
+        assert_eq!(
+            fetch("bare", Some(&checksum.to_uppercase())).unwrap(),
+            runtime
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn runtimes_of_other_versions_and_places_have_other_names() {
+        let release = RuntimeDownload {
+            mirror: None,
+            sha256: None,
+        };
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            release.cache_name(),
+            format!("potto-runtime-v{version}-windows-x64.exe")
+        );
+        assert!(release.url().ends_with(&format!(
+            "/v{version}/potto-runtime-v{version}-x86_64-pc-windows-msvc.exe"
+        )));
+        let mirror = RuntimeDownload {
+            mirror: Some("https://example.com/rt.exe".into()),
+            sha256: None,
+        };
+        assert_ne!(mirror.cache_name(), release.cache_name());
     }
 
     #[test]

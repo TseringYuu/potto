@@ -3,17 +3,41 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
-const SHELL_DENYLIST: &[&str] = &[
+const SHELLS: &[&str] = &[
     "sh",
+    "ash",
     "bash",
-    "zsh",
+    "csh",
     "dash",
+    "elvish",
     "fish",
+    "ksh",
+    "ksh93",
+    "mksh",
+    "nu",
+    "rbash",
+    "tcsh",
+    "xonsh",
+    "yash",
+    "zsh",
     "cmd",
-    "cmd.exe",
+    "command",
     "powershell",
+    "powershell_ise",
     "pwsh",
 ];
+
+/// Whether `program` names a command shell, however Windows lets it be spelled: `PowerShell.EXE`,
+/// `cmd.` and `bash.cmd` all start one.
+fn is_shell(program: &str) -> bool {
+    let name = program.trim().to_ascii_lowercase();
+    let name = name.trim_end_matches(['.', ' ']);
+    let stem = [".exe", ".cmd", ".bat", ".com"]
+        .iter()
+        .find_map(|ext| name.strip_suffix(ext))
+        .unwrap_or(name);
+    SHELLS.contains(&stem)
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PolicyError {
@@ -43,6 +67,8 @@ pub struct PermissionPolicy {
     db_allowed: bool,
     clipboard: ClipboardPermission,
     events_allowed: bool,
+    notify_allowed: bool,
+    shortcut_allowed: bool,
 }
 
 /// Resolves the OS-standard persistent data directory for a Potto app, honoring explicit
@@ -197,11 +223,19 @@ impl PermissionPolicy {
             db_allowed: cfg.db,
             clipboard: cfg.clipboard,
             events_allowed: cfg.events,
+            notify_allowed: cfg.notify,
+            shortcut_allowed: cfg.shortcut,
         })
     }
 
     pub fn app_data_dir(&self) -> &Path {
         &self.app_data_dir
+    }
+
+    /// The directories of `fs_write`, without what the user picks in dialogs.
+    #[cfg(feature = "dev-cli")]
+    pub fn writable_dirs(&self) -> &[PathBuf] {
+        &self.fs_write_roots
     }
 
     pub fn app_data_allowed(&self) -> bool {
@@ -330,8 +364,7 @@ impl PermissionPolicy {
                 program
             )));
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if SHELL_DENYLIST.contains(&lower.as_str()) {
+        if is_shell(trimmed) {
             return Err(PolicyError::Denied(format!(
                 "shell interpreter '{}' is blocked by policy",
                 program
@@ -367,18 +400,13 @@ impl PermissionPolicy {
                             raw
                         )));
                     }
-                    let lower = trimmed.to_ascii_lowercase();
-                    let is_shell = SHELL_DENYLIST.contains(&lower.as_str())
-                        || matches!(lower.as_str(), "powershell.exe" | "pwsh.exe")
-                        || std::env::var("SHELL")
-                            .ok()
-                            .and_then(|s| {
-                                Path::new(&s)
-                                    .file_name()
-                                    .map(|f| f.to_string_lossy().to_ascii_lowercase())
-                            })
-                            .is_some_and(|sh| sh == lower);
-                    if is_shell || self.exec_allowlist.contains(trimmed) {
+                    let is_login_shell = std::env::var("SHELL").is_ok_and(|shell| {
+                        Path::new(&shell).file_name().is_some_and(|name| {
+                            name.to_string_lossy().eq_ignore_ascii_case(trimmed)
+                        })
+                    });
+                    if is_shell(trimmed) || is_login_shell || self.exec_allowlist.contains(trimmed)
+                    {
                         Ok(())
                     } else {
                         Err(PolicyError::Denied(format!(
@@ -500,6 +528,47 @@ impl PermissionPolicy {
             Err(PolicyError::Denied("events permission is false".into()))
         }
     }
+
+    pub fn check_notify(&self) -> Result<(), PolicyError> {
+        if self.notify_allowed {
+            Ok(())
+        } else {
+            Err(PolicyError::Denied(
+                "notify permission is false; set `notify = true` in [permissions]".into(),
+            ))
+        }
+    }
+
+    pub fn check_shortcut(&self) -> Result<(), PolicyError> {
+        if self.shortcut_allowed {
+            Ok(())
+        } else {
+            Err(PolicyError::Denied(
+                "shortcut permission is false; set `shortcut = true` in [permissions]".into(),
+            ))
+        }
+    }
+
+    /// Full paths give away the user's name, so only apps that work with files or programs get to
+    /// see where the home and data directories are.
+    pub fn check_paths_visible(&self) -> Result<(), PolicyError> {
+        let works_with_paths = self.app_data_allowed
+            || self.allow_dropped_read
+            || self.allow_dialog_read
+            || self.allow_dialog_write
+            || !self.fs_read_roots.is_empty()
+            || !self.fs_write_roots.is_empty()
+            || !self.exec_allowlist.is_empty()
+            || self.pty_permission != PtyPermission::Bool(false);
+        if works_with_paths {
+            Ok(())
+        } else {
+            Err(PolicyError::Denied(
+                "directories on this machine are only visible to apps with a file, exec or pty permission"
+                    .into(),
+            ))
+        }
+    }
 }
 
 fn expand_special_prefix(raw: &str, app_data_dir: &Path) -> Result<Option<PathBuf>, PolicyError> {
@@ -567,31 +636,46 @@ fn resolve_configured_root(
     }
 }
 
-/// Canonicalizes the deepest existing ancestor so non-existent write targets still defeat symlinks & `..`.
+/// Finds out where a path that may not exist yet really leads, so `..` and symlinks cannot take a
+/// write outside the allowed roots. A link counts even when its target is missing: writing through
+/// it would create the target.
 fn normalize_target_path(
     app_root: &Path,
     app_data_dir: &Path,
     raw: &Path,
 ) -> Result<PathBuf, PolicyError> {
-    let joined = lexical_clean(&join_relative(app_root, app_data_dir, raw)?);
-    let mut existing = joined.as_path();
-    let mut tail = Vec::new();
-    while !existing.exists() {
-        let name = existing.file_name().ok_or_else(|| {
-            PolicyError::InvalidPath(format!("no existing ancestor for {}", raw.display()))
-        })?;
-        tail.push(name.to_os_string());
-        existing = existing
-            .parent()
-            .ok_or_else(|| PolicyError::InvalidPath(format!("no parent for {}", raw.display())))?;
+    const MAX_LINKS: usize = 32;
+    let invalid = |reason: String| PolicyError::InvalidPath(format!("{}: {reason}", raw.display()));
+
+    let mut path = lexical_clean(&join_relative(app_root, app_data_dir, raw)?);
+    for _ in 0..MAX_LINKS {
+        let mut existing = path.as_path();
+        let mut tail = Vec::new();
+        while existing.symlink_metadata().is_err() {
+            let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
+                return Err(invalid("no existing parent directory".into()));
+            };
+            tail.push(name.to_os_string());
+            existing = parent;
+        }
+        let (mut out, resolved) = match existing.canonicalize() {
+            Ok(dir) => (dir, true),
+            Err(e) => {
+                let target = existing.read_link().map_err(|_| invalid(e.to_string()))?;
+                let parent = existing
+                    .parent()
+                    .and_then(|dir| dir.canonicalize().ok())
+                    .ok_or_else(|| invalid(e.to_string()))?;
+                (parent.join(target), false)
+            }
+        };
+        out.extend(tail.iter().rev());
+        if resolved {
+            return Ok(out);
+        }
+        path = out;
     }
-    let mut out = existing
-        .canonicalize()
-        .map_err(|e| PolicyError::InvalidPath(format!("{}: {e}", raw.display())))?;
-    for part in tail.into_iter().rev() {
-        out.push(part);
-    }
-    Ok(out)
+    Err(invalid("too many symbolic links".into()))
 }
 
 fn remap_ephemeral(mappings: &[(PathBuf, PathBuf)], path: PathBuf) -> PathBuf {
@@ -668,18 +752,81 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn links_to_missing_files_are_judged_by_where_they_lead() {
+        use std::os::unix::fs::symlink;
+        let root = tmp_workspace("dangling");
+        let cfg = PermissionsConfig {
+            fs_read: vec!["./data".into()],
+            fs_write: vec!["./data".into(), "./later".into()],
+            ..Default::default()
+        };
+        fs::create_dir_all(root.join("disk")).unwrap();
+        symlink("disk/unmounted", root.join("later")).unwrap();
+        let policy = PermissionPolicy::from_config(&root, &cfg).unwrap();
+        let real = root.canonicalize().unwrap();
+
+        symlink(root.join("escaped.txt"), root.join("data/absolute")).unwrap();
+        symlink("../escaped.txt", root.join("data/relative")).unwrap();
+        symlink("relative", root.join("data/chain")).unwrap();
+        symlink("../gone", root.join("data/dir")).unwrap();
+        symlink("loop", root.join("data/loop")).unwrap();
+        for link in ["absolute", "relative", "chain", "dir/new.txt", "loop"] {
+            let path = Path::new("./data").join(link);
+            assert!(policy.check_fs_write(&path).is_err(), "write {link}");
+            assert!(
+                policy.check_fs_read_path_allowed(&path).is_err(),
+                "read {link}"
+            );
+        }
+
+        symlink("inside.txt", root.join("data/fine")).unwrap();
+        assert_eq!(
+            policy.check_fs_write(Path::new("./data/fine")).unwrap(),
+            real.join("data/inside.txt")
+        );
+        // A declared directory that is itself a link to something not there yet.
+        assert_eq!(
+            policy.check_fs_write(Path::new("./later/a.txt")).unwrap(),
+            real.join("disk/unmounted/a.txt")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn blocks_shells_and_unlisted_hosts() {
         let root = tmp_workspace("exec-net");
+        let shells = [
+            "sh",
+            "BASH",
+            "ksh",
+            "tcsh",
+            "cmd.exe",
+            "Cmd.",
+            "PowerShell.EXE",
+            "pwsh.exe",
+            "bash.exe",
+            "zsh.cmd",
+        ];
+        let programs = ["git", "node", "osascript", "cmdlet"];
         let cfg = PermissionsConfig {
-            exec: vec!["git".into(), "sh".into()],
+            exec: shells
+                .iter()
+                .chain(&programs)
+                .map(|s| s.to_string())
+                .collect(),
             net: vec!["api.github.com".into(), "*.example.com".into()],
             ..Default::default()
         };
         let policy = PermissionPolicy::from_config(&root, &cfg).unwrap();
 
-        assert!(policy.check_exec("git").is_ok());
-        assert!(policy.check_exec("sh").is_err());
+        for program in programs {
+            assert!(policy.check_exec(program).is_ok(), "{program}");
+        }
+        for shell in shells {
+            assert!(policy.check_exec(shell).is_err(), "{shell}");
+        }
         assert!(policy.check_exec("rm").is_err());
 
         assert!(policy.check_net_host("api.github.com").is_ok());
@@ -788,6 +935,23 @@ mod tests {
         assert!(policy
             .check_fs_write(Path::new("./data/../secret.txt"))
             .is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_app_without_permissions_gets_nothing() {
+        let root = tmp_workspace("none");
+        let deny = PermissionPolicy::from_config(&root, &PermissionsConfig::default()).unwrap();
+        assert!(deny.check_notify().is_err());
+        assert!(deny.check_shortcut().is_err());
+        assert!(deny.check_paths_visible().is_err());
+
+        let toml = "notify = true\nshortcut = true\nfs_read = [\"$DIALOG\"]";
+        let cfg: PermissionsConfig = toml::from_str(toml).unwrap();
+        let allow = PermissionPolicy::from_config(&root, &cfg).unwrap();
+        assert!(allow.check_notify().is_ok());
+        assert!(allow.check_shortcut().is_ok());
+        assert!(allow.check_paths_visible().is_ok());
         let _ = fs::remove_dir_all(root);
     }
 

@@ -66,6 +66,14 @@ sha256_file() {
   fi
 }
 
+# Checks a file in $tmp_dir against SHA256SUMS.txt. Returns 1 if that does not list the file.
+verify_sha256() {
+  expected="$(awk -v f="$1" '$2 == f || $2 == "*"f {print $1}' "$tmp_dir/SHA256SUMS.txt" | head -n 1)"
+  [ -n "$expected" ] || return 1
+  actual="$(sha256_file "$tmp_dir/$1")"
+  [ "$actual" = "$expected" ] || die "SHA-256 mismatch for $1 (expected $expected, got $actual)"
+}
+
 install_skills() {
   src_skills="$SCRIPT_DIR/skills"
   tmp_skills=""
@@ -167,13 +175,11 @@ install_from_release() {
 
   info "Downloading $archive ..."
   curl -fsSL "$base_url/$archive" -o "$tmp_dir/$archive"
-  if curl -fsSL "$base_url/SHA256SUMS.txt" -o "$tmp_dir/SHA256SUMS.txt" 2>/dev/null; then
-    expected="$(awk -v f="$archive" '$2 == f || $2 == "*"f {print $1}' "$tmp_dir/SHA256SUMS.txt" | head -n 1)"
-    if [ -n "$expected" ]; then
-      actual="$(sha256_file "$tmp_dir/$archive")"
-      [ "$actual" = "$expected" ] || die "SHA-256 mismatch for $archive (expected $expected, got $actual)"
-      info "SHA-256 verified: $actual"
-    fi
+  curl -fsSL "$base_url/SHA256SUMS.txt" -o "$tmp_dir/SHA256SUMS.txt" 2>/dev/null || : > "$tmp_dir/SHA256SUMS.txt"
+  if verify_sha256 "$archive"; then
+    info "SHA-256 verified: $archive"
+  else
+    warn "SHA256SUMS.txt of $VERSION does not list $archive; skipping checksum verification."
   fi
 
   tar -xzf "$tmp_dir/$archive" -C "$tmp_dir"
@@ -186,18 +192,20 @@ install_from_release() {
 
   # Optionally cache Windows runtime stub for macOS -> Windows cross-packing if published
   win_stub="potto-runtime-${VERSION}-x86_64-pc-windows-msvc.exe"
-  cache_dir="$HOME/Library/Caches/potto/runtimes"
+  case "$VERSION" in
+    # These look for it under a name without the version.
+    v0.[0-8].* | v0.9.0) stub_name="potto-runtime-windows-x64.exe" ;;
+    *) stub_name="potto-runtime-${VERSION}-windows-x64.exe" ;;
+  esac
+  cached_stub="$HOME/Library/Caches/potto/runtimes/$stub_name"
   if curl -fsSL "$base_url/$win_stub" -o "$tmp_dir/$win_stub" 2>/dev/null; then
-    if [ -f "$tmp_dir/SHA256SUMS.txt" ]; then
-      win_expected="$(awk -v f="$win_stub" '$2 == f || $2 == "*"f {print $1}' "$tmp_dir/SHA256SUMS.txt" | head -n 1)"
-      if [ -n "$win_expected" ]; then
-        win_actual="$(sha256_file "$tmp_dir/$win_stub")"
-        [ "$win_actual" = "$win_expected" ] || die "SHA-256 mismatch for $win_stub (expected $win_expected, got $win_actual)"
-      fi
+    if verify_sha256 "$win_stub"; then
+      mkdir -p "$(dirname "$cached_stub")"
+      cp "$tmp_dir/$win_stub" "$cached_stub"
+      info "Cached Windows cross-pack stub -> $cached_stub"
+    else
+      warn "SHA256SUMS.txt of $VERSION does not list $win_stub; not caching it."
     fi
-    mkdir -p "$cache_dir"
-    cp "$tmp_dir/$win_stub" "$cache_dir/potto-runtime-windows-x64.exe"
-    info "Cached Windows cross-pack stub -> $cache_dir/potto-runtime-windows-x64.exe"
   fi
 }
 

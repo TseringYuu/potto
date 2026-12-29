@@ -174,6 +174,12 @@ pub struct PermissionsConfig {
     pub clipboard: ClipboardPermission,
     #[serde(default)]
     pub events: bool,
+    /// Lets the app post system notifications.
+    #[serde(default)]
+    pub notify: bool,
+    /// Lets the app register system-wide keyboard shortcuts.
+    #[serde(default)]
+    pub shortcut: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -250,6 +256,10 @@ pub struct SidecarConfig {
     pub health_path: Option<String>,
     #[serde(default)]
     pub ready_timeout_ms: Option<u64>,
+    /// Entitlements file to sign the programs of the sidecar with on macOS. Without one they keep
+    /// their own.
+    #[serde(default)]
+    pub entitlements: Option<String>,
 }
 
 impl SidecarConfig {
@@ -692,6 +702,37 @@ impl AppManifest {
     }
 }
 
+/// Sets text values in a table of `app.toml`, like `[deps]`. Everything else in the file stays as
+/// it is, with comments and order.
+#[cfg(feature = "dev-cli")]
+pub fn set_entries(
+    app_toml: &str,
+    table: &str,
+    entries: &[(String, String)],
+) -> Result<String, ManifestError> {
+    use toml_edit::{table as new_table, value, DocumentMut, Value};
+    let mut doc: DocumentMut = app_toml
+        .parse()
+        .map_err(|e| ManifestError::Validation(format!("invalid TOML in app.toml: {e}")))?;
+    let table_item = doc.entry(table).or_insert_with(new_table);
+    let table = table_item.as_table_like_mut().ok_or_else(|| {
+        ManifestError::Validation(format!("[{table}] in app.toml must be a table"))
+    })?;
+    for (key, text) in entries {
+        match table.get_mut(key).and_then(|item| item.as_value_mut()) {
+            Some(old) => {
+                let mut new = Value::from(text.as_str());
+                *new.decor_mut() = old.decor().clone();
+                *old = new;
+            }
+            None => {
+                table.insert(key, value(text.as_str()));
+            }
+        }
+    }
+    Ok(doc.to_string())
+}
+
 pub fn parse_hex_rgba(raw: &str) -> Option<(u8, u8, u8, u8)> {
     let hex_str = raw.trim().strip_prefix('#')?;
     let bytes = hex_str.as_bytes();
@@ -964,5 +1005,59 @@ exec = ["sh -c"]
         let m = AppManifest::load_for_deps(&dir).unwrap();
         assert_eq!(m.name, "新应用");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "dev-cli")]
+    #[test]
+    fn changes_entries_and_nothing_else() {
+        let entry = |key: &str, value: &str| (key.to_string(), value.to_string());
+        let raw = r##"# My app
+id = "dev.example.app" # do not change
+name = "App"
+
+[window] # the main one
+width  = 900
+
+[deps]
+# The UI
+react = "19.0.0" # waits for the new compiler
+"@scope/kit" = '1.0.0'
+
+[permissions]
+net = [
+    "api.example.com", # the backend
+]
+"##;
+        let out = set_entries(
+            raw,
+            "deps",
+            &[
+                entry("react", "19.1.0"),
+                entry("zod", "4.0.0"),
+                entry("@scope/kit", "1.1.0"),
+            ],
+        )
+        .unwrap();
+        let expected = raw
+            .replace(r#""19.0.0""#, r#""19.1.0""#)
+            .replace("'1.0.0'\n", "\"1.1.0\"\nzod = \"4.0.0\"\n");
+        assert_eq!(out, expected);
+
+        // A table that is not there yet, and the other ways to write one.
+        let out = set_entries(raw, "plugins", &[entry("tailwind", "^1.0.0")]).unwrap();
+        assert_eq!(out, format!("{raw}\n[plugins]\ntailwind = \"^1.0.0\"\n"));
+        for (deps, expected) in [
+            (
+                "deps = { a = \"1\" }\n",
+                "deps = { a = \"1\" , b = \"2\" }\n",
+            ),
+            ("deps.a = \"1\"\n", "deps.a = \"1\"\ndeps.b = \"2\"\n"),
+            ("deps = {}\n", "deps = { b = \"2\" }\n"),
+        ] {
+            let out = set_entries(deps, "deps", &[entry("b", "2")]).unwrap();
+            assert_eq!(out, expected);
+        }
+        assert!(set_entries("deps = 1", "deps", &[entry("b", "2")]).is_err());
+        assert!(set_entries("deps = ", "deps", &[entry("b", "2")]).is_err());
     }
 }

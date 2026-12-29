@@ -1,3 +1,4 @@
+use super::backup::Backup;
 use super::{AutoTransformStats, MigrateTodo};
 use anyhow::Result;
 use oxc_allocator::Allocator;
@@ -54,6 +55,7 @@ pub(super) fn analyze_and_transform_script(
     converted_json_originals: &mut BTreeSet<String>,
     stats: &mut AutoTransformStats,
     todos: &mut Vec<MigrateTodo>,
+    backup: &mut Backup,
 ) -> Result<ScriptTransformOutcome> {
     let file_label = rel_path.to_string_lossy().replace('\\', "/");
     let source_type = source_type_for_path(rel_path);
@@ -247,6 +249,7 @@ pub(super) fn analyze_and_transform_script(
                                     serde_json::to_string_pretty(&serde_json::Value::Object(safe))?
                                 };
                                 let ts_wrapper = build_json_ts_wrapper(&json_rel, &json_content);
+                                backup.save(&wrapper_rel)?;
                                 fs::write(&wrapper_full, ts_wrapper)?;
                             }
                             let new_spec = format!("{eff_spec}.ts");

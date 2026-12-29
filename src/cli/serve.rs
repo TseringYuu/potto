@@ -84,7 +84,7 @@ pub fn run_serve(dir: PathBuf, host: String, port: u16, json_mode: bool) -> Resu
                 let decoded = percent_decode_str(raw_path).decode_utf8_lossy().into_owned();
                 let (status, mime, body) = resolve_static(&root, &decoded);
                 let head = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all(head.as_bytes()).await;
@@ -161,11 +161,23 @@ fn resolve_static(root: &Path, req_path: &str) -> (&'static str, &'static str, V
             b"not found".to_vec(),
         );
     };
-    if !canon_target.starts_with(&canon_root) {
+    let Ok(inside) = canon_target.strip_prefix(&canon_root) else {
         return (
             "403 Forbidden",
             "text/plain; charset=utf-8",
             b"forbidden".to_vec(),
+        );
+    };
+    // Files like `.env` and `.git/config` are not part of a website.
+    let is_hidden = |part: Component| {
+        let name = part.as_os_str().to_string_lossy();
+        name.starts_with('.') && name != ".well-known"
+    };
+    if inside.components().any(is_hidden) {
+        return (
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            b"not found".to_vec(),
         );
     }
 
@@ -256,6 +268,19 @@ mod tests {
 
         let (st_trav, _, _) = resolve_static(&root, "/../secret.txt");
         assert_eq!(st_trav, "403 Forbidden");
+
+        for dir in [".git", ".well-known"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("config"), "x").unwrap();
+        }
+        fs::write(root.join(".env"), "KEY=1").unwrap();
+        for (path, status) in [
+            ("/.env", "404 Not Found"),
+            ("/.git/config", "404 Not Found"),
+            ("/.well-known/config", "200 OK"),
+        ] {
+            assert_eq!(resolve_static(&root, path).0, status, "{path}");
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

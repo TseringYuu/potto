@@ -558,6 +558,19 @@ impl<'s> StaticAstVisitor<'s> {
             ("events", "emit" | "on") if !p.events => {
                 Some(("events", "Set `events = true` under [permissions] in app.toml."))
             }
+            ("notify", "send") if !p.notify => {
+                Some(("notify", "Set `notify = true` under [permissions] in app.toml."))
+            }
+            ("shortcut", "register") if !p.shortcut => {
+                Some(("shortcut", "Set `shortcut = true` under [permissions] in app.toml."))
+            }
+            ("fs", "homeDir" | "dataDir")
+                if self
+                    .policy
+                    .is_some_and(|policy| policy.check_paths_visible().is_err()) =>
+            {
+                Some(("fs_read", "Add a file, exec or pty permission to [permissions] in app.toml; without one, the app does not get to see directories of this machine."))
+            }
             _ => None,
         };
 
@@ -1315,6 +1328,50 @@ await events.emit("ping", {});
             || s.contains("readText")
             || s.contains("events")));
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn notifications_shortcuts_and_local_paths_need_a_permission() {
+        let dir = temp_app("static-notify");
+        fs::write(
+            dir.join("index.html"),
+            "<script type=\"module\" src=\"./main.ts\"></script>",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("main.ts"),
+            r#"
+import { fs, notify, shortcut } from "potto:sys";
+await notify.send({ title: "Done" });
+await shortcut.register("CmdOrCtrl+Shift+K", () => {});
+await shortcut.unregister("CmdOrCtrl+Shift+K");
+await fs.homeDir();
+"#,
+        )
+        .unwrap();
+        let undeclared = |permissions: &str| -> Vec<String> {
+            let manifest: AppManifest = toml::from_str(&format!(
+                "id = \"dev.potto.sn\"\nname = \"SN\"\nentry = \"index.html\"\n[permissions]\n{permissions}"
+            ))
+            .unwrap();
+            run_static_audit(&dir, &manifest, VerifyProfile::Standard)
+                .unwrap()
+                .findings
+                .into_iter()
+                .filter(|f| f.rule == "permissions.undeclared_api")
+                .filter_map(|f| f.selector)
+                .collect()
+        };
+        assert_eq!(
+            undeclared(""),
+            [
+                "potto.notify.send",
+                "potto.shortcut.register",
+                "potto.fs.homeDir"
+            ]
+        );
+        assert!(undeclared("notify = true\nshortcut = true\napp_data = true").is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 

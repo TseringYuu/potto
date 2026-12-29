@@ -1,12 +1,12 @@
 use crate::host::SharedAppState;
-use crate::sys::{required_str, SysResult};
+use crate::sys::{required_str, SysError, SysResult};
 use base64::Engine;
 use rusqlite::types::{Value as SqlValue, ValueRef};
-use rusqlite::{params_from_iter, Connection, OpenFlags};
+use rusqlite::{ffi, params_from_iter, Connection, ErrorCode, OpenFlags};
 use serde_json::{json, Map, Value};
+use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 const MAX_ROWS: usize = 10_000;
 
@@ -57,21 +57,21 @@ pub fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &Value)
             .map(|(cached_path, _)| cached_path != &db_path)
             .unwrap_or(true);
         if needs_open {
-            let conn = open_conn(&db_path, false).map_err(|e| ("DB_ERROR", e))?;
+            let conn = open_conn(&db_path, false).map_err(describe)?;
             *guard = Some((db_path.clone(), conn));
         }
         let conn = &guard.as_ref().unwrap().1;
         return match method {
             "db.exec" => {
-                let changes = exec_on_conn(conn, sql, &bind_params).map_err(|e| ("DB_ERROR", e))?;
+                let changes = exec_on_conn(conn, sql, &bind_params).map_err(describe)?;
                 Ok(json!({ "ok": true, "changes": changes }))
             }
             "db.query" | "db.queryExternal" => {
-                let rows = query_on_conn(conn, sql, &bind_params).map_err(|e| ("DB_ERROR", e))?;
+                let rows = query_on_conn(conn, sql, &bind_params).map_err(describe)?;
                 Ok(Value::Array(rows))
             }
             "db.queryOne" => {
-                let rows = query_on_conn(conn, sql, &bind_params).map_err(|e| ("DB_ERROR", e))?;
+                let rows = query_on_conn(conn, sql, &bind_params).map_err(describe)?;
                 Ok(rows.into_iter().next().unwrap_or(Value::Null))
             }
             _ => Err(("UNKNOWN_METHOD", format!("unknown db method '{method}'"))),
@@ -86,24 +86,82 @@ pub fn handle(state: &Arc<RwLock<SharedAppState>>, method: &str, params: &Value)
                     "external SQLite files are read-only".into(),
                 ));
             }
-            let changes = exec_sql(&db_path, sql, &bind_params).map_err(|e| ("DB_ERROR", e))?;
+            let changes = exec_sql(&db_path, sql, &bind_params).map_err(describe)?;
             Ok(json!({ "ok": true, "changes": changes }))
         }
         "db.query" | "db.queryExternal" => {
-            let rows =
-                query_sql(&db_path, read_only, sql, &bind_params).map_err(|e| ("DB_ERROR", e))?;
+            let rows = query_sql(&db_path, read_only, sql, &bind_params).map_err(describe)?;
             Ok(Value::Array(rows))
         }
         "db.queryOne" => {
-            let rows =
-                query_sql(&db_path, read_only, sql, &bind_params).map_err(|e| ("DB_ERROR", e))?;
+            let rows = query_sql(&db_path, read_only, sql, &bind_params).map_err(describe)?;
             Ok(rows.into_iter().next().unwrap_or(Value::Null))
         }
         _ => Err(("UNKNOWN_METHOD", format!("unknown db method '{method}'"))),
     }
 }
 
-fn open_conn(path: &Path, read_only: bool) -> Result<Connection, String> {
+fn describe(error: rusqlite::Error) -> SysError {
+    if error.sqlite_error_code() == Some(ErrorCode::AuthorizationForStatementDenied) {
+        return (
+            "PERMISSION_DENIED",
+            "ATTACH and VACUUM INTO cannot open files; read another SQLite file with \
+             db.queryExternal(path, sql)"
+                .into(),
+        );
+    }
+    if matches!(error, rusqlite::Error::MultipleStatement) {
+        return (
+            "DB_ERROR",
+            "queries and statements with params take one SQL statement at a time".into(),
+        );
+    }
+    ("DB_ERROR", error.to_string())
+}
+
+/// Keeps SQL inside the database it was given: `ATTACH`, and `VACUUM INTO` which attaches its
+/// target, would open any file on disk without asking `[permissions]`. Databases without a file
+/// pass. SQLite hands over null when the name is not a literal.
+///
+/// This uses the C API because `rusqlite`'s own wrapper links `sqlite3_set_clientdata`. Packaged
+/// macOS apps use the system's SQLite, and that function is missing before macOS 26: they would
+/// not even start.
+fn refuse_attaching_files(conn: &Connection) -> rusqlite::Result<()> {
+    unsafe extern "C" fn authorize(
+        _: *mut c_void,
+        action: c_int,
+        filename: *const c_char,
+        _: *const c_char,
+        _: *const c_char,
+        _: *const c_char,
+    ) -> c_int {
+        if action != ffi::SQLITE_ATTACH {
+            return ffi::SQLITE_OK;
+        }
+        // SAFETY: SQLite passes null or a string that outlives this call.
+        let has_no_file = !filename.is_null()
+            && matches!(
+                unsafe { CStr::from_ptr(filename) }.to_bytes(),
+                b"" | b":memory:"
+            );
+        if has_no_file {
+            ffi::SQLITE_OK
+        } else {
+            ffi::SQLITE_DENY
+        }
+    }
+    // SAFETY: the handle is valid while `conn` is borrowed, and the callback has no state.
+    let code = unsafe {
+        ffi::sqlite3_set_authorizer(conn.handle(), Some(authorize), std::ptr::null_mut())
+    };
+    if code == ffi::SQLITE_OK {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None))
+    }
+}
+
+fn open_conn(path: &Path, read_only: bool) -> rusqlite::Result<Connection> {
     let flags = if read_only {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
     } else {
@@ -111,9 +169,10 @@ fn open_conn(path: &Path, read_only: bool) -> Result<Connection, String> {
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
     };
-    let conn = Connection::open_with_flags(path, flags).map_err(|e| e.to_string())?;
-    conn.busy_timeout(Duration::from_millis(3000))
-        .map_err(|e| e.to_string())?;
+    let conn = Connection::open_with_flags(path, flags)?;
+    refuse_attaching_files(&conn)?;
+    // Not `Connection::busy_timeout`, for the reason given in `refuse_attaching_files`.
+    conn.execute_batch("PRAGMA busy_timeout=3000;")?;
     if !read_only {
         // WAL mode eliminates reader/writer lock stalls under concurrent JS async calls.
         let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
@@ -140,34 +199,25 @@ fn to_sql_params(params: &[Value]) -> Vec<SqlValue> {
         .collect()
 }
 
-fn exec_on_conn(conn: &Connection, sql: &str, params: &[Value]) -> Result<usize, String> {
+fn exec_on_conn(conn: &Connection, sql: &str, params: &[Value]) -> rusqlite::Result<usize> {
     if params.is_empty() {
-        conn.execute_batch(sql).map_err(|e| e.to_string())?;
+        conn.execute_batch(sql)?;
         Ok(conn.changes() as usize)
     } else {
-        let bound = to_sql_params(params);
-        conn.execute(sql, params_from_iter(bound))
-            .map_err(|e| e.to_string())
+        conn.execute(sql, params_from_iter(to_sql_params(params)))
     }
 }
 
-fn query_on_conn(conn: &Connection, sql: &str, params: &[Value]) -> Result<Vec<Value>, String> {
-    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
-    let col_names: Vec<String> = stmt
-        .column_names()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    let bound = to_sql_params(params);
-    let mut rows_iter = stmt
-        .query(params_from_iter(bound))
-        .map_err(|e| e.to_string())?;
+fn query_on_conn(conn: &Connection, sql: &str, params: &[Value]) -> rusqlite::Result<Vec<Value>> {
+    let mut stmt = conn.prepare(sql)?;
+    let col_names: Vec<String> = stmt.column_names().map(str::to_string).collect();
+    let mut rows_iter = stmt.query(params_from_iter(to_sql_params(params)))?;
 
     let mut out = Vec::new();
-    while let Some(row) = rows_iter.next().map_err(|e| e.to_string())? {
+    while let Some(row) = rows_iter.next()? {
         let mut map = Map::new();
         for (idx, name) in col_names.iter().enumerate() {
-            let val = match row.get_ref(idx).map_err(|e| e.to_string())? {
+            let val = match row.get_ref(idx)? {
                 ValueRef::Null => Value::Null,
                 ValueRef::Integer(i) => json!(i),
                 ValueRef::Real(f) => json!(f),
@@ -186,7 +236,7 @@ fn query_on_conn(conn: &Connection, sql: &str, params: &[Value]) -> Result<Vec<V
     Ok(out)
 }
 
-pub fn exec_sql(path: &Path, sql: &str, params: &[Value]) -> Result<usize, String> {
+pub fn exec_sql(path: &Path, sql: &str, params: &[Value]) -> rusqlite::Result<usize> {
     let conn = open_conn(path, false)?;
     exec_on_conn(&conn, sql, params)
 }
@@ -196,7 +246,7 @@ pub fn query_sql(
     read_only: bool,
     sql: &str,
     params: &[Value],
-) -> Result<Vec<Value>, String> {
+) -> rusqlite::Result<Vec<Value>> {
     let conn = open_conn(path, read_only)?;
     query_on_conn(&conn, sql, params)
 }
@@ -204,15 +254,62 @@ pub fn query_sql(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::path::PathBuf;
+
+    fn scratch_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("potto-db-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn sql_cannot_reach_other_files() {
+        let dir = scratch_dir();
+        let own = dir.join("state.db");
+        let other = dir.join("other.db");
+        exec_sql(&own, "CREATE TABLE t (n); INSERT INTO t VALUES (1);", &[]).unwrap();
+        exec_sql(&other, "CREATE TABLE secret (n);", &[]).unwrap();
+        let copy = dir.join("copy.db");
+
+        for read_only in [false, true] {
+            let conn = open_conn(&own, read_only).unwrap();
+            for sql in [
+                format!("ATTACH '{}' AS x", other.display()),
+                format!("ATTACH \"{}\" AS x", other.display()),
+                format!("ATTACH '{}' || '' AS x", other.display()),
+                "ATTACH 'relative.db' AS x".into(),
+                "ATTACH 'file:relative.db?mode=rwc' AS x".into(),
+                format!("VACUUM INTO '{}'", copy.display()),
+            ] {
+                let error = describe(exec_on_conn(&conn, &sql, &[]).unwrap_err());
+                assert_eq!(error.0, "PERMISSION_DENIED", "{sql}: {}", error.1);
+            }
+            exec_on_conn(&conn, "ATTACH ':memory:' AS scratch", &[]).unwrap();
+        }
+        exec_sql(&own, "VACUUM", &[]).unwrap();
+        assert!(!copy.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn statements_after_the_first_are_not_dropped_silently() {
+        let dir = scratch_dir();
+        let db = dir.join("state.db");
+        let conn = open_conn(&db, false).unwrap();
+        exec_on_conn(&conn, "CREATE TABLE t (n);", &[]).unwrap();
+        exec_on_conn(&conn, "INSERT INTO t VALUES (?); -- one row", &[json!(1)]).unwrap();
+        let two = "INSERT INTO t VALUES (?); INSERT INTO t VALUES (9);";
+        let error = describe(exec_on_conn(&conn, two, &[json!(2)]).unwrap_err());
+        assert!(error.1.contains("one SQL statement"), "{}", error.1);
+        let rows = query_on_conn(&conn, "SELECT n FROM t", &[]).unwrap();
+        assert_eq!(rows, vec![json!({ "n": 1 })]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn sqlite_exec_and_parameterized_query_roundtrip() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let db = std::env::temp_dir().join(format!("potto-rusqlite-{nanos}.db"));
+        let dir = scratch_dir();
+        let db = dir.join("state.db");
         exec_sql(
             &db,
             "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, score REAL);",
@@ -245,6 +342,6 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(keys, vec!["score", "name", "id"]);
-        let _ = std::fs::remove_file(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

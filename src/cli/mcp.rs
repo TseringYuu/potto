@@ -322,20 +322,7 @@ fn tool_patch(args: &Value) -> Result<Value> {
 
 fn tool_rollback(args: &Value) -> Result<Value> {
     let dir = dir_arg(args);
-    let store = SnapshotStore::new(&dir);
-    let target = match args.get("snapshot_id").and_then(Value::as_str) {
-        Some(id) => id.to_string(),
-        None => {
-            let list = store.list()?;
-            if list.len() < 2 {
-                anyhow::bail!("no previous snapshot available");
-            }
-            list[list.len() - 2].id.clone()
-        }
-    };
-    let meta = store.restore(&target)?;
-    let _ = client::send_if_running(&dir, SessionCommand::Eval)?;
-    Ok(json!({ "ok": true, "restored": meta.id }))
+    crate::cli::roll_back(&dir, args.get("snapshot_id").and_then(Value::as_str))
 }
 
 fn tool_events(args: &Value) -> Result<Value> {
@@ -462,7 +449,7 @@ fn tool_definitions() -> Value {
         { "name": "potto_inspect", "description": "Run content-agnostic Shadow-piercing DOM/ARIA/geometry inspection and optional native GPU PNG screenshot.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "screenshot": { "type": "string" }, "include_image": { "type": "boolean" } } } },
         { "name": "potto_act", "description": "Drive UI interaction (click, pointer_click, drag, type, key, scroll, resize, mock_dialog, eval_js) using @e refs or CSS selectors.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "action": { "type": "object" } }, "required": ["action"] } },
         { "name": "potto_patch", "description": "Atomically edit an app file, hot-reload, optionally inspect, and auto-rollback on errors.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "file": { "type": "string" }, "target": { "type": "string" }, "replace": { "type": "string" }, "content": { "type": "string" }, "atomic": { "type": "boolean" }, "inspect": { "type": "boolean" } }, "required": ["file"] } },
-        { "name": "potto_rollback", "description": "Restore a previous app snapshot and hot-reload.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "snapshot_id": { "type": "string" } } } },
+        { "name": "potto_rollback", "description": "Restore an app snapshot, by default the one before the current state, and hot-reload. The current state is kept as a snapshot too: `backup` in the result is its id.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "snapshot_id": { "type": "string" } } } },
         { "name": "potto_events", "description": "Drain GUI-to-Agent events or push an Agent-to-GUI event.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "wait_ms": { "type": "integer" }, "push": { "type": "object" } } } },
         { "name": "potto_pack", "description": "Package app with zero compiler into macOS .app/.dmg, Windows .exe/.zip/NSIS, or static Web (set verified=true to gate on a fresh passing potto_verify verdict).", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "target": { "type": "string", "enum": ["macos", "windows", "web"] }, "out": { "type": "string" }, "sign": { "type": "string" }, "dmg": { "type": "boolean" }, "notarize": { "type": "string" }, "installer": { "type": "boolean" }, "download_runtime": { "type": "boolean" }, "verified": { "type": "boolean" } } } },
         { "name": "potto_migrate", "description": "Migrate an existing Node.js + Vite + React/Preact/Vue app into a zero-Node potto project (scaffolds app.toml, rewrites aliases/env/JSON/asset imports, hoists public/, syncs deps, and reports remaining todos).", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "out": { "type": "string" }, "dry_run": { "type": "boolean" }, "no_sync": { "type": "boolean" } } } },

@@ -1,10 +1,14 @@
 #[cfg(target_os = "macos")]
+pub mod macos_hooks;
+#[cfg(target_os = "macos")]
 pub mod macos_hotkey;
 #[cfg(target_os = "macos")]
 pub mod macos_menu;
+pub mod navigation;
 pub mod protocol;
 #[cfg(feature = "dev-cli")]
 pub mod session;
+pub mod standalone;
 #[cfg(feature = "dev-cli")]
 pub mod watcher;
 pub mod window;
@@ -103,6 +107,21 @@ pub enum SessionCommand {
 }
 
 #[cfg(feature = "dev-cli")]
+impl SessionCommand {
+    /// Whether the page itself has to answer.
+    pub fn needs_page(&self) -> bool {
+        match self {
+            Self::Inspect { .. } => true,
+            Self::Act { action } => !matches!(
+                action.get("op").and_then(Value::as_str),
+                Some("resize" | "mock_dialog")
+            ),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(feature = "dev-cli")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionReply {
     pub ok: bool,
@@ -141,6 +160,16 @@ pub enum HostEvent {
         label: String,
         raw: String,
     },
+    /// A new document replaced the previous one in this window (reload or navigation). Arrives
+    /// before any message from the new document.
+    PageCommitted {
+        label: String,
+    },
+    /// A file the page asked for has been read in the background.
+    AssetReady {
+        responder: wry::RequestAsyncResponder,
+        response: http::Response<std::borrow::Cow<'static, [u8]>>,
+    },
     EvalScript {
         label: Option<String>,
         script: String,
@@ -171,6 +200,9 @@ pub enum HostEvent {
     CloseWindow {
         label: String,
     },
+    /// The user wants to quit, but a window has a close guard.
+    #[cfg(target_os = "macos")]
+    QuitRequested,
     QueryFullscreen {
         label: String,
         reply: oneshot::Sender<bool>,
@@ -228,8 +260,9 @@ pub enum HostEvent {
     },
     #[cfg(feature = "dev-cli")]
     DevReload,
+    /// Time to see whether the page has started.
     #[cfg(feature = "dev-cli")]
-    BootTimeout {
+    BootCheck {
         epoch: u64,
     },
 }
@@ -247,6 +280,8 @@ pub struct SharedAppState {
     #[allow(dead_code)]
     pub reload_epoch: u64,
     pub headless: bool,
+    /// Where file reads for the page run.
+    pub io: tokio::runtime::Handle,
     #[cfg(feature = "dev-cli")]
     pub mock_dialogs: Arc<Mutex<VecDeque<Option<PathBuf>>>>,
     #[cfg(feature = "dev-cli")]

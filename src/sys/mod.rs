@@ -1,22 +1,61 @@
+mod child;
 pub mod db;
 pub mod dialog_clip;
 pub mod events;
 pub mod exec;
 pub mod fs;
+mod input_queue;
 pub mod net;
 pub mod notify;
+pub mod page;
 pub mod pty;
 pub mod sidecar;
+mod trash;
 pub mod watch;
 
+use crate::core::policy::PolicyError;
 use crate::host::{HostEvent, SharedAppState};
+use page::PageOwner;
 use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use tao::event_loop::EventLoopProxy;
 
-pub type SysResult = Result<Value, (&'static str, String)>;
+/// An error code the page can match on, and a message for people.
+pub type SysError = (&'static str, String);
+pub type SysResult = Result<Value, SysError>;
 
+pub(crate) fn denied(error: PolicyError) -> SysError {
+    ("PERMISSION_DENIED", error.to_string())
+}
+
+/// Locks even after another thread panicked while holding it: the registries guarded this way stay
+/// consistent between statements, and shutdown must be able to reach every child process.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Releases what the page in window `label` started, because the page was replaced or closed.
+pub fn release_page(label: &str) {
+    page::retire(label);
+    exec::release_retired();
+    pty::release_retired();
+    watch::release_retired();
+    net::release_retired();
+}
+
+/// Ends every process, terminal, watcher and stream before the app quits.
+pub fn shut_down() {
+    page::shut_down();
+    exec::kill_all_blocking();
+    pty::kill_all_blocking();
+    sidecar::stop_all_blocking();
+    watch::stop_all_blocking();
+    net::abort_all_blocking();
+}
+
+/// Must be called on the main thread, in the order the page sent its messages: that is what ties a
+/// call to the page load that made it.
 pub fn dispatch_sys_rpc(
     rt: &tokio::runtime::Runtime,
     state: Arc<RwLock<SharedAppState>>,
@@ -33,8 +72,9 @@ pub fn dispatch_sys_rpc(
         return;
     }
 
+    let owner = PageOwner::current(&window_label);
     rt.spawn(async move {
-        let outcome = execute_async(&state, &proxy, &window_label, &method, &params).await;
+        let outcome = execute_async(&state, &proxy, &owner, &method, &params).await;
         send_rpc_reply(&proxy, &window_label, &id, outcome);
     });
 }
@@ -42,10 +82,11 @@ pub fn dispatch_sys_rpc(
 async fn execute_async(
     state: &Arc<RwLock<SharedAppState>>,
     proxy: &EventLoopProxy<HostEvent>,
-    window_label: &str,
+    owner: &PageOwner,
     method: &str,
     params: &Value,
 ) -> SysResult {
+    let window_label = owner.label();
     let target_label = params
         .get("label")
         .and_then(Value::as_str)
@@ -57,9 +98,10 @@ async fn execute_async(
         "fs.watch" | "fs.unwatch" => {
             let st = state.clone();
             let px = proxy.clone();
+            let own = owner.clone();
             let meth = method.to_string();
             let p = params.clone();
-            tokio::task::spawn_blocking(move || watch::handle(&st, &px, &meth, &p))
+            tokio::task::spawn_blocking(move || watch::handle(&st, &px, &own, &meth, &p))
                 .await
                 .map_err(|e| ("INTERNAL", format!("watch task failed: {e}")))?
         }
@@ -71,7 +113,7 @@ async fn execute_async(
                 .await
                 .map_err(|e| ("INTERNAL", format!("blocking task failed: {e}")))?
         }
-        m if m.starts_with("pty.") => pty::handle(state, proxy, m, params).await,
+        m if m.starts_with("pty.") => pty::handle(state, proxy, owner, m, params).await,
         m if m.starts_with("sidecar.") => sidecar::handle(state, proxy, m, params).await,
         m if m.starts_with("db.") => {
             let st = state.clone();
@@ -81,8 +123,8 @@ async fn execute_async(
                 .await
                 .map_err(|e| ("INTERNAL", format!("blocking task failed: {e}")))?
         }
-        m if m.starts_with("exec.") => exec::handle(state, proxy, m, params).await,
-        m if m.starts_with("net.") => net::handle(state, proxy, window_label, m, params).await,
+        m if m.starts_with("exec.") => exec::handle(state, proxy, owner, m, params).await,
+        m if m.starts_with("net.") => net::handle(state, proxy, owner, m, params).await,
         m if m.starts_with("notify.") => notify::handle(state, m, params).await,
         m if m.starts_with("clipboard.") => {
             let st = state.clone();
@@ -105,18 +147,18 @@ async fn execute_async(
                 .unwrap_or_else(std::env::temp_dir)
                 .join("potto")
                 .join(&guard.manifest.id);
+            let visible = guard.policy.check_paths_visible().is_ok();
+            let shown = |dir: &Path| visible.then(|| dir.to_string_lossy().into_owned());
             Ok(json!({
                 "appId": guard.manifest.id,
                 "name": guard.manifest.name,
                 "version": guard.manifest.version,
-                "dataDir": data_dir.to_string_lossy(),
-                "cacheDir": cache_dir.to_string_lossy(),
-                "appDir": guard.app_dir.to_string_lossy(),
+                "dataDir": shown(&data_dir),
+                "cacheDir": shown(&cache_dir),
+                "appDir": shown(&guard.app_dir),
             }))
         }
-        "app.checkUpdate" => {
-            net::handle(state, proxy, window_label, "net.checkUpdate", params).await
-        }
+        "app.checkUpdate" => net::handle(state, proxy, owner, "net.checkUpdate", params).await,
         "win.open" => {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let _ = proxy.send_event(HostEvent::OpenWindow {
@@ -301,6 +343,12 @@ async fn execute_async(
             Ok(json!({ "ok": true, "removed": removed }))
         }
         "shortcut.register" => {
+            state
+                .read()
+                .map_err(|_| ("INTERNAL", "state lock poisoned".into()))?
+                .policy
+                .check_shortcut()
+                .map_err(denied)?;
             let accelerator = required_str(params, "accelerator")?.to_string();
             let (tx, rx) = tokio::sync::oneshot::channel();
             let _ = proxy.send_event(HostEvent::RegisterShortcut {

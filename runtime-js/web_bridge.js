@@ -22,6 +22,8 @@
   const pickedFiles = new Map();
   let nextPickId = 1;
   const LS_PREFIX = "potto:web:fs:";
+  // The site can be hosted below any path. What starts with a slash is meant from here.
+  const siteRoot = new URL("../", document.currentScript?.src || document.baseURI);
 
   function recordError(entry) {
     if (errors.length >= MAX_ERRORS) errors.shift();
@@ -113,6 +115,71 @@
       document.body.appendChild(input);
       input.click();
     });
+  }
+
+  // A response body as it arrives, to iterate over or to follow with callbacks. Callbacks added to
+  // the handle first get what they have missed. (Same in bridge.js.)
+  function createTextStream({ onChunk, onEnd, onDone, onError }) {
+    const unread = [];
+    const listeners = { chunk: [], end: [], error: [] };
+    let waiting = null;
+    let outcome = null;
+    let settleDone;
+    const done = new Promise((resolve, reject) => { settleDone = { end: resolve, error: reject }; });
+    done.catch(() => {});
+
+    const call = (cb, value) => {
+      try { cb(value); } catch (e) { console.error(e); }
+    };
+    const listen = (kind, cb) => {
+      if (typeof cb === "function") {
+        listeners[kind].push(cb);
+        if (kind === "chunk") unread.slice().forEach((chunk) => call(cb, chunk));
+        else if (outcome?.kind === kind) call(cb, outcome.value);
+      }
+      return handle;
+    };
+    const settle = (kind, value) => {
+      if (outcome) return;
+      outcome = { kind, value };
+      listeners[kind].forEach((cb) => call(cb, value));
+      if (waiting) {
+        if (kind === "end") waiting.resolve({ value: undefined, done: true });
+        else waiting.reject(value);
+        waiting = null;
+      }
+      settleDone[kind](value);
+    };
+    const handle = {
+      done,
+      onChunk: (cb) => listen("chunk", cb),
+      onEnd: (cb) => listen("end", cb),
+      onDone: (cb) => listen("end", cb),
+      onError: (cb) => listen("error", cb),
+      [Symbol.asyncIterator]: () => ({
+        next: () => {
+          if (unread.length > 0) return Promise.resolve({ value: unread.shift(), done: false });
+          if (outcome?.kind === "error") return Promise.reject(outcome.value);
+          if (outcome) return Promise.resolve({ value: undefined, done: true });
+          return new Promise((resolve, reject) => { waiting = { resolve, reject }; });
+        },
+      }),
+    };
+    handle.onChunk(onChunk).onEnd(onEnd).onDone(onDone).onError(onError);
+    return {
+      handle,
+      push: (chunk) => {
+        listeners.chunk.forEach((cb) => call(cb, chunk));
+        if (waiting) {
+          waiting.resolve({ value: chunk, done: false });
+          waiting = null;
+        } else {
+          unread.push(chunk);
+        }
+      },
+      end: (totalBytes) => settle("end", { totalBytes }),
+      fail: (err) => settle("error", err),
+    };
   }
 
   window.addEventListener("dragover", (e) => {
@@ -278,7 +345,9 @@
     win: Object.freeze({
       label: "main",
       open: async (opts = {}) => {
-        const w = window.open(opts.url || "./", opts.label || "_blank");
+        const url = String(opts.url || "/");
+        const target = /^\/(?!\/)/.test(url) ? new URL(url.slice(1), siteRoot).href : url;
+        const w = window.open(target, opts.label || "_blank");
         return { ok: Boolean(w), label: opts.label || "popup", alreadyOpen: false };
       },
       list: async () => ["main"],
@@ -401,88 +470,52 @@
         const id = `ws_${nextWebStreamId++}`;
         const ctrl = new AbortController();
         activeWebStreams.set(id, ctrl);
-        const resp = await window.fetch(url, {
-          method: opts.method || "GET",
-          headers: opts.headers || undefined,
-          body: opts.body,
-          signal: ctrl.signal,
-        });
+        let resp;
+        try {
+          resp = await window.fetch(url, {
+            method: opts.method || "GET",
+            headers: opts.headers || undefined,
+            body: opts.body,
+            signal: ctrl.signal,
+          });
+        } catch (err) {
+          activeWebStreams.delete(id);
+          throw err;
+        }
         const headers = {};
         resp.headers.forEach((v, k) => { headers[k] = v; });
-        const reader = resp.body ? resp.body.getReader() : null;
-        const decoder = new TextDecoder();
-        const queue = [];
-        let waiting = null;
-        let finished = false;
-        let streamErr = null;
-        let resolveDone, rejectDone;
-        const done = new Promise((res, rej) => { resolveDone = res; rejectDone = rej; });
-        done.catch(() => {});
+        const stream = createTextStream(opts);
 
         (async () => {
+          const reader = resp.body ? resp.body.getReader() : null;
+          const decoder = new TextDecoder();
           let totalBytes = 0;
           try {
-            if (reader) {
-              while (true) {
-                const { value, done: d } = await reader.read();
-                if (d) break;
-                totalBytes += value.byteLength;
-                const text = decoder.decode(value, { stream: true });
-                if (text) {
-                  if (typeof opts.onChunk === "function") opts.onChunk(text);
-                  if (waiting) {
-                    const w = waiting; waiting = null;
-                    w.resolve({ value: text, done: false });
-                  } else {
-                    queue.push(text);
-                  }
-                }
-              }
-              const tail = decoder.decode();
-              if (tail) {
-                if (typeof opts.onChunk === "function") opts.onChunk(tail);
-                if (waiting) {
-                  const w = waiting; waiting = null;
-                  w.resolve({ value: tail, done: false });
-                } else {
-                  queue.push(tail);
-                }
-              }
+            while (reader) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              totalBytes += value.byteLength;
+              const text = decoder.decode(value, { stream: true });
+              if (text) stream.push(text);
             }
-            finished = true;
-            activeWebStreams.delete(id);
-            if (typeof opts.onEnd === "function") opts.onEnd({ totalBytes });
-            if (waiting) { const w = waiting; waiting = null; w.resolve({ value: undefined, done: true }); }
-            resolveDone({ totalBytes });
+            const tail = decoder.decode();
+            if (tail) stream.push(tail);
+            stream.end(totalBytes);
           } catch (err) {
-            streamErr = err;
-            finished = true;
+            stream.fail(err);
+          } finally {
             activeWebStreams.delete(id);
-            if (typeof opts.onError === "function") opts.onError(err);
-            if (waiting) { const w = waiting; waiting = null; w.reject(err); }
-            rejectDone(err);
           }
         })();
 
-        return {
+        return Object.assign(stream.handle, {
           id,
           status: resp.status,
           ok: resp.ok,
           url: resp.url,
           headers,
-          done,
           abort: async () => { ctrl.abort(); activeWebStreams.delete(id); return { ok: true, aborted: true }; },
-          [Symbol.asyncIterator]() {
-            return {
-              next() {
-                if (queue.length > 0) return Promise.resolve({ value: queue.shift(), done: false });
-                if (streamErr) return Promise.reject(streamErr);
-                if (finished) return Promise.resolve({ value: undefined, done: true });
-                return new Promise((resolve, reject) => { waiting = { resolve, reject }; });
-              },
-            };
-          },
-        };
+        });
       },
     }),
     db: Object.freeze({

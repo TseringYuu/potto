@@ -275,6 +275,15 @@ pub fn analyze_and_prune_barrel(source: &str, wanted: &BTreeSet<String>) -> Barr
 /// Skips `data:`, `blob:`, `#`, and redundant legacy `.woff`/`.ttf`/`.eot` font fallbacks
 /// when a `.woff2` source already exists in the same CSS rule block.
 pub fn extract_css_asset_spans(css: &str) -> Vec<(usize, usize, String)> {
+    let mut spans = css_url_spans(css);
+    spans.retain(|(start, _, url)| {
+        is_mirrorable_css_url(url) && !is_redundant_legacy_font(css, *start, url)
+    });
+    spans
+}
+
+/// Finds all CSS `url(...)` and `@import "..."` spans `(start, end, raw_url)` outside of comments.
+pub fn css_url_spans(css: &str) -> Vec<(usize, usize, String)> {
     let mut out = Vec::new();
     let bytes = css.as_bytes();
     let len = bytes.len();
@@ -302,10 +311,7 @@ pub fn extract_css_asset_spans(css: &str) -> Vec<(usize, usize, String)> {
                 if let Some(rel_end) = bytes[start..].iter().position(|&b| b == q) {
                     let end = start + rel_end;
                     if let Some(slice) = css.get(start..end) {
-                        let raw = slice.trim();
-                        if is_mirrorable_css_url(raw) {
-                            out.push((start, end, raw.to_string()));
-                        }
+                        out.push((start, end, slice.trim().to_string()));
                     }
                     i = end + 1;
                     continue;
@@ -338,10 +344,7 @@ pub fn extract_css_asset_spans(css: &str) -> Vec<(usize, usize, String)> {
             };
 
             if let Some(slice) = css.get(start..end) {
-                let raw = slice.trim();
-                if is_mirrorable_css_url(raw) && !is_redundant_legacy_font(css, i, raw) {
-                    out.push((start, end, raw.to_string()));
-                }
+                out.push((start, end, slice.trim().to_string()));
             }
             i = next_i;
             continue;

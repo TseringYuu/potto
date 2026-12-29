@@ -112,14 +112,15 @@
         };
       }
 
-      // Neutralize CSS motion AND synthesize animationend/transitionend via the 60fps Rust rAF
+      // Finish CSS motion at once AND synthesize animationend/transitionend via the 60fps Rust rAF
       // clock in headless mode ONLY so state machines waiting for motion events settle immediately.
+      // The animations themselves have to stay: many elements are only visible where one ends.
       const disableHeadlessCssMotion = () => {
         if (document.getElementById("__potto_headless_motion__")) return;
         const st = document.createElement("style");
         st.id = "__potto_headless_motion__";
         st.textContent =
-          "*,*::before,*::after{transition-duration:0s !important;transition-delay:0s !important;animation-duration:0s !important;animation-delay:0s !important;animation-name:none !important;}";
+          "*,*::before,*::after{transition-duration:0s !important;transition-delay:0s !important;animation-duration:0s !important;animation-delay:0s !important;}";
         (document.head || document.documentElement)?.appendChild(st);
       };
       if (document.head || document.documentElement) {
@@ -136,15 +137,16 @@
       ]);
       const motionTypes = new WeakMap();
       const motionPending = new WeakSet();
+      const motionSettled = new WeakSet();
       const scheduleMotionEnd = (el) => {
         if (!el || motionPending.has(el)) return;
         motionPending.add(el);
         window.requestAnimationFrame(() => {
           window.requestAnimationFrame(() => {
-            motionPending.delete(el);
-            if (!el.isConnected) return;
+            if (!motionPending.delete(el) || !el.isConnected) return;
             const types = motionTypes.get(el);
             if (!types || types.size === 0) return;
+            motionSettled.add(el);
             for (const t of Array.from(types)) {
               try {
                 el.dispatchEvent(new Event(t, { bubbles: true, cancelable: false }));
@@ -162,6 +164,14 @@
       });
       const origAdd = EventTarget.prototype.addEventListener;
       const origRem = EventTarget.prototype.removeEventListener;
+      // Whenever the page does get to render, the browser reports the same ends itself. Whichever
+      // comes first counts.
+      for (const type of MOTION_EVENTS) {
+        origAdd.call(window, type, (ev) => {
+          if (!ev.isTrusted || motionPending.delete(ev.target)) return;
+          if (motionSettled.delete(ev.target)) ev.stopImmediatePropagation();
+        }, true);
+      }
       EventTarget.prototype.addEventListener = function (type, listener, opts) {
         origAdd.call(this, type, listener, opts);
         if (this instanceof Element && MOTION_EVENTS.has(type)) {
@@ -188,8 +198,22 @@
     } catch (_) {}
   }
 
+  // The host only listens to the page of a window. Frames of the same app share its API.
+  const isFrame = window.parent !== window;
+  if (isFrame) {
+    try {
+      if (window.parent.potto) {
+        Object.defineProperty(window, "potto", { value: window.parent.potto });
+        return;
+      }
+    } catch (_) {}
+  }
+
   const MAX_ERRORS = 50;
   const errors = [];
+  // Unique to this page: answers meant for the page before it, or for another window, can still
+  // arrive here.
+  const pageId = Array.from(crypto.getRandomValues(new Uint32Array(2)), (n) => n.toString(36)).join("");
   const pendingRpc = new Map();
   const dropListeners = new Set();
   const dragEventListeners = new Set();
@@ -293,6 +317,28 @@
     });
   });
 
+  // The page's own Content-Security-Policy applies on top of potto's. Report what only that one
+  // blocks: it often is a leftover from another platform, and nothing else would show it.
+  const pottoPolicy = document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.content;
+  const blockedByPotto = new Set();
+  document.addEventListener("securitypolicyviolation", (ev) => {
+    const blocked = `${ev.effectiveDirective} ${ev.blockedURI}`;
+    if (!pottoPolicy) {
+      // A page served by a sidecar, whose policy is its own business.
+    } else if (ev.originalPolicy === pottoPolicy) {
+      blockedByPotto.add(blocked);
+    } else if (!blockedByPotto.has(blocked)) {
+      recordError({
+        stage: "resource",
+        kind: "ContentSecurityPolicy",
+        message: `The Content-Security-Policy in this page's HTML blocked ${ev.blockedURI || "inline code"} (${ev.effectiveDirective})`,
+        file: ev.sourceFile || "",
+        line: ev.lineNumber || 0,
+        col: ev.columnNumber || 0,
+      });
+    }
+  });
+
   const origConsoleError = console.error.bind(console);
   console.error = (...args) => {
     recordError({
@@ -312,8 +358,13 @@
   };
 
   function rpc(method, params = {}) {
+    if (isFrame) {
+      const err = new Error(`potto:sys ${method} is not available in a frame from another origin`);
+      err.code = "UNSUPPORTED_IN_FRAME";
+      return Promise.reject(err);
+    }
     return new Promise((resolve, reject) => {
-      const id = `r_${nextRpcId++}`;
+      const id = `r_${pageId}_${nextRpcId++}`;
       totalRpcCount++;
       lastRpcActivityAt = performance.now();
       pendingRpc.set(id, { resolve, reject });
@@ -333,6 +384,71 @@
       if (payload?.code) err.code = payload.code;
       entry.reject(err);
     }
+  }
+
+  // A response body as it arrives, to iterate over or to follow with callbacks. Callbacks added to
+  // the handle first get what they have missed. (Same in web_bridge.js.)
+  function createTextStream({ onChunk, onEnd, onDone, onError }) {
+    const unread = [];
+    const listeners = { chunk: [], end: [], error: [] };
+    let waiting = null;
+    let outcome = null;
+    let settleDone;
+    const done = new Promise((resolve, reject) => { settleDone = { end: resolve, error: reject }; });
+    done.catch(() => {});
+
+    const call = (cb, value) => {
+      try { cb(value); } catch (e) { console.error(e); }
+    };
+    const listen = (kind, cb) => {
+      if (typeof cb === "function") {
+        listeners[kind].push(cb);
+        if (kind === "chunk") unread.slice().forEach((chunk) => call(cb, chunk));
+        else if (outcome?.kind === kind) call(cb, outcome.value);
+      }
+      return handle;
+    };
+    const settle = (kind, value) => {
+      if (outcome) return;
+      outcome = { kind, value };
+      listeners[kind].forEach((cb) => call(cb, value));
+      if (waiting) {
+        if (kind === "end") waiting.resolve({ value: undefined, done: true });
+        else waiting.reject(value);
+        waiting = null;
+      }
+      settleDone[kind](value);
+    };
+    const handle = {
+      done,
+      onChunk: (cb) => listen("chunk", cb),
+      onEnd: (cb) => listen("end", cb),
+      onDone: (cb) => listen("end", cb),
+      onError: (cb) => listen("error", cb),
+      [Symbol.asyncIterator]: () => ({
+        next: () => {
+          if (unread.length > 0) return Promise.resolve({ value: unread.shift(), done: false });
+          if (outcome?.kind === "error") return Promise.reject(outcome.value);
+          if (outcome) return Promise.resolve({ value: undefined, done: true });
+          return new Promise((resolve, reject) => { waiting = { resolve, reject }; });
+        },
+      }),
+    };
+    handle.onChunk(onChunk).onEnd(onEnd).onDone(onDone).onError(onError);
+    return {
+      handle,
+      push: (chunk) => {
+        listeners.chunk.forEach((cb) => call(cb, chunk));
+        if (waiting) {
+          waiting.resolve({ value: chunk, done: false });
+          waiting = null;
+        } else {
+          unread.push(chunk);
+        }
+      },
+      end: (totalBytes) => settle("end", { totalBytes }),
+      fail: (err) => settle("error", err),
+    };
   }
 
   // Native overlay titlebar drag-region support (macOS & Windows):
@@ -375,7 +491,7 @@
     bootNotified = true;
     // Use setTimeout instead of requestAnimationFrame because occluded/alpha=0 WKWebView pauses rAF.
     setTimeout(() => {
-      post({ type: "boot_ready", errorCount: errors.length });
+      post({ type: "boot_ready", errors: errors.map((e) => e.message) });
     }, 32);
   }
 
@@ -566,63 +682,10 @@
       fetch: (url, opts = {}) => rpc("net.fetch", { url, ...opts }),
       abortStream: (id) => rpc("net.abortStream", { id }),
       fetchStream: async (url, opts = {}) => {
-        const id = `ns_${nextNetStreamId++}`;
-        const { onChunk, onEnd, onError, ...reqOpts } = opts || {};
-        const queue = [];
-        let waiting = null;
-        let finished = false;
-        let streamErr = null;
-        let resolveDone, rejectDone;
-        const done = new Promise((res, rej) => { resolveDone = res; rejectDone = rej; });
-        done.catch(() => {});
-
-        const entry = {
-          onChunk: typeof onChunk === "function" ? onChunk : null,
-          onEnd: typeof onEnd === "function" ? onEnd : null,
-          onError: typeof onError === "function" ? onError : null,
-          push: (chunk) => {
-            if (entry.onChunk) {
-              try { entry.onChunk(chunk); } catch (e) { console.error(e); }
-            }
-            if (waiting) {
-              const w = waiting;
-              waiting = null;
-              w.resolve({ value: chunk, done: false });
-            } else {
-              queue.push(chunk);
-            }
-          },
-          finish: (totalBytes) => {
-            finished = true;
-            activeNetStreams.delete(id);
-            if (entry.onEnd) {
-              try { entry.onEnd({ totalBytes }); } catch (e) { console.error(e); }
-            }
-            if (waiting) {
-              const w = waiting;
-              waiting = null;
-              w.resolve({ value: undefined, done: true });
-            }
-            resolveDone({ totalBytes });
-          },
-          fail: (code, message) => {
-            const err = new Error(message || "HTTP stream error");
-            if (code) err.code = code;
-            streamErr = err;
-            finished = true;
-            activeNetStreams.delete(id);
-            if (entry.onError) {
-              try { entry.onError(err); } catch (e) { console.error(e); }
-            }
-            if (waiting) {
-              const w = waiting;
-              waiting = null;
-              w.reject(err);
-            }
-            rejectDone(err);
-          },
-        };
-        activeNetStreams.set(id, entry);
+        const id = `ns_${pageId}_${nextNetStreamId++}`;
+        const { onChunk, onEnd, onDone, onError, ...reqOpts } = opts || {};
+        const stream = createTextStream({ onChunk, onEnd, onDone, onError });
+        activeNetStreams.set(id, stream);
         let head;
         try {
           head = await rpc("net.fetchStream", { id, url, ...reqOpts });
@@ -630,27 +693,14 @@
           activeNetStreams.delete(id);
           throw err;
         }
-        return {
-          id: head.id || id,
+        return Object.assign(stream.handle, {
+          id,
           status: head.status,
           ok: head.ok,
           url: head.url,
           headers: head.headers || {},
-          done,
-          abort: () => rpc("net.abortStream", { id: head.id || id }),
-          [Symbol.asyncIterator]() {
-            return {
-              next() {
-                if (queue.length > 0) {
-                  return Promise.resolve({ value: queue.shift(), done: false });
-                }
-                if (streamErr) return Promise.reject(streamErr);
-                if (finished) return Promise.resolve({ value: undefined, done: true });
-                return new Promise((resolve, reject) => { waiting = { resolve, reject }; });
-              },
-            };
-          },
-        };
+          abort: () => rpc("net.abortStream", { id }),
+        });
       },
     }),
   });
@@ -740,14 +790,19 @@
     },
     dispatchNetStream: (evt) => {
       if (!evt || !evt.id) return;
-      const entry = activeNetStreams.get(evt.id);
-      if (!entry) return;
+      const stream = activeNetStreams.get(evt.id);
+      if (!stream) return;
       if (evt.type === "chunk") {
-        entry.push(String(evt.data ?? ""));
-      } else if (evt.type === "end") {
-        entry.finish(Number(evt.totalBytes || 0));
-      } else if (evt.type === "error") {
-        entry.fail(evt.code, evt.message);
+        stream.push(String(evt.data ?? ""));
+        return;
+      }
+      activeNetStreams.delete(evt.id);
+      if (evt.type === "end") {
+        stream.end(Number(evt.totalBytes || 0));
+      } else {
+        const err = new Error(evt.message || "HTTP stream error");
+        if (evt.code) err.code = evt.code;
+        stream.fail(err);
       }
     },
     dispatchWindowMessage: (msg) => {

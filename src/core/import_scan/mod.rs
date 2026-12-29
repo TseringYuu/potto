@@ -1,4 +1,4 @@
-mod barrel;
+pub mod barrel;
 mod cjs_bridge;
 
 pub use barrel::{analyze_and_prune_barrel, extract_css_asset_spans, BarrelAction};

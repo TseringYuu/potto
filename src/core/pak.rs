@@ -4,6 +4,7 @@ use crate::core::deps::{self, PKG_SUBDIR};
 use crate::core::manifest::AppManifest;
 #[cfg(feature = "dev-cli")]
 use crate::core::pack_graph;
+use crate::core::pe;
 #[cfg(feature = "dev-cli")]
 use crate::core::transpiler::{self, TranspileConfig};
 #[cfg(feature = "dev-cli")]
@@ -163,30 +164,53 @@ pub fn build_trailer(offset: u64, pak_bytes: &[u8]) -> [u8; TRAILER_LEN] {
 
 #[cfg(feature = "dev-cli")]
 pub fn append_pak_trailer(stub_bytes: &[u8], pak_bytes: &[u8]) -> Vec<u8> {
-    let offset = stub_bytes.len() as u64;
-    let trailer = build_trailer(offset, pak_bytes);
-    let mut out = Vec::with_capacity(stub_bytes.len() + pak_bytes.len() + TRAILER_LEN);
-    out.extend_from_slice(stub_bytes);
+    let mut out = stub_bytes.to_vec();
+    // A signature starts at a multiple of 8. If the file ends at one, signing adds nothing between
+    // the trailer and the signature.
+    let end = stub_bytes.len() + pak_bytes.len() + TRAILER_LEN;
+    out.resize(stub_bytes.len() + end.next_multiple_of(8) - end, 0);
+    let trailer = build_trailer(out.len() as u64, pak_bytes);
     out.extend_from_slice(pak_bytes);
     out.extend_from_slice(&trailer);
     out
 }
 
+/// Reads the trailer from the end of the file, or from in front of the signature if the file was
+/// signed after packing. Returns it with the position of its end.
+fn find_trailer(file: &mut fs::File) -> Result<Option<([u8; TRAILER_LEN], u64)>> {
+    let file_len = file.metadata()?.len();
+    let mut header = Vec::new();
+    file.take(4096).read_to_end(&mut header)?;
+    let signature = pe::signature_start(&header).filter(|start| *start <= file_len);
+    // Files packed by potto 0.9.0 and older may have been padded for signing.
+    let before_signature = signature
+        .into_iter()
+        .flat_map(|start| (0..8).map(move |padding| start.saturating_sub(padding)));
+    for end in std::iter::once(file_len).chain(before_signature) {
+        let Some(start) = end.checked_sub(TRAILER_LEN as u64) else {
+            continue;
+        };
+        let mut trailer = [0u8; TRAILER_LEN];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut trailer)?;
+        if trailer.starts_with(TRAILER_MAGIC) {
+            return Ok(Some((trailer, end)));
+        }
+    }
+    Ok(None)
+}
+
 pub fn read_pak_trailer_from_file(exe_path: &Path) -> Result<Option<PakArchive>> {
     let mut f = fs::File::open(exe_path)?;
-    let total_len = f.metadata()?.len();
-    if total_len < TRAILER_LEN as u64 {
+    let Some((trailer, trailer_end)) = find_trailer(&mut f)? else {
         return Ok(None);
-    }
-    f.seek(SeekFrom::End(-(TRAILER_LEN as i64)))?;
-    let mut trailer = [0u8; TRAILER_LEN];
-    f.read_exact(&mut trailer)?;
-    if &trailer[0..8] != TRAILER_MAGIC {
-        return Ok(None);
-    }
+    };
     let offset = u64::from_le_bytes(trailer[8..16].try_into().unwrap());
     let len = u64::from_le_bytes(trailer[16..24].try_into().unwrap());
-    if offset + len + TRAILER_LEN as u64 != total_len {
+    let end = offset
+        .checked_add(len)
+        .and_then(|end| end.checked_add(TRAILER_LEN as u64));
+    if end != Some(trailer_end) {
         return Err(anyhow!("corrupt POTTOPAK trailer geometry"));
     }
     f.seek(SeekFrom::Start(offset))?;
@@ -240,5 +264,48 @@ mod tests {
         assert_eq!(loaded.get_text("index.html").unwrap(), "<h1>packed</h1>");
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn finds_the_app_in_a_signed_executable() {
+        let dir = std::env::temp_dir().join(format!("potto-pak-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("app.toml"), "id = \"dev.potto.t\"\nname = \"T\"\n").unwrap();
+        fs::write(dir.join("index.html"), "<h1>packed</h1>").unwrap();
+        let (pak, _, _) = pack_directory(&dir).unwrap();
+        let exe_path = dir.join("test.exe");
+        let read = |exe: &[u8]| {
+            fs::write(&exe_path, exe).unwrap();
+            read_pak_trailer_from_file(&exe_path)
+        };
+
+        for magic in [0x10b, 0x20b] {
+            let stub = pe::sample(magic);
+            assert!(read(&stub).unwrap().is_none());
+            let mut signed_stub = stub.clone();
+            pe::sign(&mut signed_stub);
+            assert!(read(&signed_stub).unwrap().is_none());
+
+            let mut exe = append_pak_trailer(&stub, &pak);
+            assert_eq!(exe.len() % 8, 0);
+            pe::sign(&mut exe);
+            assert_eq!(read(&exe).unwrap().unwrap().file_count(), 2);
+
+            // As older versions did it: without regard for alignment.
+            for padding in 0..8 {
+                let mut exe = [&stub[..], &vec![0; padding]].concat();
+                let trailer = build_trailer(exe.len() as u64, &pak);
+                exe.extend_from_slice(&pak);
+                exe.extend_from_slice(&trailer);
+                pe::sign(&mut exe);
+                assert_eq!(read(&exe).unwrap().unwrap().file_count(), 2, "{padding}");
+            }
+        }
+
+        let mut damaged = append_pak_trailer(&pe::sample(0x20b), &pak);
+        let len_field = damaged.len() - TRAILER_LEN + 16;
+        damaged[len_field..len_field + 8].fill(0xff);
+        assert!(read(&damaged).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

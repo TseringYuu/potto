@@ -1,4 +1,5 @@
 pub mod macos;
+mod sidecar_dir;
 pub mod web;
 pub mod windows;
 
@@ -98,16 +99,17 @@ pub fn resolve_runtime_bin(
 }
 
 pub fn dir_size_bytes(path: &Path) -> u64 {
-    if path.is_file() {
-        return path.metadata().map(|m| m.len()).unwrap_or(0);
+    // Does not follow links, which would count files twice or lead in circles.
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| dir_size_bytes(&entry.path()))
+            .sum(),
+        Ok(meta) => meta.len(),
+        Err(_) => 0,
     }
-    let mut total = 0u64;
-    if let Ok(rd) = std::fs::read_dir(path) {
-        for entry in rd.flatten() {
-            total += dir_size_bytes(&entry.path());
-        }
-    }
-    total
 }
 
 #[cfg(test)]

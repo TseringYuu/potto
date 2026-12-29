@@ -7,15 +7,18 @@
 //! and CSS `@import` / `url(...)` edges so unreferenced repo files (`docs/`, `README.md`,
 //! `scripts/`, unused modules) are never bundled into `.app`/`.exe`/Web artifacts.
 
+use crate::core::html_scan;
 use crate::core::manifest::AppManifest;
 use anyhow::Result;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Expression, ImportExpression, JSXAttributeValue, Statement, StringLiteral, TemplateLiteral,
+    Argument, Expression, ImportExpression, JSXAttributeValue, NewExpression, Statement,
+    StringLiteral, TemplateLiteral,
 };
 use oxc_ast_visit::Visit;
 use oxc_parser::Parser;
 use oxc_span::SourceType;
+use percent_encoding::percent_decode_str;
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path};
@@ -444,6 +447,20 @@ impl<'a, 'b> Visit<'b> for AssetStringVisitor<'a> {
         oxc_ast_visit::walk::walk_import_expression(self, expr);
     }
 
+    /// `new Worker(new URL("./worker", import.meta.url))`: the host finds scripts without their
+    /// extension, so unlike other strings these need none to count.
+    fn visit_new_expression(&mut self, expr: &NewExpression<'b>) {
+        let is_url = matches!(&expr.callee, Expression::Identifier(class)
+            if matches!(class.name.as_str(), "URL" | "Worker" | "SharedWorker"));
+        if let (true, Some(Argument::StringLiteral(url))) = (is_url, expr.arguments.first()) {
+            let url = url.value.as_str();
+            if ["/", "./", "../"].iter().any(|p| url.starts_with(p)) {
+                self.refs.push(url.to_string());
+            }
+        }
+        oxc_ast_visit::walk::walk_new_expression(self, expr);
+    }
+
     fn visit_template_literal(&mut self, tpl: &TemplateLiteral<'b>) {
         if !tpl.expressions.is_empty() {
             if let Some(first) = tpl.quasis.first() {
@@ -583,6 +600,22 @@ fn extract_html_refs(html: &str) -> Vec<String> {
             pos = start;
         }
     }
+    // What the search above cannot see: values without quotes and those that name several files.
+    for tag in html_scan::scan(html) {
+        for attribute in &tag.attributes {
+            let value = &html[attribute.value.clone()];
+            match attribute.name.as_str() {
+                "src" | "href" | "poster" => out.push(value.trim().to_string()),
+                "data" if tag.name == "object" => out.push(value.trim().to_string()),
+                "srcset" | "imagesrcset" => {
+                    let urls = html_scan::srcset_urls(value);
+                    out.extend(urls.into_iter().map(|url| value[url].to_string()));
+                }
+                "style" => out.extend(extract_css_refs(&value.replace("&quot;", "\""))),
+                _ => {}
+            }
+        }
+    }
     out
 }
 
@@ -705,7 +738,9 @@ fn resolve_asset_candidate(
         return None;
     }
 
-    let clean = strip_query_hash(trimmed);
+    // `a%20b.png` is the URL of a file named `a b.png`.
+    let decoded = percent_decode_str(strip_query_hash(trimmed)).decode_utf8_lossy();
+    let clean = decoded.as_ref();
     let candidate_rel = if let Some(from_root) = clean.strip_prefix('/') {
         clean_components_allow_root(Path::new(from_root))?
     } else if clean == "." || clean == ".." || clean.starts_with("./") || clean.starts_with("../") {
@@ -772,27 +807,22 @@ fn resolve_asset_candidate(
         }
     }
 
-    // Extensionless & directory index script resolution (matching `transpiler.rs`)
+    // Extensionless & directory index script resolution, in the order of `transpiler.rs`
     if allow_script_ext_probe {
+        const EXTENSIONS: [&str; 6] = ["tsx", "ts", "jsx", "js", "mts", "mjs"];
         if !candidate_rel.is_empty() {
-            for ext in ["ts", "tsx", "js", "jsx", "mjs", "mts"] {
+            for ext in EXTENSIONS {
                 let with_ext = format!("{candidate_rel}.{ext}");
                 if !is_excluded_rel(&with_ext) && app_dir.join(&with_ext).is_file() {
                     return Some(with_ext);
                 }
             }
         }
-        for idx in [
-            "index.ts",
-            "index.tsx",
-            "index.js",
-            "index.jsx",
-            "index.mjs",
-        ] {
+        for ext in EXTENSIONS {
             let with_idx = if candidate_rel.is_empty() {
-                idx.to_string()
+                format!("index.{ext}")
             } else {
-                format!("{candidate_rel}/{idx}")
+                format!("{candidate_rel}/index.{ext}")
             };
             if !is_excluded_rel(&with_idx) && app_dir.join(&with_idx).is_file() {
                 return Some(with_idx);
@@ -1026,6 +1056,53 @@ raw_dirs = ["resources"]
         assert!(report.warnings[0].contains("main.js"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn traces_everything_a_page_can_name_a_file_in() {
+        let dir = std::env::temp_dir().join(format!("potto-graph-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("img")).unwrap();
+        let images = [
+            "1x.png",
+            "2x.png",
+            "plain.png",
+            "style.png",
+            "a b.png",
+            "old.svg",
+            "dark.avif",
+        ];
+        for name in images {
+            fs::write(dir.join("img").join(name), "x").unwrap();
+        }
+        fs::write(dir.join("util.ts"), "export const kind = 'ts';").unwrap();
+        fs::write(
+            dir.join("util.tsx"),
+            "new Worker(new URL('./worker', import.meta.url));",
+        )
+        .unwrap();
+        fs::write(dir.join("worker.ts"), "postMessage(1);").unwrap();
+        fs::write(
+            dir.join("app.toml"),
+            "id = \"dev.test.graph\"\nname = \"Graph\"\nentry = \"index.html\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("index.html"),
+            r#"<!doctype html><body style="background: url(&quot;img/style.png&quot;)">
+<img srcset="img/1x.png 1x, /img/2x.png 2x" src=img/plain.png><img src="img/a%20b.png">
+<picture><source srcset="img/dark.avif"></picture><object data="img/old.svg"></object>
+<script type="module">import "./util";</script></body>"#,
+        )
+        .unwrap();
+
+        let manifest = AppManifest::load_from_dir(&dir).unwrap();
+        let files = collect_reachable_files(&dir, &manifest).unwrap();
+        for name in images {
+            assert!(files.contains(&format!("img/{name}")), "{name}: {files:?}");
+        }
+        assert!(files.contains(&"util.tsx".into()), "{files:?}");
+        assert!(files.contains(&"worker.ts".into()), "{files:?}");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

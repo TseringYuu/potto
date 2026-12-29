@@ -1,4 +1,5 @@
-//! End-to-end adversarial and zero-false-positive integration tests for `potto verify`.
+//! End-to-end adversarial and zero-false-positive integration tests for `potto verify` and for the
+//! session behind `potto eval`, `act`, `patch` and `rollback`.
 //!
 //! Each test builds an isolated temporary Potto app (zero network required) and drives the
 //! real compiled `potto` CLI binary against a live headless native WebView (WKWebView / WebView2).
@@ -8,9 +9,12 @@
 
 use serde_json::Value;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -110,6 +114,71 @@ impl Drop for TempApp {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+/// An app with a session of its own, which ends with the test.
+struct Session(TempApp);
+
+impl Session {
+    fn open(app: TempApp) -> Self {
+        let session = Self(app);
+        let opened = session.run(&["eval", ".", "--headless", "--json"]);
+        assert_eq!(opened["ok"], true, "{opened}");
+        session
+    }
+
+    /// What a command prints, given `--json`.
+    fn run(&self, args: &[&str]) -> Value {
+        let out = self.0.run_potto(args);
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{args:?}: {}", String::from_utf8_lossy(&out.stderr)))
+    }
+
+    /// What `code` evaluates to in the page.
+    fn js(&self, code: &str) -> Value {
+        self.run(&["act", "--dir", ".", "eval-js", code, "--json"])["value"].take()
+    }
+
+    /// Waits until `condition` holds in the page.
+    fn wait_for(&self, condition: &str) {
+        let code = format!(
+            "for (let i = 0; i < 300 && !({condition}); i++) await new Promise((next) => setTimeout(next, 20)); return Boolean({condition});"
+        );
+        assert_eq!(self.js(&code), true, "{condition}");
+    }
+
+    fn read(&self, file: &str) -> String {
+        fs::read_to_string(self.0.path().join(file)).unwrap()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.0.run_potto(&["stop", ".", "--json"]);
+    }
+}
+
+/// Serves what `answer` gives for a path, or an error if that is nothing. Returns the origin.
+fn serve(answer: impl Fn(&str) -> Option<String> + Send + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+            let request = lines.next().unwrap_or_default();
+            lines.take_while(|line| !line.is_empty()).for_each(drop);
+            let (status, body) = match answer(request.split(' ').nth(1).unwrap_or_default()) {
+                Some(body) => ("200 OK", body),
+                None => ("404 Not Found", String::new()),
+            };
+            let length = body.len();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-type: text/html\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
+            );
+        }
+    });
+    origin
 }
 
 fn blocker_rules(verdict: &Value) -> Vec<String> {
@@ -894,10 +963,9 @@ fn e2e_19_regression_flag_and_pack_verified_stale_gate() {
         v_reg["regression"], true,
         "expected regression=true, verdict={v_reg}"
     );
-    assert!(
-        v_reg["rollback_hint"].is_string(),
-        "expected rollback_hint, verdict={v_reg}"
-    );
+    let verified = v1["snapshot_id"].as_str().unwrap();
+    let hint = v_reg["rollback_hint"].as_str().unwrap_or_default();
+    assert!(hint.contains(verified), "verdict={v_reg}");
 
     // 5. `pack --verified` rejects failed verdict
     let pack_fail = app.run_potto(&["pack", ".", "--target", "web", "--verified"]);
@@ -905,6 +973,17 @@ fn e2e_19_regression_flag_and_pack_verified_stale_gate() {
         !pack_fail.status.success(),
         "pack --verified must reject failed verdict"
     );
+
+    // 6. The hint leads back to the version that passed, and there is a way back from there
+    let page = || fs::read_to_string(app.path().join("index.html")).unwrap();
+    let rollback = |id: &str| -> Value {
+        let out = app.run_potto(&["rollback", ".", id, "--json"]);
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let back = rollback(verified);
+    assert!(page().contains("Healthy v1"), "{back}");
+    let forth = rollback(back["backup"].as_str().unwrap());
+    assert!(page().contains("$NaN"), "{forth}");
 }
 
 #[test]
@@ -2140,4 +2219,326 @@ ensures = [
     let (ok, verdict, _) = app.verify_json(&[]);
     assert!(ok, "auto_start readiness race test failed: {verdict}");
     assert_eq!(verdict["summary"]["contracts_passed"], 1);
+}
+
+// ---------------------------------------------------------------------------
+// G. The Session Behind `eval`, `act`, `patch` and `rollback`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn e2e_39_patch_leaves_nothing_behind_when_a_step_fails() {
+    let registry = serve(|_| None);
+    let app = TempApp::new("patch");
+    app.write_manifest(&format!("[build]\nregistry = \"{registry}\"\n"));
+    app.write(
+        "index.html",
+        &base_html(
+            r#"<main><h1>Patch</h1></main><script type="module" src="./main.ts"></script>"#,
+            "",
+        ),
+    );
+    let v1 = "document.title = \"v1\";\nexport const later = () => import(\"nowhere\");\n";
+    app.write("main.ts", v1);
+    let session = Session::open(app);
+    let patch = |file: &str, content: &str, mode: &str| {
+        let args = ["patch", ".", "--file", file, "--content", content, mode];
+        let out = session.0.run_potto(&[&args[..], &["--json"]].concat());
+        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(answer["ok"], out.status.success(), "{answer}");
+        answer
+    };
+
+    // A dependency that cannot be installed
+    let manifest = session.read("app.toml");
+    let with_dep = format!("{manifest}\n[deps]\nnowhere = \"1\"\n");
+    let failed = patch("app.toml", &with_dep, "--atomic");
+    assert_eq!(failed["stage"], "deps", "{failed}");
+    assert_eq!(failed["rolled_back"], true, "{failed}");
+    assert_eq!(session.read("app.toml"), manifest);
+    assert!(!session.0.path().join("potto.lock").exists());
+
+    // Code that fails when it runs
+    let failed = patch("main.ts", "missing.call();\n", "--atomic");
+    assert_eq!(failed["stage"], "runtime", "{failed}");
+    assert_eq!(failed["rolled_back"], true, "{failed}");
+    assert_eq!(session.read("main.ts"), v1);
+    assert_eq!(session.js("document.title"), "v1");
+
+    // The same, kept on request, and the way back
+    let failed = patch("main.ts", "missing.call();\n", "--no-atomic");
+    assert_eq!(failed["rolled_back"], false, "{failed}");
+    assert_eq!(session.read("main.ts"), "missing.call();\n");
+    let before = failed["snapshot_id"].as_str().unwrap();
+    session.run(&["rollback", ".", before, "--json"]);
+    assert_eq!(session.js("document.title"), "v1");
+
+    let applied = patch("main.ts", "document.title = \"v2\";\n", "--atomic");
+    assert_eq!(applied["ok"], true, "{applied}");
+    assert_eq!(session.js("document.title"), "v2");
+}
+
+#[test]
+fn e2e_40_the_system_answers_pages_of_the_app_only() {
+    // The page of someone else does without the bridge and sends the message itself.
+    let send = r#"
+const send = (path) => (window.ipc ?? window.webkit?.messageHandlers.ipc ?? window.chrome.webview).postMessage(
+  JSON.stringify({ type: "sys_rpc", id: "r_raw", method: "fs.writeText", params: { path, content: "x" } }));
+"#;
+    let foreign = serve(move |path| {
+        let page = "send('./data/foreign.txt'); parent.postMessage('sent', '*');";
+        (path == "/").then(|| format!("<!doctype html><script>{send}{page}</script>"))
+    });
+    let app = TempApp::new("own-pages");
+    // An app with an HTTP sidecar may show pages from this computer.
+    app.write_manifest(
+        r#"
+[permissions]
+fs_write = ["./data"]
+
+[sidecars.web]
+path = "web"
+protocol = "http"
+"#,
+    );
+    app.write("data/.gitkeep", "");
+    app.write(
+        "part.html",
+        r#"<!doctype html><script type="module">
+import { fs } from "potto:sys";
+await fs.writeText(`./data/${location.search.slice(1)}.txt`, "x");
+</script>"#,
+    );
+    app.write(
+        "index.html",
+        &base_html(
+            &format!(
+                r#"<main><h1>Pages</h1><a href="https://example.com/">Elsewhere</a></main>
+<iframe src="/part.html?frame"></iframe>
+<script type="module">
+  import {{ win }} from "potto:sys";
+  {send}
+  window.send = send;
+  window.showForeign = () => {{
+    addEventListener("message", (event) => {{ window.foreign = event.data; }});
+    const frame = document.createElement("iframe");
+    frame.src = "{foreign}/";
+    document.body.append(frame);
+  }};
+  await win.open({{ label: "kid", url: "/part.html?window" }});
+</script>"#
+            ),
+            "",
+        ),
+    );
+    let session = Session::open(app);
+    let written = |name: &str| {
+        let file = session.0.path().join("data").join(name);
+        (0..250).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            file.exists()
+        })
+    };
+    assert!(written("frame.txt"));
+    assert!(written("window.txt"));
+    session.js("showForeign()");
+    session.wait_for("window.foreign === 'sent'");
+    // Sent later, in the same way
+    session.js("send('./data/own.txt')");
+    assert!(written("own.txt"));
+    assert!(!session.0.path().join("data/foreign.txt").exists());
+
+    // A link that leads out of the app does not replace it
+    session.run(&["act", "--dir", ".", "click", "a", "--json"]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        session.js("document.querySelector('h1').textContent"),
+        "Pages"
+    );
+}
+
+#[test]
+fn e2e_41_a_stream_belongs_to_the_window_that_asked_for_it() {
+    let origin = serve(|path| Some(format!("for {path}")));
+    let app = TempApp::new("streams");
+    app.write_manifest("[permissions]\nnet = [\"127.0.0.1\"]\n");
+    let page = |name: &str, then: &str| {
+        let script = format!(
+            r#"<main><h1>Streams</h1></main><script type="module">
+import {{ net, win }} from "potto:sys";
+window.heard = [];
+win.onMessage((message) => heard.push(message.payload));
+window.read = async (name) => {{
+  let text = "";
+  for await (const chunk of await net.fetchStream(`{origin}/${{name}}`)) text += chunk;
+  return text;
+}};
+{then}
+</script>"#
+        );
+        base_html(&script, &format!("<title>{name}</title>"))
+    };
+    let kid = "await win.emit('main', 'read', await read('kid'));";
+    app.write("kid.html", &page("kid", kid));
+    app.write("index.html", &page("main", ""));
+    let session = Session::open(app);
+    session.js("(await import('potto:sys')).win.open({ label: 'kid', url: '/kid.html' })");
+    assert_eq!(session.js("read('main')"), "for /main");
+    session.wait_for("heard.length");
+    assert_eq!(session.js("heard"), serde_json::json!(["for /kid"]));
+}
+
+#[test]
+fn e2e_42_media_players_can_read_a_file_in_parts() {
+    let app = TempApp::new("ranges");
+    app.write_manifest("[permissions]\nfs_read = [\"./data\"]\n");
+    app.write("data/track.wav", "0123456789");
+    app.write(
+        "index.html",
+        &base_html(
+            r#"<main><h1>Media</h1></main><script type="module">
+import { fs } from "potto:sys";
+const url = await fs.url("./data/track.wav");
+window.part = async (Range) => {
+  const answer = await fetch(url, { headers: { Range } });
+  return [answer.status, answer.headers.get("content-range"), await answer.text()];
+};
+</script>"#,
+            "",
+        ),
+    );
+    let session = Session::open(app);
+    let part = |range: &str| session.js(&format!("part('bytes={range}')"));
+    let expect = |status: u16, range: &str, text: &str| serde_json::json!([status, range, text]);
+    assert_eq!(part("2-5"), expect(206, "bytes 2-5/10", "2345"));
+    assert_eq!(part("7-"), expect(206, "bytes 7-9/10", "789"));
+    assert_eq!(part("-2"), expect(206, "bytes 8-9/10", "89"));
+    assert_eq!(part("10-")[0], 416);
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_43_the_processes_of_a_page_end_with_it() {
+    let app = TempApp::new("reloads");
+    app.write_manifest("[permissions]\nexec = [\"sleep\"]\n");
+    // Only this test waits for that long
+    let seconds = 7_000_000 + std::process::id();
+    app.write(
+        "index.html",
+        &base_html(
+            &format!(
+                r#"<main><h1>Reloads</h1></main><script type="module">
+import {{ exec }} from "potto:sys";
+await exec.spawn("sleep", ["{seconds}"]);
+window.started = true;
+</script>"#
+            ),
+            "",
+        ),
+    );
+    let session = Session::open(app);
+    // More often than there may be processes at once
+    for _ in 0..17 {
+        let reloaded = session.run(&["eval", ".", "--headless", "--json"]);
+        assert_eq!(reloaded["runtime_error_count"], 0, "{reloaded}");
+        session.wait_for("window.started");
+    }
+    let running = Command::new("pgrep")
+        .args(["-f", &format!("sleep {seconds}")])
+        .output()
+        .unwrap();
+    let running = String::from_utf8(running.stdout).unwrap();
+    assert_eq!(running.lines().count(), 1, "{running}");
+}
+
+#[test]
+fn e2e_44_animations_come_to_their_end_in_a_hidden_window() {
+    let app = TempApp::new("animations");
+    app.write(
+        "index.html",
+        &base_html(
+            r#"<main><h1>Animated</h1></main>"#,
+            r#"<style>
+@keyframes in { from { opacity: 0 } to { opacity: 1 } }
+h1 { opacity: 0; animation: in .3s .1s forwards }
+</style>"#,
+        ),
+    );
+    let session = Session::open(app);
+    session.wait_for("getComputedStyle(document.querySelector('h1')).opacity === '1'");
+}
+
+#[test]
+fn e2e_45_a_page_that_hangs_can_be_fixed_in_the_same_session() {
+    let app = TempApp::new("hang");
+    let page = r#"<main><h1>Hang</h1></main><script type="module" src="./main.js"></script>"#;
+    app.write("index.html", &base_html(page, ""));
+    app.write("main.js", "document.title = \"v1\";\n");
+    let session = Session::open(app);
+    session.0.write("main.js", "for (;;) {}\n");
+    let hung = session.run(&["eval", ".", "--headless", "--json"]);
+    assert_eq!(hung["ok"], false, "{hung}");
+    let error = hung["error"].as_str().unwrap_or_default();
+    assert!(error.contains("did not finish starting"), "{hung}");
+
+    session.0.write("main.js", "document.title = \"v2\";\n");
+    let fixed = session.run(&["eval", ".", "--headless", "--json"]);
+    assert_eq!(fixed["ok"], true, "{fixed}");
+    assert_eq!(session.js("document.title"), "v2");
+}
+
+#[test]
+fn e2e_46_commands_at_the_same_time_share_one_session() {
+    let app = TempApp::new("together");
+    app.write(
+        "index.html",
+        &base_html("<main><h1>Together</h1></main>", ""),
+    );
+    let session = Session(app);
+    let answers: Vec<Value> = std::thread::scope(|scope| {
+        let eval = || session.run(&["eval", ".", "--headless", "--json"]);
+        let commands: Vec<_> = (0..5).map(|_| scope.spawn(eval)).collect();
+        commands.into_iter().map(|c| c.join().unwrap()).collect()
+    });
+    assert!(answers.iter().all(|a| a["ok"] == true), "{answers:?}");
+    // One session has loaded the app for each of them, and once when it started
+    let loaded = answers.iter().filter_map(|a| a["reload_epoch"].as_u64());
+    assert_eq!(loaded.max(), Some(6), "{answers:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_47_a_sidecar_that_was_stopped_stays_that_way() {
+    use std::os::unix::fs::PermissionsExt;
+    let app = TempApp::new("sidecar-stop");
+    app.write_manifest(
+        "[sidecars.flaky]\npath = \"flaky.sh\"\nprotocol = \"raw\"\nrestart = \"on-failure\"\n",
+    );
+    app.write(
+        "flaky.sh",
+        "#!/bin/sh\necho start >> \"$(dirname \"$0\")/starts.txt\"\nsleep 0.05\nexit 3\n",
+    );
+    let script = app.path().join("flaky.sh");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    app.write(
+        "index.html",
+        &base_html(
+            r#"<main><h1>Sidecar</h1></main><script type="module">
+import { sidecar } from "potto:sys";
+window.sidecar = sidecar;
+window.exits = [];
+sidecar.onExit((exit) => exits.push(exit.restarting));
+await sidecar.start("flaky");
+</script>"#,
+            "",
+        ),
+    );
+    let session = Session::open(app);
+    // The next start is almost half a second away
+    session.wait_for("exits.length >= 2");
+    let stopped = session.js("sidecar.stop('flaky')");
+    assert_eq!(stopped["stopped"], true, "{stopped}");
+    let starts = session.read("starts.txt").lines().count();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(session.read("starts.txt").lines().count(), starts);
+    assert_eq!(session.js("exits.at(-1)"), false);
 }

@@ -7,7 +7,9 @@
 
 use crate::host::{HostEvent, SharedAppState};
 use crate::sys::exec::{build_enriched_path, parse_args, resolve_bare_program};
-use crate::sys::{required_str, SysResult};
+use crate::sys::input_queue::InputQueue;
+use crate::sys::page::PageOwner;
+use crate::sys::{lock, required_str, SysResult};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -24,31 +26,78 @@ const MIN_ROWS: u16 = 4;
 const MAX_ROWS: u16 = 200;
 
 struct LivePty {
+    owner: PageOwner,
     program: String,
     pid: Option<u32>,
-    cols: u16,
-    rows: u16,
+    size: Mutex<(u16, u16)>,
+    input: InputQueue,
     inner: PlatformPty,
 }
 
-static PTYS: OnceLock<Arc<Mutex<HashMap<String, LivePty>>>> = OnceLock::new();
+impl LivePty {
+    fn kill(&self) {
+        self.input.abort();
+        self.inner.kill();
+    }
+}
+
+/// Held only to look up, add or drop a handle, never across a write or a kill: a terminal whose
+/// foreground program is not reading must not freeze the others or make shutdown wait.
+static PTYS: OnceLock<Mutex<HashMap<String, Arc<LivePty>>>> = OnceLock::new();
 static NEXT_PTY_ID: AtomicU64 = AtomicU64::new(1);
 
-fn pty_registry() -> &'static Arc<Mutex<HashMap<String, LivePty>>> {
-    PTYS.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+fn pty_registry() -> &'static Mutex<HashMap<String, Arc<LivePty>>> {
+    PTYS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn find_pty(id: &str) -> Result<Arc<LivePty>, (&'static str, String)> {
+    lock(pty_registry())
+        .get(id)
+        .cloned()
+        .ok_or(("NOT_FOUND", format!("pty '{id}' is not running")))
+}
+
+/// Terminals of a replaced page stay registered for the moment it takes them to hang up, but the
+/// new page may already open its own.
+fn check_pty_limit(reg: &HashMap<String, Arc<LivePty>>) -> Result<(), (&'static str, String)> {
+    if reg.values().filter(|p| p.owner.is_live()).count() >= MAX_ACTIVE_PTYS {
+        return Err((
+            "LIMIT_EXCEEDED",
+            format!("maximum concurrent PTY sessions ({MAX_ACTIVE_PTYS}) reached"),
+        ));
+    }
+    Ok(())
+}
+
+fn register_pty(id: &str, pty: &Arc<LivePty>) -> Result<(), (&'static str, String)> {
+    let mut reg = lock(pty_registry());
+    if !pty.owner.is_live() {
+        return Err((
+            "CANCELLED",
+            "the page that opened this terminal is gone".into(),
+        ));
+    }
+    check_pty_limit(&reg)?;
+    reg.insert(id.to_string(), pty.clone());
+    Ok(())
 }
 
 pub async fn handle(
     state: &Arc<RwLock<SharedAppState>>,
     proxy: &EventLoopProxy<HostEvent>,
+    owner: &PageOwner,
     method: &str,
     params: &Value,
 ) -> SysResult {
+    if method == "pty.write" {
+        return handle_write(params).await;
+    }
     let st = state.clone();
     let px = proxy.clone();
+    let own = owner.clone();
     let m = method.to_string();
     let p = params.clone();
-    tokio::task::spawn_blocking(move || handle_blocking(&st, &px, &m, &p))
+    tokio::task::spawn_blocking(move || handle_blocking(&st, &px, &own, &m, &p))
         .await
         .map_err(|e| ("INTERNAL", format!("pty task failed: {e}")))?
 }
@@ -56,12 +105,12 @@ pub async fn handle(
 fn handle_blocking(
     state: &Arc<RwLock<SharedAppState>>,
     proxy: &EventLoopProxy<HostEvent>,
+    owner: &PageOwner,
     method: &str,
     params: &Value,
 ) -> SysResult {
     match method {
-        "pty.spawn" => handle_spawn(state, proxy, params),
-        "pty.write" => handle_write(params),
+        "pty.spawn" => handle_spawn(state, proxy, owner, params),
         "pty.resize" => handle_resize(params),
         "pty.kill" => handle_kill(params),
         "pty.list" => handle_list(),
@@ -130,6 +179,7 @@ fn collect_safe_env(params: &Value) -> Vec<(String, String)> {
 fn handle_spawn(
     state: &Arc<RwLock<SharedAppState>>,
     proxy: &EventLoopProxy<HostEvent>,
+    owner: &PageOwner,
     params: &Value,
 ) -> SysResult {
     let (program, cwd) = resolve_pty_request(state, params)?;
@@ -145,48 +195,29 @@ fn handle_spawn(
         .map(|n| n.clamp(MIN_ROWS as u64, MAX_ROWS as u64) as u16)
         .unwrap_or(DEFAULT_ROWS);
     let extra_env = collect_safe_env(params);
-
-    {
-        let reg = pty_registry()
-            .lock()
-            .map_err(|_| ("INTERNAL", "pty registry poisoned".into()))?;
-        if reg.len() >= MAX_ACTIVE_PTYS {
-            return Err((
-                "LIMIT_EXCEEDED",
-                format!("maximum concurrent PTY sessions ({MAX_ACTIVE_PTYS}) reached"),
-            ));
-        }
-    }
+    check_pty_limit(&lock(pty_registry()))?;
 
     let bin = resolve_bare_program(&program).unwrap_or_else(|| PathBuf::from(&program));
     let id = format!("pty_{}", NEXT_PTY_ID.fetch_add(1, Ordering::Relaxed));
 
-    let (platform_pty, pid) = spawn_platform_pty(
-        &id,
-        &bin,
-        &args,
-        &cwd,
-        cols,
-        rows,
-        &extra_env,
-        proxy.clone(),
-    )?;
-
-    {
-        let mut reg = pty_registry()
-            .lock()
-            .map_err(|_| ("INTERNAL", "pty registry poisoned".into()))?;
-        reg.insert(
-            id.clone(),
-            LivePty {
-                program: program.clone(),
-                pid,
-                cols,
-                rows,
-                inner: platform_pty,
-            },
-        );
+    let spawned = spawn_platform_pty(&bin, &args, &cwd, cols, rows, &extra_env)?;
+    let pid = spawned.pid;
+    let pty = Arc::new(LivePty {
+        owner: owner.clone(),
+        program: program.clone(),
+        pid,
+        size: Mutex::new((cols, rows)),
+        input: InputQueue::feed_blocking(spawned.input),
+        inner: spawned.pty,
+    });
+    let registered = register_pty(&id, &pty);
+    // Also for a terminal that was refused: Windows may only close it once its output is read, and
+    // the reader reaps the child.
+    start_reader(spawned.output, &id, proxy);
+    if registered.is_err() {
+        pty.kill();
     }
+    registered?;
 
     Ok(json!({
         "id": id,
@@ -199,17 +230,18 @@ fn handle_spawn(
     }))
 }
 
-fn handle_write(params: &Value) -> SysResult {
+async fn handle_write(params: &Value) -> SysResult {
     let id = required_str(params, "id")?;
     let data = required_str(params, "data")?;
-    let mut reg = pty_registry()
-        .lock()
-        .map_err(|_| ("INTERNAL", "pty registry poisoned".into()))?;
-    let entry = reg
-        .get_mut(id)
-        .ok_or(("NOT_FOUND", format!("pty '{id}' is not running")))?;
-    let bytes = entry.inner.write_bytes(data.as_bytes())?;
-    Ok(json!({ "ok": true, "bytes": bytes }))
+    let written = find_pty(id)?
+        .input
+        .push(data.as_bytes().to_vec())
+        .map_err(|e| ("IO_ERROR", format!("cannot write to pty '{id}': {e}")))?;
+    written
+        .finish()
+        .await
+        .map_err(|e| ("IO_ERROR", format!("pty write to '{id}' failed: {e}")))?;
+    Ok(json!({ "ok": true, "bytes": data.len() }))
 }
 
 fn handle_resize(params: &Value) -> SysResult {
@@ -224,47 +256,34 @@ fn handle_resize(params: &Value) -> SysResult {
         .and_then(Value::as_u64)
         .ok_or(("INVALID_PARAMS", "missing numeric param 'rows'".into()))?
         .clamp(MIN_ROWS as u64, MAX_ROWS as u64) as u16;
-    let mut reg = pty_registry()
-        .lock()
-        .map_err(|_| ("INTERNAL", "pty registry poisoned".into()))?;
-    let entry = reg
-        .get_mut(id)
-        .ok_or(("NOT_FOUND", format!("pty '{id}' is not running")))?;
-    entry.inner.resize(cols, rows)?;
-    entry.cols = cols;
-    entry.rows = rows;
+    let pty = find_pty(id)?;
+    pty.inner.resize(cols, rows)?;
+    *lock(&pty.size) = (cols, rows);
     Ok(json!({ "ok": true, "cols": cols, "rows": rows }))
 }
 
 fn handle_kill(params: &Value) -> SysResult {
     let id = required_str(params, "id")?;
-    let removed = {
-        let mut reg = pty_registry()
-            .lock()
-            .map_err(|_| ("INTERNAL", "pty registry poisoned".into()))?;
-        reg.remove(id)
+    let Ok(pty) = find_pty(id) else {
+        return Ok(json!({ "ok": true, "killed": false }));
     };
-    if let Some(mut entry) = removed {
-        entry.inner.kill();
-        Ok(json!({ "ok": true, "killed": true }))
-    } else {
-        Ok(json!({ "ok": true, "killed": false }))
-    }
+    pty.kill();
+    lock(pty_registry()).remove(id);
+    Ok(json!({ "ok": true, "killed": true }))
 }
 
 fn handle_list() -> SysResult {
-    let reg = pty_registry()
-        .lock()
-        .map_err(|_| ("INTERNAL", "pty registry poisoned".into()))?;
-    let mut items: Vec<Value> = reg
+    let mut items: Vec<Value> = lock(pty_registry())
         .iter()
+        .filter(|(_, p)| p.owner.is_live())
         .map(|(id, p)| {
+            let (cols, rows) = *lock(&p.size);
             json!({
                 "id": id,
                 "pid": p.pid,
                 "program": p.program,
-                "cols": p.cols,
-                "rows": p.rows,
+                "cols": cols,
+                "rows": rows,
             })
         })
         .collect();
@@ -272,13 +291,31 @@ fn handle_list() -> SysResult {
     Ok(Value::Array(items))
 }
 
-pub fn kill_all_blocking() {
-    if let Some(reg) = PTYS.get() {
-        if let Ok(mut map) = reg.lock() {
-            for (_, mut entry) in map.drain() {
-                entry.inner.kill();
-            }
+/// Hangs up every terminal whose page was reloaded, navigated away or closed. Runs on its own
+/// thread because a shell gets a moment to save its state.
+pub fn release_retired() {
+    let Some(reg) = PTYS.get() else { return };
+    let retired: Vec<(String, Arc<LivePty>)> = lock(reg)
+        .iter()
+        .filter(|(_, pty)| !pty.owner.is_live())
+        .map(|(id, pty)| (id.clone(), pty.clone()))
+        .collect();
+    if retired.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for (id, pty) in retired {
+            pty.kill();
+            lock(pty_registry()).remove(&id);
         }
+    });
+}
+
+pub fn kill_all_blocking() {
+    let Some(reg) = PTYS.get() else { return };
+    let all: Vec<Arc<LivePty>> = lock(reg).drain().map(|(_, pty)| pty).collect();
+    for pty in all {
+        pty.kill();
     }
 }
 
@@ -314,19 +351,19 @@ fn send_pty_event(proxy: &EventLoopProxy<HostEvent>, payload: &Value) {
 }
 
 /// Incremental UTF-8 decoder that carries trailing incomplete multibyte sequences across
-/// PTY read boundaries so CJK/emoji characters never corrupt into U+FFFD.
-struct Utf8StreamDecoder {
+/// read boundaries (terminal output, HTTP chunks) so CJK/emoji never corrupt into U+FFFD.
+pub(crate) struct Utf8StreamDecoder {
     pending: Vec<u8>,
 }
 
 impl Utf8StreamDecoder {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             pending: Vec::with_capacity(8),
         }
     }
 
-    fn push(&mut self, chunk: &[u8]) -> String {
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> String {
         let mut combined;
         let slice = if self.pending.is_empty() {
             chunk
@@ -364,7 +401,7 @@ impl Utf8StreamDecoder {
         out
     }
 
-    fn flush(&mut self) -> String {
+    pub(crate) fn flush(&mut self) -> String {
         if self.pending.is_empty() {
             return String::new();
         }
@@ -374,58 +411,84 @@ impl Utf8StreamDecoder {
     }
 }
 
+/// A freshly opened terminal, split so each side can be used without locking the others.
+struct SpawnedPty {
+    pty: PlatformPty,
+    pid: Option<u32>,
+    input: std::fs::File,
+    output: PtyOutput,
+}
+
+struct PtyOutput {
+    pipe: std::fs::File,
+    /// Reaps the child; called once the terminal has closed.
+    exit_code: Box<dyn FnOnce() -> Option<i32> + Send>,
+}
+
+/// Streams terminal output to the page until the terminal closes, then reports the exit.
+fn start_reader(output: PtyOutput, id: &str, proxy: &EventLoopProxy<HostEvent>) {
+    let id = id.to_string();
+    let proxy = proxy.clone();
+    std::thread::spawn(move || {
+        pump_output(output.pipe, |text| dispatch_pty_data(&proxy, &id, text));
+        let code = (output.exit_code)();
+        lock(pty_registry()).remove(&id);
+        dispatch_pty_exit(&proxy, &id, code);
+    });
+}
+
+fn pump_output(mut pipe: impl std::io::Read, mut emit: impl FnMut(&str)) {
+    let mut decoder = Utf8StreamDecoder::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let text = decoder.push(&buf[..n]);
+                if !text.is_empty() {
+                    emit(&text);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            // EIO on macOS/Linux signals that the slave side closed (normal child exit).
+            Err(_) => break,
+        }
+    }
+    let tail = decoder.flush();
+    if !tail.is_empty() {
+        emit(&tail);
+    }
+}
+
 // ============================================================================
 // Unix / macOS POSIX PTY implementation
 // ============================================================================
 
 #[cfg(unix)]
 struct PlatformPty {
-    master_fd: libc::c_int,
+    /// Taken by the first `kill`, which makes later ones no-ops.
+    master: Mutex<Option<std::os::fd::OwnedFd>>,
     child_pid: libc::pid_t,
-    killed: bool,
+    /// Set by the reader thread, the only place that reaps the child.
+    reaped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(unix)]
 impl PlatformPty {
-    fn write_bytes(&mut self, bytes: &[u8]) -> Result<usize, (&'static str, String)> {
-        if self.killed || self.master_fd < 0 {
-            return Err(("IO_ERROR", "pty master is closed".into()));
-        }
-        let mut written = 0usize;
-        while written < bytes.len() {
-            let n = unsafe {
-                libc::write(
-                    self.master_fd,
-                    bytes[written..].as_ptr() as *const libc::c_void,
-                    bytes.len() - written,
-                )
-            };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(("IO_ERROR", format!("pty write failed: {err}")));
-            }
-            if n == 0 {
-                break;
-            }
-            written += n as usize;
-        }
-        Ok(written)
-    }
+    fn resize(&self, cols: u16, rows: u16) -> Result<(), (&'static str, String)> {
+        use std::os::fd::AsRawFd;
 
-    fn resize(&mut self, cols: u16, rows: u16) -> Result<(), (&'static str, String)> {
-        if self.killed || self.master_fd < 0 {
+        let master = lock(&self.master);
+        let Some(fd) = master.as_ref() else {
             return Err(("IO_ERROR", "pty master is closed".into()));
-        }
+        };
         let ws = libc::winsize {
             ws_row: rows,
             ws_col: cols,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        let rc = unsafe { libc::ioctl(self.master_fd, libc::TIOCSWINSZ, &ws) };
+        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
         if rc != 0 {
             return Err((
                 "IO_ERROR",
@@ -438,66 +501,42 @@ impl PlatformPty {
         Ok(())
     }
 
-    fn kill(&mut self) {
-        if self.killed {
+    /// SIGHUP to the whole session, a moment for the shell to save its state, then SIGKILL.
+    fn kill(&self) {
+        let Some(master) = lock(&self.master).take() else {
             return;
-        }
-        self.killed = true;
-        if self.child_pid > 0 {
-            unsafe {
-                // Send SIGHUP to the entire PTY session process group first, then SIGKILL fallback.
-                let _ = libc::kill(-self.child_pid, libc::SIGHUP);
-                let _ = libc::kill(self.child_pid, libc::SIGHUP);
-            }
-            // Brief non-blocking wait check, then escalate to SIGKILL.
-            for _ in 0..8 {
-                let mut status: libc::c_int = 0;
-                let r = unsafe { libc::waitpid(self.child_pid, &mut status, libc::WNOHANG) };
-                if r != 0 {
-                    break;
+        };
+        let signal_session = |signal| {
+            if !self.reaped.load(Ordering::Acquire) {
+                unsafe {
+                    libc::kill(-self.child_pid, signal);
+                    libc::kill(self.child_pid, signal);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(15));
             }
-            unsafe {
-                let _ = libc::kill(-self.child_pid, libc::SIGKILL);
-                let _ = libc::kill(self.child_pid, libc::SIGKILL);
+        };
+        signal_session(libc::SIGHUP);
+        for _ in 0..8 {
+            if self.reaped.load(Ordering::Acquire) {
+                break;
             }
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
-        if self.master_fd >= 0 {
-            unsafe {
-                libc::close(self.master_fd);
-            }
-            self.master_fd = -1;
-        }
+        signal_session(libc::SIGKILL);
+        drop(master);
     }
 }
 
 #[cfg(unix)]
-impl Drop for PlatformPty {
-    fn drop(&mut self) {
-        if self.master_fd >= 0 {
-            unsafe {
-                libc::close(self.master_fd);
-            }
-            self.master_fd = -1;
-        }
-    }
-}
-
-#[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
 fn spawn_platform_pty(
-    id: &str,
     bin: &Path,
     args: &[String],
     cwd: &Path,
     cols: u16,
     rows: u16,
     extra_env: &[(String, String)],
-    proxy: EventLoopProxy<HostEvent>,
-) -> Result<(PlatformPty, Option<u32>), (&'static str, String)> {
+) -> Result<SpawnedPty, (&'static str, String)> {
     use std::ffi::CStr;
-    use std::os::fd::FromRawFd;
+    use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
@@ -562,21 +601,18 @@ fn spawn_platform_pty(
         return Err(("IO_ERROR", format!("dup slave pty failed: {err}")));
     }
 
-    // Duplicate master fd for the dedicated reader thread so write/resize/kill never contend on close.
-    let reader_fd = unsafe { libc::dup(master_fd) };
-    if reader_fd < 0 {
-        let err = std::io::Error::last_os_error();
-        for fd in [slave_in, slave_out, slave_err, slave_fd, master_fd] {
-            unsafe { libc::close(fd) };
+    // Separate descriptors (close-on-exec, like the original) for the reader and writer threads, so
+    // neither resize nor kill ever contends with a blocked read or write.
+    let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
+    let (output_fd, input_fd) = match (master.try_clone(), master.try_clone()) {
+        (Ok(output), Ok(input)) => (output, input),
+        (Err(err), _) | (_, Err(err)) => {
+            for fd in [slave_in, slave_out, slave_err, slave_fd] {
+                unsafe { libc::close(fd) };
+            }
+            return Err(("IO_ERROR", format!("dup master pty failed: {err}")));
         }
-        return Err(("IO_ERROR", format!("dup master pty failed: {err}")));
-    }
-    unsafe {
-        let flags = libc::fcntl(reader_fd, libc::F_GETFD);
-        if flags >= 0 {
-            libc::fcntl(reader_fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-        }
-    }
+    };
 
     let enriched_path = build_enriched_path(bin.parent());
     let mut cmd = Command::new(bin);
@@ -612,69 +648,33 @@ fn spawn_platform_pty(
     unsafe {
         libc::close(slave_fd);
     }
-    let mut child = match child_res {
-        Ok(c) => c,
-        Err(e) => {
-            unsafe {
-                libc::close(reader_fd);
-                libc::close(master_fd);
-            }
-            return Err((
-                "IO_ERROR",
-                format!("failed to spawn pty '{}': {e}", bin.display()),
-            ));
-        }
-    };
+    let mut child = child_res.map_err(|e| {
+        (
+            "IO_ERROR",
+            format!("failed to spawn pty '{}': {e}", bin.display()),
+        )
+    })?;
 
     let pid = child.id();
-    let child_pid = pid as libc::pid_t;
-    let id_owned = id.to_string();
-
-    std::thread::spawn(move || {
-        let mut decoder = Utf8StreamDecoder::new();
-        let mut buf = [0u8; 8192];
-        loop {
-            let n =
-                unsafe { libc::read(reader_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-            if n > 0 {
-                let text = decoder.push(&buf[..n as usize]);
-                if !text.is_empty() {
-                    dispatch_pty_data(&proxy, &id_owned, &text);
-                }
-            } else if n == 0 {
-                break;
-            } else {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                // EIO on macOS/Linux signals slave side closed (normal child exit).
-                break;
-            }
-        }
-        let tail = decoder.flush();
-        if !tail.is_empty() {
-            dispatch_pty_data(&proxy, &id_owned, &tail);
-        }
-        unsafe {
-            libc::close(reader_fd);
-        }
-
-        let exit_code = child.wait().ok().and_then(|s| s.code());
-        if let Ok(mut reg) = pty_registry().lock() {
-            reg.remove(&id_owned);
-        }
-        dispatch_pty_exit(&proxy, &id_owned, exit_code);
-    });
-
-    Ok((
-        PlatformPty {
-            master_fd,
-            child_pid,
-            killed: false,
+    let reaped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reaped_flag = reaped.clone();
+    Ok(SpawnedPty {
+        pty: PlatformPty {
+            master: Mutex::new(Some(master)),
+            child_pid: pid as libc::pid_t,
+            reaped,
         },
-        Some(pid),
-    ))
+        pid: Some(pid),
+        input: input_fd.into(),
+        output: PtyOutput {
+            pipe: output_fd.into(),
+            exit_code: Box::new(move || {
+                let status = child.wait();
+                reaped_flag.store(true, Ordering::Release);
+                status.ok().and_then(|s| s.code())
+            }),
+        },
+    })
 }
 
 // ============================================================================
@@ -683,80 +683,60 @@ fn spawn_platform_pty(
 
 #[cfg(target_os = "windows")]
 struct PlatformPty {
-    hpc: usize,         // HPCON raw handle
-    in_write: usize,    // HANDLE raw pointer
-    proc_handle: usize, // HANDLE raw pointer
-    killed: bool,
+    console: Arc<PseudoConsole>,
+    process: Arc<std::os::windows::io::OwnedHandle>,
+}
+
+/// Owns the raw `HPCON`. conhost keeps the output pipe open until this is closed, so closing it is
+/// what lets the reader thread finish. Both the exit waiter and `kill` may ask; only one closes.
+#[cfg(target_os = "windows")]
+struct PseudoConsole(Mutex<Option<isize>>);
+
+#[cfg(target_os = "windows")]
+impl PseudoConsole {
+    fn close(&self) {
+        use windows::Win32::System::Console::{ClosePseudoConsole, HPCON};
+
+        let taken = lock(&self.0).take();
+        if let Some(raw) = taken {
+            unsafe { ClosePseudoConsole(HPCON(raw)) };
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn raw_handle(handle: &std::os::windows::io::OwnedHandle) -> windows::Win32::Foundation::HANDLE {
+    use std::os::windows::io::AsRawHandle;
+    windows::Win32::Foundation::HANDLE(handle.as_raw_handle())
 }
 
 #[cfg(target_os = "windows")]
 impl PlatformPty {
-    fn write_bytes(&mut self, bytes: &[u8]) -> Result<usize, (&'static str, String)> {
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::Storage::FileSystem::WriteFile;
-
-        if self.killed || self.in_write == 0 {
-            return Err(("IO_ERROR", "pty input pipe is closed".into()));
-        }
-        let mut written = 0u32;
-        unsafe {
-            WriteFile(
-                HANDLE(self.in_write as *mut core::ffi::c_void),
-                Some(bytes),
-                Some(&mut written),
-                None,
-            )
-            .map_err(|e| ("IO_ERROR", format!("ConPTY WriteFile failed: {e}")))?;
-        }
-        Ok(written as usize)
-    }
-
-    fn resize(&mut self, cols: u16, rows: u16) -> Result<(), (&'static str, String)> {
+    fn resize(&self, cols: u16, rows: u16) -> Result<(), (&'static str, String)> {
         use windows::Win32::System::Console::{ResizePseudoConsole, COORD, HPCON};
 
-        if self.killed || self.hpc == 0 {
+        let console = lock(&self.console.0);
+        let Some(raw) = *console else {
             return Err(("IO_ERROR", "pty console is closed".into()));
-        }
+        };
         let size = COORD {
             X: cols as i16,
             Y: rows as i16,
         };
         unsafe {
-            ResizePseudoConsole(HPCON(self.hpc as isize), size)
+            ResizePseudoConsole(HPCON(raw), size)
                 .map_err(|e| ("IO_ERROR", format!("ResizePseudoConsole failed: {e}")))?;
         }
         Ok(())
     }
 
-    fn kill(&mut self) {
-        use windows::Win32::Foundation::{CloseHandle, HANDLE};
-        use windows::Win32::System::Console::{ClosePseudoConsole, HPCON};
+    fn kill(&self) {
         use windows::Win32::System::Threading::TerminateProcess;
 
-        if self.killed {
-            return;
-        }
-        self.killed = true;
         unsafe {
-            if self.proc_handle != 0 {
-                let _ = TerminateProcess(HANDLE(self.proc_handle as *mut core::ffi::c_void), 1);
-            }
-            if self.hpc != 0 {
-                ClosePseudoConsole(HPCON(self.hpc as isize));
-                self.hpc = 0;
-            }
-            if self.in_write != 0 {
-                let _ = CloseHandle(HANDLE(self.in_write as *mut core::ffi::c_void));
-                self.in_write = 0;
-            }
+            let _ = TerminateProcess(raw_handle(&self.process), 1);
         }
-    }
-}
-
-#[cfg(target_os = "windows")]
-impl Drop for PlatformPty {
-    fn drop(&mut self) {
-        self.kill();
+        self.console.close();
     }
 }
 
@@ -826,19 +806,16 @@ fn build_win_env_block(
 }
 
 #[cfg(target_os = "windows")]
-#[allow(clippy::too_many_arguments)]
 fn spawn_platform_pty(
-    id: &str,
     bin: &Path,
     args: &[String],
     cwd: &Path,
     cols: u16,
     rows: u16,
     extra_env: &[(String, String)],
-    proxy: EventLoopProxy<HostEvent>,
-) -> Result<(PlatformPty, Option<u32>), (&'static str, String)> {
+) -> Result<SpawnedPty, (&'static str, String)> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::Storage::FileSystem::ReadFile;
     use windows::Win32::System::Console::{ClosePseudoConsole, CreatePseudoConsole, COORD};
     use windows::Win32::System::Pipes::CreatePipe;
     use windows::Win32::System::Threading::{
@@ -984,63 +961,35 @@ fn spawn_platform_pty(
         let _ = CloseHandle(pi.hThread);
     }
 
-    let out_read_raw = pty_out_read.0 as usize;
-    let proc_handle_raw = pi.hProcess.0 as usize;
-    let id_owned = id.to_string();
+    let process = Arc::new(unsafe { OwnedHandle::from_raw_handle(pi.hProcess.0) });
+    let console = Arc::new(PseudoConsole(Mutex::new(Some(hpc.0))));
 
+    // A shell that exits on its own does not close the pseudoconsole; without this the reader
+    // would wait forever and the page would never hear about the exit.
+    let waited = process.clone();
+    let finished = console.clone();
     std::thread::spawn(move || {
-        let mut decoder = Utf8StreamDecoder::new();
-        let mut buf = [0u8; 8192];
-        let h_read = HANDLE(out_read_raw as *mut core::ffi::c_void);
-        loop {
-            let mut nread = 0u32;
-            let ok = unsafe { ReadFile(h_read, Some(&mut buf), Some(&mut nread), None) };
-            if ok.is_err() || nread == 0 {
-                break;
-            }
-            let text = decoder.push(&buf[..nread as usize]);
-            if !text.is_empty() {
-                dispatch_pty_data(&proxy, &id_owned, &text);
-            }
-        }
-        let tail = decoder.flush();
-        if !tail.is_empty() {
-            dispatch_pty_data(&proxy, &id_owned, &tail);
-        }
-        unsafe {
-            let _ = CloseHandle(h_read);
-        }
-
-        let h_proc = HANDLE(proc_handle_raw as *mut core::ffi::c_void);
-        unsafe {
-            WaitForSingleObject(h_proc, INFINITE);
-        }
-        let mut code_u32 = 0u32;
-        let exit_code = unsafe {
-            if GetExitCodeProcess(h_proc, &mut code_u32).is_ok() {
-                Some(code_u32 as i32)
-            } else {
-                None
-            }
-        };
-        if let Ok(mut reg) = pty_registry().lock() {
-            reg.remove(&id_owned);
-        }
-        unsafe {
-            let _ = CloseHandle(h_proc);
-        }
-        dispatch_pty_exit(&proxy, &id_owned, exit_code);
+        unsafe { WaitForSingleObject(raw_handle(&waited), INFINITE) };
+        finished.close();
     });
 
-    Ok((
-        PlatformPty {
-            hpc: hpc.0 as usize,
-            in_write: pty_in_write.0 as usize,
-            proc_handle: proc_handle_raw,
-            killed: false,
+    let reaped = process.clone();
+    Ok(SpawnedPty {
+        pty: PlatformPty { console, process },
+        pid: Some(pid),
+        input: unsafe { std::fs::File::from_raw_handle(pty_in_write.0) },
+        output: PtyOutput {
+            pipe: unsafe { std::fs::File::from_raw_handle(pty_out_read.0) },
+            exit_code: Box::new(move || {
+                let mut code = 0u32;
+                unsafe {
+                    WaitForSingleObject(raw_handle(&reaped), INFINITE);
+                    GetExitCodeProcess(raw_handle(&reaped), &mut code).ok()?;
+                }
+                Some(code as i32)
+            }),
         },
-        Some(pid),
-    ))
+    })
 }
 
 #[cfg(test)]
@@ -1057,6 +1006,63 @@ mod tests {
         let c = dec.push(&bytes[8..]);
         assert_eq!(format!("{a}{b}{c}"), "你好🚀potto");
         assert!(dec.flush().is_empty());
+    }
+
+    /// Opens a terminal the way `pty.spawn` does, minus the page that would receive the output.
+    #[cfg(unix)]
+    fn open_test_pty(program: &str, args: &[&str]) -> (Arc<LivePty>, PtyOutput) {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+        let spawned =
+            spawn_platform_pty(Path::new(program), &args, Path::new("/"), 80, 24, &[]).unwrap();
+        let pty = Arc::new(LivePty {
+            owner: PageOwner::current("pty-test"),
+            program: program.to_string(),
+            pid: spawned.pid,
+            size: Mutex::new((80, 24)),
+            input: InputQueue::feed_blocking(spawned.input),
+            inner: spawned.pty,
+        });
+        (pty, spawned.output)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_foreground_program_that_never_reads_cannot_block_kill_or_other_terminals() {
+        use std::time::{Duration, Instant};
+
+        let (stuck, stuck_out) = open_test_pty("/bin/sleep", &["30"]);
+        let reaper = std::thread::spawn(move || {
+            pump_output(stuck_out.pipe, |_| {});
+            (stuck_out.exit_code)()
+        });
+        // Complete lines queue up for the program; the terminal takes about 1 KB of them.
+        let blocked = stuck.input.push(b"echo hi\n".repeat(12 * 1024)).unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let (other, other_out) = open_test_pty("/bin/cat", &[]);
+        let echoed = std::thread::spawn(move || {
+            let mut text = String::new();
+            pump_output(other_out.pipe, |chunk| text.push_str(chunk));
+            (other_out.exit_code)();
+            text
+        });
+        let sent = other.input.push(b"hello\n\x04".to_vec()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), sent.finish())
+            .await
+            .expect("a second terminal must not wait for the stuck one")
+            .unwrap();
+        assert!(echoed.join().unwrap().contains("hello"));
+
+        let started = Instant::now();
+        stuck.kill();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        tokio::time::timeout(Duration::from_secs(2), blocked.finish())
+            .await
+            .expect("killing the terminal releases the pending write")
+            .unwrap_err();
+        assert_eq!(reaper.join().unwrap(), None, "killed by a signal");
+        assert!(stuck.inner.resize(100, 40).is_err());
+        stuck.kill();
     }
 
     #[cfg(unix)]

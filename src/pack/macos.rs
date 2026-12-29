@@ -1,12 +1,15 @@
+mod sign;
+
 use crate::core::manifest::AppManifest;
 use crate::core::pak::pack_directory_with_warnings;
 use crate::pack::{
-    dir_size_bytes, resolve_runtime_bin, sanitize_bundle_name, sanitize_exec_name, PackOptions,
+    dir_size_bytes, resolve_runtime_bin, sanitize_bundle_name, sanitize_exec_name, sidecar_dir,
+    PackOptions,
 };
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
@@ -20,7 +23,7 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
     }
     let runtime_bytes = fs::metadata(&runtime_src).map(|m| m.len()).unwrap_or(0);
 
-    let (pak_bytes, pak_sha256, file_count, warnings) = pack_directory_with_warnings(app_dir)?;
+    let (pak_bytes, pak_sha256, file_count, mut warnings) = pack_directory_with_warnings(app_dir)?;
     let app_name = sanitize_bundle_name(&manifest.name);
     let exec_name = sanitize_exec_name(&manifest.name, &manifest.id);
     let bundle_dir = opts.out_dir.join(format!("{app_name}.app"));
@@ -54,10 +57,8 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
     // Bundle declared native sidecars (never inside app.pak):
     // - single-file sidecar -> `Contents/MacOS/sidecars/<name>`
     // - directory sidecar (`bundle_dir`) -> `Contents/Resources/sidecars/<name>/...`
-    // Sign every Mach-O binary/dylib/.node inside-out BEFORE signing the outer .app bundle so
-    // `codesign --verify --deep --strict` passes cleanly.
     let mut sidecars_packed: Vec<String> = Vec::new();
-    let mut sidecar_dsts: Vec<std::path::PathBuf> = Vec::new();
+    let mut sidecar_dsts: Vec<(PathBuf, Option<PathBuf>)> = Vec::new(); // (sidecar, entitlements)
     if !manifest.sidecars.is_empty() {
         let target_key = if cfg!(target_arch = "aarch64") {
             "macos-arm64"
@@ -77,6 +78,13 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
                     src.display()
                 );
             }
+            let entitlements = sc_cfg.entitlements.as_ref().map(|file| app_dir.join(file));
+            if let Some(file) = entitlements.as_ref().filter(|file| !file.is_file()) {
+                bail!(
+                    "sidecar '{sc_name}' entitlements '{}' not found",
+                    file.display()
+                );
+            }
             if let Some(bdir) = sc_cfg.normalized_bundle_dir() {
                 let src_dir = app_dir.join(&bdir);
                 if !src_dir.is_dir() {
@@ -86,7 +94,7 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
                     );
                 }
                 let dst_dir = res_dir.join("sidecars").join(sc_name);
-                copy_dir_recursive(&src_dir, &dst_dir)?;
+                sidecar_dir::copy(&src_dir, &dst_dir, true, &mut warnings)?;
                 #[cfg(unix)]
                 {
                     let norm_rel = rel
@@ -105,7 +113,7 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
                         fs::set_permissions(&entry_dst, perms)?;
                     }
                 }
-                collect_macho_binaries(&dst_dir, &mut sidecar_dsts);
+                sidecar_dsts.push((dst_dir, entitlements));
                 sidecars_packed.push(sc_name.clone());
             } else {
                 let sc_dir = macos_dir.join("sidecars");
@@ -120,48 +128,23 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
                     fs::set_permissions(&dst, perms)?;
                 }
                 sidecars_packed.push(sc_name.clone());
-                sidecar_dsts.push(dst);
+                sidecar_dsts.push((dst, entitlements));
             }
         }
     }
 
     let sign_identity = opts.sign_identity.as_deref().unwrap_or("-");
-    let mut signed = false;
-    let mut sign_verified = false;
-    let mut sign_note = String::new();
-
-    if cfg!(target_os = "macos") {
-        for sc_dst in &sidecar_dsts {
-            let mut sc_sign = Command::new("codesign");
-            sc_sign.arg("--force");
-            if sign_identity != "-" {
-                sc_sign.args(["--options", "runtime", "--timestamp"]);
-            }
-            let _ = sc_sign.args(["--sign", sign_identity]).arg(sc_dst).output();
+    let signer = sign::Signer::new(sign_identity);
+    let signed = cfg!(target_os = "macos");
+    let sign_note =
+        (!signed).then_some("assembled unsigned .app off-macOS; sign on macOS before distribution");
+    if signed {
+        // Finder and synchronized folders add attributes to files that codesign does not accept.
+        let _ = Command::new("xattr").arg("-cr").arg(&bundle_dir).output();
+        for (sidecar, entitlements) in &sidecar_dsts {
+            signer.sign_sidecar(sidecar, entitlements.as_deref())?;
         }
-        let mut sign_cmd = Command::new("codesign");
-        sign_cmd.args(["--force", "--deep"]);
-        if sign_identity != "-" {
-            // Hardened runtime + secure timestamp are required by Apple Notarization.
-            sign_cmd.args(["--options", "runtime", "--timestamp"]);
-        }
-        let status = sign_cmd
-            .args(["--sign", sign_identity])
-            .arg(&bundle_dir)
-            .output()
-            .context("failed to execute macOS codesign")?;
-        if status.status.success() {
-            signed = true;
-            let verify = Command::new("codesign")
-                .args(["--verify", "--deep", "--strict"])
-                .arg(&bundle_dir)
-                .output();
-            sign_verified = verify.map(|o| o.status.success()).unwrap_or(false);
-        } else {
-            sign_note = String::from_utf8_lossy(&status.stderr).trim().to_string();
-        }
-    } else {
-        sign_note = "assembled unsigned .app off-macOS; sign on macOS before distribution".into();
+        signer.sign_app(&bundle_dir)?;
     }
 
     // Optional macOS DMG packaging (`--dmg`) with /Applications drag-install symlink
@@ -173,18 +156,13 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
         }
         let dmg_path = build_macos_dmg(&opts.out_dir, &bundle_dir, &app_name)?;
         if sign_identity != "-" {
-            let _ = Command::new("codesign")
-                .args(["--force", "--timestamp", "--sign", sign_identity])
-                .arg(&dmg_path)
-                .output();
+            signer.sign_disk_image(&dmg_path)?;
         }
         dmg_bytes_out = fs::metadata(&dmg_path).ok().map(|m| m.len());
         dmg_path_out = Some(dmg_path.to_string_lossy().into_owned());
     }
 
     // Optional Apple Notarization (`--notarize <keychain-profile>`) + stapling
-    let mut notarized = false;
-    let mut notarize_note: Option<String> = None;
     if let Some(ref profile) = opts.notarize_profile {
         if !cfg!(target_os = "macos") {
             bail!("--notarize is only supported on macOS");
@@ -194,13 +172,9 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
                 "Apple notarization requires a real Developer ID certificate via --sign <identity>"
             );
         }
-        let (ok_not, note) =
-            notarize_and_staple(&bundle_dir, dmg_path_out.as_deref().map(Path::new), profile)?;
-        notarized = ok_not;
-        if !note.is_empty() {
-            notarize_note = Some(note);
-        }
+        notarize_and_staple(&bundle_dir, dmg_path_out.as_deref().map(Path::new), profile)?;
     }
+    let notarized = opts.notarize_profile.is_some();
 
     let total_bytes = dir_size_bytes(&bundle_dir);
     Ok(json!({
@@ -220,71 +194,12 @@ pub fn pack_macos(app_dir: &Path, manifest: &AppManifest, opts: &PackOptions) ->
         "icon_embedded": icon_embedded,
         "signed": signed,
         "sign_identity": sign_identity,
-        "sign_verified": sign_verified,
-        "sign_note": if sign_note.is_empty() { Value::Null } else { Value::String(sign_note) },
+        "sign_verified": signed,
+        "sign_note": sign_note,
         "notarized": notarized,
-        "notarize_note": notarize_note,
+        "notarize_note": notarized.then_some("notarized and stapled"),
         "warnings": warnings,
     }))
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str == ".DS_Store" || name_str.starts_with("._") {
-            continue;
-        }
-        let sp = entry.path();
-        let dp = dst.join(&name);
-        let ft = entry.file_type()?;
-        if ft.is_dir() {
-            copy_dir_recursive(&sp, &dp)?;
-        } else if ft.is_file() {
-            fs::copy(&sp, &dp)?;
-            #[cfg(unix)]
-            if let Ok(meta) = fs::metadata(&sp) {
-                let _ = fs::set_permissions(&dp, meta.permissions());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn collect_macho_binaries(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            collect_macho_binaries(&p, out);
-        } else if p.is_file() && is_macho_file(&p) {
-            out.push(p);
-        }
-    }
-}
-
-fn is_macho_file(path: &Path) -> bool {
-    use std::io::Read;
-    let Ok(mut f) = fs::File::open(path) else {
-        return false;
-    };
-    let mut magic = [0u8; 4];
-    if f.read_exact(&mut magic).is_err() {
-        return false;
-    }
-    matches!(
-        magic,
-        [0xFE, 0xED, 0xFA, 0xCE]
-            | [0xCE, 0xFA, 0xED, 0xFE]
-            | [0xFE, 0xED, 0xFA, 0xCF]
-            | [0xCF, 0xFA, 0xED, 0xFE]
-            | [0xCA, 0xFE, 0xBA, 0xBE]
-            | [0xBE, 0xBA, 0xFE, 0xCA]
-    )
 }
 
 fn build_macos_dmg(
@@ -344,7 +259,7 @@ fn notarize_and_staple(
     bundle_dir: &Path,
     dmg_opt: Option<&Path>,
     keychain_profile: &str,
-) -> Result<(bool, String)> {
+) -> Result<()> {
     let mut temp_zip: Option<std::path::PathBuf> = None;
     let submit_target = if let Some(dmg) = dmg_opt {
         dmg.to_path_buf()
@@ -374,30 +289,50 @@ fn notarize_and_staple(
         .args(["notarytool", "submit"])
         .arg(&submit_target)
         .args(["--keychain-profile", keychain_profile, "--wait"])
+        .args(["--output-format", "json"])
         .output()
         .context("failed to execute xcrun notarytool")?;
     if let Some(z) = temp_zip {
         let _ = fs::remove_file(z);
     }
-    if !submit.status.success() {
-        let msg = String::from_utf8_lossy(&submit.stderr).trim().to_string();
-        return Ok((false, format!("notarytool submit failed: {msg}")));
+    if let Some(failure) = notarization_failure(&submit) {
+        bail!("Apple did not notarize the app: {failure}");
     }
 
     let staple_target = dmg_opt.unwrap_or(bundle_dir);
     let staple = Command::new("/usr/bin/xcrun")
         .args(["stapler", "staple"])
         .arg(staple_target)
-        .output();
-    let stapled = staple.map(|o| o.status.success()).unwrap_or(false);
-    Ok((
-        true,
-        if stapled {
-            "notarized and stapled".into()
-        } else {
-            "notarized (stapler returned non-zero)".into()
-        },
-    ))
+        .output()
+        .context("failed to execute xcrun stapler")?;
+    if !staple.status.success() {
+        bail!(
+            "the app is notarized, but the ticket could not be attached (retry with `xcrun stapler staple \"{}\"`): {}",
+            staple_target.display(),
+            String::from_utf8_lossy(&staple.stdout).trim()
+        );
+    }
+    Ok(())
+}
+
+/// `notarytool` can also exit with 0 when Apple has rejected the app.
+fn notarization_failure(submit: &std::process::Output) -> Option<String> {
+    let result: Value = serde_json::from_slice(&submit.stdout).unwrap_or_default();
+    match result["status"].as_str() {
+        Some("Accepted") => None,
+        Some(status) => Some(format!(
+            "{status} (see `xcrun notarytool log {}`)",
+            result["id"].as_str().unwrap_or("<id>")
+        )),
+        None if submit.status.success() => None,
+        None => {
+            let stderr = String::from_utf8_lossy(&submit.stderr);
+            Some(match result["message"].as_str() {
+                Some(message) => message.to_string(),
+                None => stderr.trim().to_string(),
+            })
+        }
+    }
 }
 
 fn embed_macos_icon(app_dir: &Path, manifest: &AppManifest, res_dir: &Path) -> Result<bool> {
