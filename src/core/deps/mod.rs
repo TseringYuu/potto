@@ -90,7 +90,7 @@ pub struct SyncReport {
 /// `potto.lock` lists. Raise the version when a change in potto makes others out of them.
 pub fn compute_deps_digest(manifest: &AppManifest, scan: &AppImportScan) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"potto-deps-v3\n");
+    hasher.update(b"potto-deps-v4\n");
     hasher.update(manifest.effective_registry().as_bytes());
     hasher.update(b"\n");
     for (k, v) in &manifest.deps {

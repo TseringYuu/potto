@@ -388,6 +388,156 @@ requires = ["exists('#tbl tr')"]
 ensures = ["count('#tbl tr') == 3", "text('#tbl') contains 'Gamma'", "runtime_errors == 0"]
 ''',
     },
+    {
+        "pkg": "pixi.js",
+        "version": "8.8.1",
+        "category": "2D WebGL Game Engine",
+        "deps": {"pixi.js": "8.8.1"},
+        "entry": "index.html",
+        "files": {
+            "index.html": '<!doctype html><html><head><meta charset="utf-8"><title>PixiJS 8</title></head><body style="margin:0"><div id="stage"></div><span id="status">boot</span><script type="module" src="./main.ts"></script></body></html>',
+            "main.ts": '''import { Application, Graphics } from "pixi.js";
+const app = new Application();
+await app.init({ width: 360, height: 240, background: "#0f172a", preference: "webgl", preserveDrawingBuffer: true });
+document.getElementById("stage")!.appendChild(app.canvas);
+const g = new Graphics().roundRect(40, 40, 180, 110, 16).fill(0x38bdf8);
+app.stage.addChild(g);
+app.render();
+document.getElementById("status")!.textContent = "pixi-ready";
+''',
+        },
+        "contract": '''[[contract]]
+name = "pixi8_webgl_zero_eval_render"
+requires = ["text('#status') == 'pixi-ready'", "exists('#stage canvas')"]
+ensures = ["canvas_non_blank('#stage canvas')", "runtime_errors == 0"]
+''',
+    },
+    {
+        "pkg": "phaser",
+        "version": "3.88.2",
+        "category": "2D HTML5 Game Framework",
+        "deps": {"phaser": "3.88.2"},
+        "entry": "index.html",
+        "files": {
+            "index.html": '<!doctype html><html><head><meta charset="utf-8"><title>Phaser 3</title></head><body style="margin:0"><div id="game"></div><span id="status">boot</span><script type="module" src="./main.ts"></script></body></html>',
+            "main.ts": '''import Phaser from "phaser";
+new Phaser.Game({
+  type: Phaser.CANVAS,
+  parent: "game",
+  width: 360,
+  height: 220,
+  backgroundColor: "#1e1b4b",
+  banner: false,
+  audio: { noAudio: true },
+  scene: {
+    create(this: any) {
+      const g = this.add.graphics();
+      g.fillStyle(0xf59e0b, 1);
+      g.fillRoundedRect(50, 40, 160, 100, 14);
+      this.game.loop.step(performance.now());
+      document.getElementById("status")!.textContent = "phaser-ready";
+    },
+  },
+});
+''',
+        },
+        "contract": '''[[contract]]
+name = "phaser_scene_render"
+requires = ["text('#status') == 'phaser-ready'", "exists('#game canvas')"]
+ensures = ["canvas_non_blank('#game canvas')", "runtime_errors == 0"]
+''',
+    },
+    {
+        "pkg": "matter-js",
+        "version": "0.20.0",
+        "category": "2D Rigid-Body Physics",
+        "deps": {"matter-js": "0.20.0"},
+        "entry": "index.html",
+        "files": {
+            "index.html": '<!doctype html><html><head><meta charset="utf-8"><title>Matter.js</title></head><body><span id="vy">0</span><script type="module" src="./main.ts"></script></body></html>',
+            "main.ts": '''import Matter from "matter-js";
+const engine = Matter.Engine.create();
+const box = Matter.Bodies.rectangle(100, 20, 40, 40);
+const floor = Matter.Bodies.rectangle(100, 240, 300, 20, { isStatic: true });
+Matter.Composite.add(engine.world, [box, floor]);
+for (let i = 0; i < 15; i++) Matter.Engine.update(engine, 16.67);
+document.getElementById("vy")!.textContent = String(Math.round(box.position.y));
+''',
+        },
+        "contract": '''[[contract]]
+name = "matter_gravity_step"
+requires = ["exists('#vy')"]
+ensures = ["number('#vy') > 25", "runtime_errors == 0"]
+''',
+    },
+    {
+        "pkg": "gsap",
+        "version": "3.12.7",
+        "category": "Timeline Animation",
+        "deps": {"gsap": "3.12.7"},
+        "entry": "index.html",
+        "files": {
+            "index.html": '<!doctype html><html><head><meta charset="utf-8"><title>GSAP</title></head><body><div id="box">0</div><script type="module" src="./main.ts"></script></body></html>',
+            "main.ts": '''import gsap from "gsap";
+const state = { score: 0 };
+const tween = gsap.to(state, {
+  score: 100,
+  duration: 0.2,
+  paused: true,
+  onUpdate: () => {
+    document.getElementById("box")!.textContent = String(Math.round(state.score));
+  },
+});
+tween.progress(1);
+''',
+        },
+        "contract": '''[[contract]]
+name = "gsap_tween_progress"
+requires = ["exists('#box')"]
+ensures = ["number('#box') == 100", "runtime_errors == 0"]
+''',
+    },
+    {
+        "pkg": "kaplay",
+        "version": "3001.0.19",
+        "category": "Arcade 2D Game Engine",
+        "deps": {"kaplay": "3001.0.19"},
+        "entry": "index.html",
+        "files": {
+            "index.html": '<!doctype html><html><head><meta charset="utf-8"><title>KAPLAY</title></head><body style="margin:0"><canvas id="arcade" width="320" height="200"></canvas><span id="status">boot</span><script type="module" src="./main.ts"></script></body></html>',
+            "main.ts": '''import kaplay from "kaplay";
+const k = kaplay({ canvas: document.getElementById("arcade") as HTMLCanvasElement, width: 320, height: 200, background: [15, 23, 42] });
+k.add([k.pos(40, 40), k.rect(140, 90), k.color(16, 185, 129)]);
+document.getElementById("status")!.textContent = "kaplay-ready";
+''',
+        },
+        "contract": '''[[contract]]
+name = "kaplay_canvas_boot"
+requires = ["text('#status') == 'kaplay-ready'", "exists('#arcade')"]
+actions = [{ op = "wait_ms", ms = 60 }]
+ensures = ["runtime_errors == 0"]
+''',
+    },
+    {
+        "pkg": "canvas-confetti",
+        "version": "1.9.3",
+        "category": "2D Canvas Particles",
+        "deps": {"canvas-confetti": "1.9.3"},
+        "entry": "index.html",
+        "files": {
+            "index.html": '<!doctype html><html><head><meta charset="utf-8"><title>Confetti</title></head><body style="margin:0"><canvas id="fx" width="320" height="220" style="width:320px;height:220px;background:#0f172a"></canvas><span id="status">boot</span><script type="module" src="./main.ts"></script></body></html>',
+            "main.ts": '''import confetti from "canvas-confetti";
+const fire = confetti.create(document.getElementById("fx") as HTMLCanvasElement, { resize: false, useWorker: false });
+fire({ particleCount: 40, spread: 70, origin: { y: 0.6 } });
+setTimeout(() => { document.getElementById("status")!.textContent = "fx-fired"; }, 40);
+''',
+        },
+        "contract": '''[[contract]]
+name = "confetti_canvas_particles"
+requires = ["text('#status') == 'fx-fired'"]
+ensures = ["canvas_non_blank('#fx')", "runtime_errors == 0"]
+''',
+    },
 ]
 
 

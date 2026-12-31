@@ -306,9 +306,28 @@ fn build_webview(
         .ok()
         .map(|g| g.manifest.has_http_sidecar())
         .unwrap_or(false);
+    let titlebar_mode = match spec.titlebar {
+        TitlebarStyle::Overlay => "overlay",
+        TitlebarStyle::Native => "native",
+    };
+    #[cfg(target_os = "macos")]
+    let (safe_top_px, safe_left_px) = if spec.titlebar == TitlebarStyle::Overlay {
+        (38u32, 78u32)
+    } else {
+        (0u32, 0u32)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (safe_top_px, safe_left_px) = (0u32, 0u32);
+
     let mut init_label_script = format!(
-        "window.__pottoWindowLabel = {}; window.__pottoDeclaredViewport = {{ width: {}, height: {} }};",
+        "window.__pottoWindowLabel = {}; window.__pottoTitlebar = \"{}\"; window.__pottoMinDesktopWidth = {}; window.__pottoDeclaredViewport = {{ width: {}, height: {} }};\n\
+         (() => {{ const css = \":root{{--potto-titlebar-safe-top:{safe_top_px}px;--potto-titlebar-safe-left:{safe_left_px}px;}}\"; \
+         const apply = () => {{ const r = document.head || document.documentElement; if (!r || document.getElementById(\"potto-safe-area\")) return Boolean(r); \
+         const s = document.createElement(\"style\"); s.id = \"potto-safe-area\"; s.textContent = css; r.prepend(s); return true; }}; \
+         if (!apply()) document.addEventListener(\"DOMContentLoaded\", apply, {{ once: true }}); }})();",
         serde_json::to_string(spec.label).unwrap_or_else(|_| "\"main\"".into()),
+        titlebar_mode,
+        spec.min_width,
         spec.width,
         spec.height,
     );
@@ -450,7 +469,7 @@ fn build_webview(
     let webview = builder.build(window)?;
     #[cfg(target_os = "macos")]
     {
-        crate::host::macos_hooks::watch_navigations(&webview);
+        crate::host::macos_hooks::watch_navigations(&webview, proxy);
         if let Some(rgba) = spec.background {
             crate::host::macos_menu::apply_window_background(&webview, rgba);
         }
@@ -890,6 +909,8 @@ fn run_standalone_loop(
         mock_dialogs: Arc::new(Mutex::new(VecDeque::new())),
         #[cfg(feature = "dev-cli")]
         failed_requests: Arc::new(Mutex::new(Vec::new())),
+        #[cfg(feature = "dev-cli")]
+        renderer_crashes: Arc::new(Mutex::new(Vec::new())),
     }));
 
     let initial_origin = app_origin_for_id(&manifest.id);
@@ -961,6 +982,17 @@ fn run_standalone_loop(
                             *control_flow = ControlFlow::Exit;
                         } else {
                             wm.close(&label);
+                        }
+                    }
+                    HostEvent::RendererProcessTerminated => {
+                        eprintln!(
+                            "potto: WebView renderer process terminated unexpectedly (WebContent crash or memory limit)"
+                        );
+                        if smoke_test {
+                            cleanup_all_resources();
+                            *control_flow = ControlFlow::ExitWithCode(1);
+                        } else if let Some(slot) = wm.slots.get("main") {
+                            let _ = slot.webview.reload();
                         }
                     }
                     HostEvent::WebViewIpc { label, raw } => {
@@ -1083,6 +1115,7 @@ fn run_event_loop(
         io: rt.handle().clone(),
         mock_dialogs: Arc::new(Mutex::new(VecDeque::new())),
         failed_requests: Arc::new(Mutex::new(Vec::new())),
+        renderer_crashes: Arc::new(Mutex::new(Vec::new())),
     }));
     if watch_dev {
         spawn_dev_watcher(&rt, shared.clone(), proxy.clone());
@@ -1188,6 +1221,39 @@ fn run_event_loop(
                             wm.close(&label);
                         }
                     }
+                    HostEvent::RendererProcessTerminated => {
+                        let crash_msg = "WebView renderer process terminated unexpectedly (WebContent crash or WebGL/canvas OOM)".to_string();
+                        eprintln!("[potto] {crash_msg}");
+                        if let Ok(guard) = shared.read() {
+                            if let Ok(mut crashes) = guard.renderer_crashes.lock() {
+                                crashes.push(crash_msg.clone());
+                            }
+                        }
+                        events.push(
+                            "renderer_crashed".into(),
+                            json!({
+                                "message": crash_msg,
+                            }),
+                        );
+                        boot = Boot::Stuck;
+                        for (_, tx) in pending_evals.drain(..) {
+                            let _ = tx.send(SessionReply::err(crash_msg.clone()));
+                        }
+                        for (_, tx) in pending_until_boot.drain(..) {
+                            let _ = tx.send(SessionReply::err(crash_msg.clone()));
+                        }
+                        for (_, item) in pending_inspect.drain() {
+                            let _ = item.reply.send(SessionReply::err(crash_msg.clone()));
+                        }
+                        for (_, tx) in pending_act.drain() {
+                            let _ = tx.send(SessionReply::err(crash_msg.clone()));
+                        }
+                        if watch_dev && !headless {
+                            if let Some(slot) = wm.slots.get("main") {
+                                let _ = slot.webview.reload();
+                            }
+                        }
+                    }
                     HostEvent::DevReload => {
                         let reloaded = reload_manifest_and_policy(
                             &app_dir,
@@ -1282,6 +1348,13 @@ fn run_event_loop(
                                                         .map(|(st, p)| json!({ "status": st, "path": p }))
                                                         .collect();
                                                     obj.insert("failed_requests".into(), Value::Array(failed_json));
+                                                }
+                                            }
+                                        }
+                                        if let Ok(crashes) = guard.renderer_crashes.lock() {
+                                            if !crashes.is_empty() {
+                                                if let Some(obj) = rep.as_object_mut() {
+                                                    obj.insert("renderer_crashes".into(), json!(*crashes));
                                                 }
                                             }
                                         }
@@ -1469,6 +1542,7 @@ fn run_event_loop(
                                 let w = action.get("width").and_then(Value::as_u64).unwrap_or(1100) as u32;
                                 let h = action.get("height").and_then(Value::as_u64).unwrap_or(720) as u32;
                                 if let Some(main_slot) = wm.slots.get("main") {
+                                    main_slot.window.set_min_inner_size(None::<LogicalSize<u32>>);
                                     main_slot.window.set_inner_size(LogicalSize::new(w, h));
                                 }
                                 let _ = reply.send(SessionReply::ok(json!({ "ok": true, "op": "resize", "width": w, "height": h })));
@@ -1615,6 +1689,9 @@ fn update_shared(
     if let Ok(mut reqs) = g.failed_requests.lock() {
         reqs.clear();
     }
+    if let Ok(mut crashes) = g.renderer_crashes.lock() {
+        crashes.clear();
+    }
     Ok(g.reload_epoch)
 }
 
@@ -1706,6 +1783,14 @@ fn load_main_page(
 
 #[cfg(feature = "dev-cli")]
 fn describe_stuck_page(shared: &Arc<RwLock<SharedAppState>>) -> String {
+    if let Some(crash) = shared.read().ok().and_then(|g| {
+        g.renderer_crashes
+            .lock()
+            .ok()
+            .and_then(|c| c.last().cloned())
+    }) {
+        return crash;
+    }
     let mut text = format!(
         "the page did not finish starting within {} seconds; a script may be running in an endless loop",
         BOOT_TIMEOUT.as_secs()

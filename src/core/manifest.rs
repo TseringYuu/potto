@@ -381,6 +381,21 @@ impl AppManifest {
         Self::load_internal(dir, true)
     }
 
+    /// Returns true if `app.toml` explicitly declares `min_width` or `min_height` under `[window]`,
+    /// distinguishing an app's intentional minimum resizable viewport contract from serde's 320x240 floor.
+    #[cfg(feature = "dev-cli")]
+    pub fn has_explicit_min_window_size(dir: &Path) -> bool {
+        let Ok(raw) = fs::read_to_string(dir.join("app.toml")) else {
+            return false;
+        };
+        let Ok(doc) = toml::from_str::<toml::Table>(&raw) else {
+            return false;
+        };
+        doc.get("window")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|w| w.contains_key("min_width") || w.contains_key("min_height"))
+    }
+
     /// Loads and validates `app.toml` without requiring the `entry` file to exist yet
     /// (used by `potto add` / `potto sync` before initial scaffolding).
     #[cfg(feature = "dev-cli")]

@@ -64,6 +64,20 @@ pub enum ParsedPredicate {
     FailedRequestsZero,
     NoOverflow,
     JsExpr(String),
+    Negate(Box<ParsedPredicate>),
+}
+
+fn strip_negation_prefix(s: &str) -> Option<&str> {
+    if let Some(rest) = s.strip_prefix('!') {
+        return Some(rest.trim_start());
+    }
+    if s.len() > 3 && s[..3].eq_ignore_ascii_case("not") {
+        let tail = &s[3..];
+        if tail.starts_with(char::is_whitespace) || tail.starts_with('(') {
+            return Some(tail.trim_start());
+        }
+    }
+    None
 }
 
 pub fn parse_predicate(raw: &str) -> Result<ParsedPredicate> {
@@ -86,20 +100,22 @@ pub fn parse_predicate(raw: &str) -> Result<ParsedPredicate> {
         return Ok(ParsedPredicate::FailedRequestsZero);
     }
 
-    // `!exists('#sel')`, `!visible('#sel')`, `!has_class('#sel', 'cls')`
-    if let Some(neg) = s.strip_prefix('!') {
-        let inner = neg.trim();
-        if let Some(arg) = strip_call(inner, "exists") {
-            return Ok(ParsedPredicate::NotExists(unquote(arg)));
+    // `!exists('#sel')`, `not visible('#sel')`, `!has_class('#sel', 'cls')`, `not clickable('#sel')`, etc.
+    if let Some(inner) = strip_negation_prefix(s) {
+        if inner.is_empty() {
+            bail!("empty negated predicate: '{s}'");
         }
-        if let Some(arg) = strip_call(inner, "visible") {
-            return Ok(ParsedPredicate::NotVisible(unquote(arg)));
-        }
-        if let Some(args) = strip_call(inner, "has_class") {
-            let (sel, cls) = split_two_args(args)
-                .ok_or_else(|| anyhow!("has_class expects 2 args (selector, class): {s}"))?;
-            return Ok(ParsedPredicate::HasClass(unquote(sel), unquote(cls), false));
-        }
+        return match parse_predicate(inner)? {
+            ParsedPredicate::Exists(sel) => Ok(ParsedPredicate::NotExists(sel)),
+            ParsedPredicate::NotExists(sel) => Ok(ParsedPredicate::Exists(sel)),
+            ParsedPredicate::Visible(sel) => Ok(ParsedPredicate::NotVisible(sel)),
+            ParsedPredicate::NotVisible(sel) => Ok(ParsedPredicate::Visible(sel)),
+            ParsedPredicate::HasClass(sel, cls, exp) => {
+                Ok(ParsedPredicate::HasClass(sel, cls, !exp))
+            }
+            ParsedPredicate::Negate(double_inner) => Ok(*double_inner),
+            other => Ok(ParsedPredicate::Negate(Box::new(other))),
+        };
     }
     if let Some(arg) = strip_call(s, "not_exists") {
         return Ok(ParsedPredicate::NotExists(unquote(arg)));
@@ -479,26 +495,56 @@ pub fn run_contract(
     let mut prev_style_keys = BTreeSet::new();
     let mut prev_rect_sels = BTreeSet::new();
 
-    let mut collect_prev = |pred: &ParsedPredicate| match pred {
-        ParsedPredicate::NumberCmpPrev(_, _, prev_sel, _) => {
-            prev_num_sels.insert(prev_sel.clone());
+    fn collect_prev_rec(
+        pred: &ParsedPredicate,
+        prev_num_sels: &mut BTreeSet<String>,
+        prev_cnt_sels: &mut BTreeSet<String>,
+        prev_txt_sels: &mut BTreeSet<String>,
+        prev_attr_keys: &mut BTreeSet<(String, String)>,
+        prev_style_keys: &mut BTreeSet<(String, String)>,
+        prev_rect_sels: &mut BTreeSet<String>,
+    ) {
+        match pred {
+            ParsedPredicate::NumberCmpPrev(_, _, prev_sel, _) => {
+                prev_num_sels.insert(prev_sel.clone());
+            }
+            ParsedPredicate::CountCmpPrev(_, _, prev_sel, _) => {
+                prev_cnt_sels.insert(prev_sel.clone());
+            }
+            ParsedPredicate::TextCmpPrev(_, _, prev_sel) => {
+                prev_txt_sels.insert(prev_sel.clone());
+            }
+            ParsedPredicate::AttrCmpPrev(_, _, _, ps, pa) => {
+                prev_attr_keys.insert((ps.clone(), pa.clone()));
+            }
+            ParsedPredicate::StyleCmpPrev(_, _, _, ps, pp) => {
+                prev_style_keys.insert((ps.clone(), pp.clone()));
+            }
+            ParsedPredicate::Moved(sel) => {
+                prev_rect_sels.insert(sel.clone());
+            }
+            ParsedPredicate::Negate(inner) => collect_prev_rec(
+                inner,
+                prev_num_sels,
+                prev_cnt_sels,
+                prev_txt_sels,
+                prev_attr_keys,
+                prev_style_keys,
+                prev_rect_sels,
+            ),
+            _ => {}
         }
-        ParsedPredicate::CountCmpPrev(_, _, prev_sel, _) => {
-            prev_cnt_sels.insert(prev_sel.clone());
-        }
-        ParsedPredicate::TextCmpPrev(_, _, prev_sel) => {
-            prev_txt_sels.insert(prev_sel.clone());
-        }
-        ParsedPredicate::AttrCmpPrev(_, _, _, ps, pa) => {
-            prev_attr_keys.insert((ps.clone(), pa.clone()));
-        }
-        ParsedPredicate::StyleCmpPrev(_, _, _, ps, pp) => {
-            prev_style_keys.insert((ps.clone(), pp.clone()));
-        }
-        ParsedPredicate::Moved(sel) => {
-            prev_rect_sels.insert(sel.clone());
-        }
-        _ => {}
+    }
+    let mut collect_prev = |pred: &ParsedPredicate| {
+        collect_prev_rec(
+            pred,
+            &mut prev_num_sels,
+            &mut prev_cnt_sels,
+            &mut prev_txt_sels,
+            &mut prev_attr_keys,
+            &mut prev_style_keys,
+            &mut prev_rect_sels,
+        );
     };
     for (_, pred) in &parsed_ens {
         collect_prev(pred);
@@ -714,6 +760,7 @@ pub fn run_fuzz(
     )?;
     let known_runtime_errors = count_runtime_errors(&base_rep.data);
     let known_failed_reqs = count_failed_requests(&base_rep.data);
+    let known_layout_sigs = collect_fuzz_layout_signatures(&base_rep.data);
 
     for step in 1..=steps {
         let (insp, _) = client::ensure_session_and_send(
@@ -906,18 +953,20 @@ pub fn run_fuzz(
             });
         }
 
-        if profile == VerifyProfile::Strict {
-            let bad_overlap = post
-                .data
-                .get("layout_issues")
-                .and_then(Value::as_array)
-                .and_then(|arr| {
-                    arr.iter().find(|i| {
-                        i.get("code").and_then(Value::as_str) == Some("ELEMENT_OVERLAP")
-                            && i.get("intentional_overlay").and_then(Value::as_bool) != Some(true)
-                    })
-                });
-            if let Some(ov) = bad_overlap {
+        if profile != VerifyProfile::Migrated {
+            if let Some((code, issue)) =
+                find_new_fuzz_layout_blocker(&post.data, &known_layout_sigs)
+            {
+                let rule = if code == "ELEMENT_OVERLAP" {
+                    "fuzz.layout_overlap"
+                } else {
+                    "fuzz.layout_regression"
+                };
+                let profile_flag = if profile == VerifyProfile::Strict {
+                    "--profile strict "
+                } else {
+                    ""
+                };
                 return Ok(FuzzOutcome {
                     ok: false,
                     seed,
@@ -926,7 +975,7 @@ pub fn run_fuzz(
                     duration_ms: started.elapsed().as_millis(),
                     trace,
                     counterexample: Some(Finding {
-                        rule: "fuzz.layout_overlap".into(),
+                        rule: rule.into(),
                         severity: Severity::Blocker,
                         layer: "fuzz".into(),
                         file: None,
@@ -935,9 +984,11 @@ pub fn run_fuzz(
                         selector: Some(ref_id.clone()),
                         viewport: None,
                         message: format!(
-                            "Fuzz step #{step} ({op} {ref_id}) produced interactive overlap: {ov}"
+                            "Fuzz step #{step} ({op} {ref_id}) produced layout regression ({code}): {issue}"
                         ),
-                        hint: Some(format!("Replay with `potto verify --profile strict --fuzz {step} --seed {seed}`.")),
+                        hint: Some(format!(
+                            "Replay with `potto verify {profile_flag}--fuzz {step} --seed {seed}`."
+                        )),
                     }),
                 });
             }
@@ -953,6 +1004,68 @@ pub fn run_fuzz(
         trace,
         counterexample: None,
     })
+}
+
+fn fuzz_layout_issue_signature(issue: &Value) -> Option<(&'static str, String)> {
+    let code = issue.get("code").and_then(Value::as_str)?;
+    match code {
+        "ELEMENT_OVERLAP"
+            if issue.get("intentional_overlay").and_then(Value::as_bool) != Some(true) =>
+        {
+            let sels = issue
+                .get("selectors")
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            Some(("ELEMENT_OVERLAP", format!("ELEMENT_OVERLAP:{sels}")))
+        }
+        "TITLEBAR_OCCLUSION" => {
+            let sel = issue
+                .get("selector")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            Some(("TITLEBAR_OCCLUSION", format!("TITLEBAR_OCCLUSION:{sel}")))
+        }
+        "VIEWPORT_OVERFLOW" => {
+            let sel = issue
+                .get("selector")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let axis = issue.get("axis").and_then(Value::as_str).unwrap_or("x");
+            Some((
+                "VIEWPORT_OVERFLOW",
+                format!("VIEWPORT_OVERFLOW:{axis}:{sel}"),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn collect_fuzz_layout_signatures(report: &Value) -> BTreeSet<String> {
+    report
+        .get("layout_issues")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(fuzz_layout_issue_signature)
+                .map(|(_, sig)| sig)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn find_new_fuzz_layout_blocker<'a>(
+    report: &'a Value,
+    baseline: &BTreeSet<String>,
+) -> Option<(&'static str, &'a Value)> {
+    let arr = report.get("layout_issues")?.as_array()?;
+    for issue in arr {
+        if let Some((code, sig)) = fuzz_layout_issue_signature(issue) {
+            if !baseline.contains(&sig) {
+                return Some((code, issue));
+            }
+        }
+    }
+    None
 }
 
 fn next_u64(state: &mut u64) -> u64 {
@@ -1676,15 +1789,45 @@ return res === true;"#
             })
         }
         ParsedPredicate::NoOverflow => {
-            let val = eval_in_page(
+            let (insp, _) = client::ensure_session_and_send(
                 app_dir,
-                r#"return Math.max(0, Math.round((document.documentElement?.scrollWidth || window.innerWidth) - window.innerWidth));"#,
+                true,
+                SessionCommand::Inspect { screenshot: None },
             )?;
-            let n = val.as_u64().unwrap_or(0);
+            let vp_x = insp
+                .data
+                .get("window")
+                .and_then(|w| w.get("viewport_overflow_x"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let overflow_issues: Vec<Value> = insp
+                .data
+                .get("layout_issues")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|i| {
+                            matches!(
+                                i.get("code").and_then(Value::as_str),
+                                Some("VIEWPORT_OVERFLOW" | "TITLEBAR_OCCLUSION")
+                            )
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let ok = vp_x <= 2 && overflow_issues.is_empty();
             Ok(PredicateOutcome {
                 predicate: raw.into(),
-                ok: n == 0,
-                actual: Some(json!(n)),
+                ok,
+                actual: if ok {
+                    Some(json!(0))
+                } else {
+                    Some(json!({
+                        "viewport_overflow_x": vp_x,
+                        "issues": overflow_issues,
+                    }))
+                },
                 error: None,
             })
         }
@@ -1696,6 +1839,15 @@ return res === true;"#
                 ok,
                 actual: Some(val),
                 error: None,
+            })
+        }
+        ParsedPredicate::Negate(inner) => {
+            let sub = eval_predicate(app_dir, raw, inner, prev)?;
+            Ok(PredicateOutcome {
+                predicate: raw.into(),
+                ok: !sub.ok,
+                actual: sub.actual,
+                error: sub.error,
             })
         }
     }
@@ -1879,6 +2031,22 @@ mod tests {
         assert_eq!(
             parse_predicate("!has_class('#modal', 'open')").unwrap(),
             ParsedPredicate::HasClass("#modal".into(), "open".into(), false)
+        );
+        assert_eq!(
+            parse_predicate("not visible('#modal')").unwrap(),
+            ParsedPredicate::NotVisible("#modal".into())
+        );
+        assert_eq!(
+            parse_predicate("not exists('#spinner')").unwrap(),
+            ParsedPredicate::NotExists("#spinner".into())
+        );
+        assert_eq!(
+            parse_predicate("not has_class('#modal', 'open')").unwrap(),
+            ParsedPredicate::HasClass("#modal".into(), "open".into(), false)
+        );
+        assert_eq!(
+            parse_predicate("not clickable('#disabled-btn')").unwrap(),
+            ParsedPredicate::Negate(Box::new(ParsedPredicate::Clickable("#disabled-btn".into())))
         );
         assert_eq!(
             parse_predicate("img_loaded('#hero-img')").unwrap(),

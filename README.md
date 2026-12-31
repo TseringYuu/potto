@@ -21,7 +21,7 @@
   <a href="#everyday-usage">Everyday Usage</a> ·
   <a href="#compare">Compare</a> ·
   <a href="https://potto.aiware.store/llms.txt">CLI &amp; MCP Docs (llms.txt)</a> ·
-  <a href="docs/compatibility.md">Compatibility (16/16)</a> ·
+  <a href="docs/compatibility.md">Compatibility (22/22)</a> ·
   <a href="README.zh-CN.md" lang="zh-CN">简体中文</a>
 </p>
 
@@ -69,7 +69,7 @@ Tell your AI agent what you want — no bundler configs, no CLI flags to memoriz
 | **Replicate a reference app** | *"Use potto to build an offline local-first Excalidraw-style whiteboard with PNG/SVG export, verified by `potto.verify.toml`."* |
 | **Verify & ship cross-platform** | *"Run `potto verify` on `./my-app`, fix any failing invariants or contracts, then pack signed macOS `.dmg`, Windows installer, and static Web."* |
 
-> Detailed guides for humans & agents: **[CLI & MCP Reference (`llms.txt`)](llms.txt)** · **[Architecture](docs/architecture.md)** · **[Compatibility (16/16)](docs/compatibility.md)** · **[External Plugins](docs/plugins.md)**
+> Detailed guides for humans & agents: **[CLI & MCP Reference (`llms.txt`)](llms.txt)** · **[Architecture](docs/architecture.md)** · **[Compatibility (22/22)](docs/compatibility.md)** · **[External Plugins](docs/plugins.md)**
 
 ## Compare
 
@@ -82,7 +82,7 @@ Tell your AI agent what you want — no bundler configs, no CLI flags to memoriz
 | **AI verification loop** | External (Playwright) | External | **Built-in headless `eval` + `verify` + MCP** |
 | **Native backend** | Node.js + C++ addons | Custom Rust | **`potto:sys` (FS/watch, SQLite, PTY, sidecars)** |
 
-<sub><sup>*</sup>Like Tauri, <code>potto</code> reuses the OS WebView (WKWebView on macOS, WebView2 on Windows); bundle sizes exclude the system WebView. Dual-OS verified across 38 real-world apps, 160 contracts, and 16/16 open-source libraries on macOS &amp; Windows 11.</sub>
+<sub><sup>*</sup>Like Tauri, <code>potto</code> reuses the OS WebView (WKWebView on macOS, WebView2 on Windows); bundle sizes exclude the system WebView. Dual-OS verified across 44 real-world apps, 175+ contracts, and 22/22 open-source UI, data, 3D, and 2D game/physics libraries on macOS &amp; Windows 11.</sub>
 
 ## Community
 

@@ -21,7 +21,7 @@
   <a href="#日常使用">日常使用</a> ·
   <a href="#对比">对比</a> ·
   <a href="https://potto.aiware.store/llms.txt">详细命令与 MCP 文档</a> ·
-  <a href="docs/compatibility.md">生态兼容 (16/16)</a> ·
+  <a href="docs/compatibility.md">生态兼容 (22/22)</a> ·
   <a href="README.md">English</a>
 </p>
 
@@ -69,7 +69,7 @@ Agent 会在后台自动跑完整个闭环（Apple Silicon macOS 实测）：
 | **复刻参考应用** | 「用 potto 复刻一个本地离线的 Excalidraw 风格白板，支持 PNG/SVG 导出并用 `potto.verify.toml` 契约验收。」 |
 | **契约验收与多端发布** | 「对 `./my-app` 运行 `potto verify`，自动修复失败的 UI 公理或行为契约，然后打包签名 macOS `.dmg`、Windows 安装包与静态 Web。」 |
 
-> 详细命令与技术文档：**[完整 CLI / MCP 手册（`llms.txt`）](llms.txt)** · **[架构文档](docs/architecture.md)** · **[生态兼容矩阵 (16/16)](docs/compatibility.md)** · **[外部插件协议](docs/plugins.md)**
+> 详细命令与技术文档：**[完整 CLI / MCP 手册（`llms.txt`）](llms.txt)** · **[架构文档](docs/architecture.md)** · **[生态兼容矩阵 (22/22)](docs/compatibility.md)** · **[外部插件协议](docs/plugins.md)**
 
 ## 对比
 
@@ -82,7 +82,7 @@ Agent 会在后台自动跑完整个闭环（Apple Silicon macOS 实测）：
 | **AI 自动化验收闭环** | 需外挂 Playwright | 需外挂外部工具 | **内置无头 `eval` + `verify` + MCP** |
 | **原生后端能力** | Node.js + C++ 原生模块 | 自定义 Rust 代码 | **`potto:sys`（文件/监听、SQLite、PTY、Sidecar）** |
 
-<sub><sup>*</sup>与 Tauri 一致，<code>potto</code> 复用操作系统自带 WebView（macOS WKWebView / Windows WebView2），上述包体积不含系统 WebView。已在 macOS 与 Windows 11 双端实测通过 38 个真实应用、160 项契约与 16/16 主流开源库。</sub>
+<sub><sup>*</sup>与 Tauri 一致，<code>potto</code> 复用操作系统自带 WebView（macOS WKWebView / Windows WebView2），上述包体积不含系统 WebView。已在 macOS 与 Windows 11 双端实测通过 44 个真实应用、175+ 项契约与 22/22 主流开源 UI、数据可视化、3D 与 2D 游戏/物理引擎库。</sub>
 
 ## 社区与友链
 

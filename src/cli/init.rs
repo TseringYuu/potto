@@ -506,7 +506,7 @@ html, body {
 
 .titlebar {
   height: 40px;
-  padding: 0 16px 0 80px;
+  padding: 0 16px 0 var(--potto-titlebar-safe-left, 80px);
   display: flex;
   align-items: center;
   justify-content: space-between;

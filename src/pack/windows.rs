@@ -789,7 +789,32 @@ impl RuntimeDownload {
                 .user_agent(concat!("potto/", env!("CARGO_PKG_VERSION")))
                 .timeout(std::time::Duration::from_secs(60))
                 .build()?;
-            let runtime = download(&client, &url).await?;
+            let runtime = match download(&client, &url).await {
+                Ok(bytes) => bytes,
+                Err(err) if self.mirror.is_none() && err.to_string().contains("HTTP 404") => {
+                    let cached_hint = dst
+                        .parent()
+                        .and_then(|dir| fs::read_dir(dir).ok())
+                        .and_then(|rd| {
+                            rd.flatten()
+                                .map(|e| e.path())
+                                .find(|p| {
+                                    p.extension().and_then(|s| s.to_str()) == Some("exe")
+                                        && p.file_name()
+                                            .and_then(|n| n.to_str())
+                                            .is_some_and(|n| n.starts_with("potto-runtime-"))
+                                })
+                        })
+                        .map(|p| format!(" (cached runtime found at `{}` — pass `--runtime {}` for local testing)", p.display(), p.display()))
+                        .unwrap_or_default();
+                    bail!(
+                        "GitHub Release v{} does not have a published Windows runtime stub yet ({url} returned HTTP 404). \
+                         When running an unreleased local build, provide `--runtime <path/to/potto-runtime.exe>` or set `POTTO_WINDOWS_RUNTIME`{cached_hint}.",
+                        env!("CARGO_PKG_VERSION")
+                    );
+                }
+                Err(err) => return Err(err),
+            };
             let expected = match &self.sha256 {
                 Some(sha256) => sha256.to_ascii_lowercase(),
                 None => {

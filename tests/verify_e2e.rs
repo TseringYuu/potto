@@ -2572,3 +2572,372 @@ fn e2e_48_nobody_waits_for_the_session_that_a_command_leaves_behind() {
     let answer: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"));
     assert_eq!(answer["cold_start"], true, "{answer}");
 }
+
+#[test]
+fn e2e_49_overlay_titlebar_traffic_light_occlusion_and_safe_area_css() {
+    let app = TempApp::new("overlay-titlebar");
+    app.write_manifest("titlebar = \"overlay\"\n");
+    app.write(
+        "index.html",
+        &base_html(
+            r#"
+<header id="hdr" data-potto-drag-region style="height:40px;padding:6px 12px;display:flex;align-items:center;gap:8px;">
+  <button id="btn-prev" type="button" style="width:30px;height:28px;">←</button>
+  <span>Level 1</span>
+</header>
+<main style="padding:20px;"><h1>Overlay Collision</h1></main>
+"#,
+            "",
+        ),
+    );
+
+    let (ok, verdict, _) = app.verify_json(&[]);
+    assert!(
+        !ok,
+        "overlay traffic-light button collision must fail standard verify: {verdict}"
+    );
+    let rules = blocker_rules(&verdict);
+    assert!(
+        rules.iter().any(|r| r == "ui.titlebar_occlusion"),
+        "expected ui.titlebar_occlusion blocker, got: {rules:?} ({verdict})"
+    );
+
+    // Padding left beyond the traffic-light safe zone resolves the blocker cleanly.
+    app.write(
+        "index.html",
+        &base_html(
+            r#"
+<header id="hdr" data-potto-drag-region style="height:40px;padding:6px 16px 6px var(--potto-titlebar-safe-left, 80px);display:flex;align-items:center;gap:8px;">
+  <button id="btn-prev" type="button" style="width:30px;height:28px;">←</button>
+  <span id="safe-probe">Level 1</span>
+</header>
+<main style="padding:20px;"><h1>Overlay Safe</h1></main>
+"#,
+            if cfg!(target_os = "macos") {
+                ""
+            } else {
+                "<style>:root { --potto-titlebar-safe-left: 80px; }</style>"
+            },
+        ),
+    );
+    if cfg!(target_os = "macos") {
+        app.write(
+            "potto.verify.toml",
+            r#"[[contract]]
+name = "macos_safe_area_vars_injected"
+ensures = [
+  "js(getComputedStyle(document.documentElement).getPropertyValue('--potto-titlebar-safe-left').trim() === '78px')",
+  "js(getComputedStyle(document.documentElement).getPropertyValue('--potto-titlebar-safe-top').trim() === '38px')",
+]
+"#,
+        );
+    }
+    let (ok2, verdict2, _) = app.verify_json(&[]);
+    assert!(ok2, "padded overlay header should pass: {verdict2}");
+}
+
+#[test]
+fn e2e_50_fixed_desktop_shell_vertical_and_clipped_canvas_overflow_caught_in_standard() {
+    let app = TempApp::new("vertical-overflow");
+    app.write(
+        "index.html",
+        &base_html(
+            r##"
+<div class="shell">
+  <header class="top"><span>Stage 1</span></header>
+  <div class="stage">
+    <canvas id="game" width="760" height="600" style="width:760px;height:600px;background:#1e293b;"></canvas>
+  </div>
+  <footer class="bottom">
+    <span id="sub">Find the 1-pixel flaw</span>
+    <button id="skip-btn" type="button">Skip</button>
+  </footer>
+</div>
+<script type="module">
+  const ctx = document.getElementById("game").getContext("2d");
+  ctx.fillStyle = "#38bdf8";
+  ctx.fillRect(20, 20, 200, 140);
+</script>
+"##,
+            r#"<style>
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+.shell { height: 100%; display: flex; flex-direction: column; gap: 10px; padding: 12px; overflow: hidden; box-sizing: border-box; }
+.top, .bottom { flex-shrink: 0; height: 36px; display: flex; align-items: center; justify-content: space-between; }
+.stage { flex: 1 1 auto; display: flex; align-items: center; justify-content: center; }
+</style>"#,
+        ),
+    );
+    app.write(
+        "potto.verify.toml",
+        r#"[[contract]]
+name = "must_not_overflow"
+ensures = ["no_overflow"]
+"#,
+    );
+
+    let (ok, verdict, _) = app.verify_json(&[]);
+    assert!(
+        !ok,
+        "vertical overflow in 100% overflow:hidden shell must block standard verify: {verdict}"
+    );
+    let rules = blocker_rules(&verdict);
+    assert!(
+        rules.iter().any(|r| r == "ui.no_overflow"),
+        "expected ui.no_overflow blocker, got: {rules:?} ({verdict})"
+    );
+    assert!(
+        rules.iter().any(|r| r == "contract.must_not_overflow"),
+        "no_overflow predicate must also catch vertical desktop overflow: {rules:?}"
+    );
+
+    // Constraining canvas height so bottom bar stays inside the 640px window passes cleanly.
+    app.write(
+        "index.html",
+        &base_html(
+            r##"
+<div class="shell">
+  <header class="top"><span>Stage 1</span></header>
+  <div class="stage">
+    <canvas id="game" width="760" height="480" style="width:760px;height:480px;background:#1e293b;"></canvas>
+  </div>
+  <footer class="bottom">
+    <span id="sub">Find the 1-pixel flaw</span>
+    <button id="skip-btn" type="button">Skip</button>
+  </footer>
+</div>
+<script type="module">
+  const ctx = document.getElementById("game").getContext("2d");
+  ctx.fillStyle = "#38bdf8";
+  ctx.fillRect(20, 20, 200, 140);
+</script>
+"##,
+            r#"<style>
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+.shell { height: 100%; display: flex; flex-direction: column; gap: 10px; padding: 12px; overflow: hidden; box-sizing: border-box; }
+.top, .bottom { flex-shrink: 0; height: 36px; display: flex; align-items: center; justify-content: space-between; }
+.stage { flex: 1 1 0; min-height: 0; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+</style>"#,
+        ),
+    );
+    let (ok2, verdict2, _) = app.verify_json(&[]);
+    assert!(ok2, "constrained shell must pass: {verdict2}");
+}
+
+#[test]
+fn e2e_51_horizontal_overflow_inside_overflow_hidden_body_not_silenced() {
+    let app = TempApp::new("hidden-body-x-overflow");
+    app.write(
+        "index.html",
+        &base_html(
+            r#"
+<div style="display:flex;flex-wrap:nowrap;gap:20px;padding:16px;">
+  <div style="flex:0 0 920px;height:40px;background:#1e293b;">Spacer</div>
+  <button id="chopped-btn" type="button" style="flex:0 0 140px;height:40px;">Chopped Action</button>
+</div>
+"#,
+            "<style>html, body { margin: 0; overflow: hidden; }</style>",
+        ),
+    );
+
+    let (ok, verdict, _) = app.verify_json(&[]);
+    assert!(
+        !ok,
+        "button chopped horizontally by body overflow:hidden must fail standard: {verdict}"
+    );
+    assert!(
+        blocker_rules(&verdict)
+            .iter()
+            .any(|r| r == "ui.no_overflow"),
+        "verdict={verdict}"
+    );
+
+    // Migrated profile keeps layout overflow non-blocking for legacy apps.
+    let (ok_mig, verdict_mig, _) = app.verify_json(&["--profile", "migrated"]);
+    assert!(
+        ok_mig,
+        "migrated profile must keep overflow advisory: {verdict_mig}"
+    );
+}
+
+#[test]
+fn e2e_52_resizable_window_auto_audits_explicit_min_width_and_min_height() {
+    let app = TempApp::new("auto-min-viewport");
+    app.write_manifest("min_width = 520\nmin_height = 480\nresizable = true\n");
+    app.write(
+        "index.html",
+        &base_html(
+            r#"
+<main style="padding:16px;">
+  <div id="fixed-toolbar" style="width:680px;height:44px;background:#334155;color:#fff;display:flex;align-items:center;padding:0 12px;">
+    Fixed 680px toolbar fits 960px but overflows promised 520px min_width
+  </div>
+</main>
+"#,
+            "",
+        ),
+    );
+
+    let (ok, verdict, _) = app.verify_json(&[]);
+    assert!(
+        !ok,
+        "explicit min_width=520 overflow must fail automatic secondary viewport pass: {verdict}"
+    );
+    let vps = verdict["viewports"].as_array().expect("viewports array");
+    assert_eq!(vps.len(), 2, "expected 960x640 + 520x480 passes: {vps:?}");
+    assert_eq!(vps[0]["viewport"], "960x640");
+    assert_eq!(vps[0]["blockers"], 0, "primary viewport is clean: {vps:?}");
+    assert_eq!(vps[1]["viewport"], "520x480");
+    assert!(
+        vps[1]["blockers"].as_u64().unwrap_or(0) >= 1,
+        "min viewport must report blocker: {vps:?}"
+    );
+}
+
+#[test]
+fn e2e_53_fuzz_catches_newly_introduced_layout_overlap_in_standard() {
+    let app = TempApp::new("fuzz-layout-regression");
+    app.write(
+        "index.html",
+        &base_html(
+            r#"
+<main style="padding:20px;">
+  <button id="open-bad" type="button">Open Broken Panel</button>
+  <div id="panel" style="display:none;position:relative;margin-top:20px;height:60px;">
+    <button id="a" type="button" style="position:absolute;left:10px;top:10px;width:120px;height:36px;">Action A</button>
+    <button id="b" type="button" style="position:absolute;left:30px;top:14px;width:120px;height:36px;">Action B</button>
+  </div>
+</main>
+<script type="module">
+  document.getElementById("open-bad").addEventListener("click", () => {
+    document.getElementById("panel").style.display = "block";
+  });
+</script>
+"#,
+            "",
+        ),
+    );
+
+    let (ok, verdict, _) = app.verify_json(&["--fuzz", "3", "--seed", "7"]);
+    assert!(
+        !ok,
+        "fuzz must catch newly revealed interactive overlap in standard profile: {verdict}"
+    );
+    assert!(
+        blocker_rules(&verdict)
+            .iter()
+            .any(|r| r == "fuzz.layout_overlap"),
+        "verdict={verdict}"
+    );
+}
+
+#[test]
+fn e2e_54_contract_not_syntax_and_inspect_wait_ms() {
+    let app = TempApp::new("not-predicates-and-inspect-wait");
+    app.write(
+        "index.html",
+        &base_html(
+            r#"
+<main style="padding:20px;">
+  <button id="disabled-btn" type="button" disabled>Locked</button>
+  <div id="drawer" class="panel" style="display:none;">Hidden Drawer</div>
+  <div id="mount-slot"></div>
+</main>
+<script type="module">
+  setTimeout(() => {
+    const badge = document.createElement("button");
+    badge.id = "late-btn";
+    badge.textContent = "Ready After 120ms";
+    document.getElementById("mount-slot").appendChild(badge);
+  }, 120);
+</script>
+"#,
+            "",
+        ),
+    );
+    app.write(
+        "potto.verify.toml",
+        r##"[[contract]]
+name = "english_not_predicates"
+requires = [
+  "not visible('#drawer')",
+  "not exists('#nonexistent')",
+  "not has_class('#drawer', 'open')",
+  "not clickable('#disabled-btn')",
+]
+actions = [{ op = "wait_for", target = "#late-btn", timeout_ms = 1500 }]
+ensures = ["visible('#late-btn')", "clickable('#late-btn')"]
+"##,
+    );
+
+    let (ok, verdict, _) = app.verify_json(&[]);
+    assert!(ok, "not predicates should pass cleanly: {verdict}");
+
+    let session = Session::open(app);
+    let inspected = session.run(&["inspect", ".", "--wait-ms", "260", "--json"]);
+    let has_late = inspected["interactive_targets"]
+        .as_array()
+        .map(|arr| arr.iter().any(|t| t["selector"] == "#late-btn"))
+        .unwrap_or(false);
+    assert!(
+        has_late,
+        "potto inspect --wait-ms 260 must observe #late-btn: {inspected}"
+    );
+}
+
+#[test]
+fn e2e_55_true_negative_offscreen_css_carousel_and_collapsed_accordion_no_false_overflow() {
+    let app = TempApp::new("carousel-accordion-clean");
+    app.write(
+        "index.html",
+        &base_html(
+            r#"
+<div class="app-shell">
+  <div class="bg-orb" style="position:absolute;right:-200px;bottom:-180px;width:420px;height:420px;pointer-events:none;background:rgba(99,102,241,0.15);"></div>
+  <h1>Clean Fixed Shell</h1>
+  <div class="carousel" style="width:360px;height:80px;overflow:hidden;position:relative;">
+    <div class="track" style="display:flex;width:720px;transform:translateX(-360px);">
+      <div style="width:360px;flex-shrink:0;"><button id="slide-1" type="button">Slide 1</button></div>
+      <div style="width:360px;flex-shrink:0;"><button id="slide-2" type="button">Slide 2</button></div>
+    </div>
+  </div>
+  <div class="accordion-closed" style="max-height:0;overflow:hidden;">
+    <button id="acc-btn" type="button">Collapsed Action</button>
+  </div>
+</div>
+"#,
+            r#"<style>
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+.app-shell { position: relative; width: 100%; height: 100%; padding: 24px; overflow: hidden; box-sizing: border-box; }
+</style>"#,
+        ),
+    );
+
+    let (ok, verdict, _) = app.verify_json(&["--profile", "strict"]);
+    assert!(
+        ok,
+        "offscreen CSS-translated carousel slide, collapsed 0px accordion, and pointer-events:none orb must NOT trigger false overflow even in strict: {verdict}"
+    );
+}
+
+#[test]
+fn e2e_56_potto_init_starter_passes_dual_viewport_and_overlay_audit() {
+    let app = TempApp::new("init-scaffold-verify");
+    fs::remove_file(app.path().join("app.toml")).unwrap();
+    let init_out = app.run_potto(&["init", ".", "--template", "ts", "--no-sync", "--json"]);
+    assert!(
+        init_out.status.success(),
+        "potto init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let (ok, verdict, _) = app.verify_json(&[]);
+    assert!(
+        ok,
+        "potto init starter template must pass dual-viewport + overlay titlebar verify out of the box: {verdict}"
+    );
+    let vps = verdict["viewports"].as_array().unwrap();
+    assert_eq!(
+        vps.len(),
+        2,
+        "starter declares min_width=480, min_height=360: {verdict}"
+    );
+}

@@ -399,8 +399,8 @@ fn cmd_eval(args: &[String]) -> Result<()> {
 }
 
 fn cmd_inspect(args: &[String]) -> Result<()> {
-    let (mut dir, mut dir_set, mut json_mode, mut screenshot) =
-        (PathBuf::from("."), false, false, None);
+    let (mut dir, mut dir_set, mut json_mode, mut screenshot, mut wait_ms) =
+        (PathBuf::from("."), false, false, None, 0u64);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -413,6 +413,13 @@ fn cmd_inspect(args: &[String]) -> Result<()> {
                         .clone(),
                 );
             }
+            "--wait-ms" => {
+                i += 1;
+                wait_ms = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--wait-ms needs integer ms"))?
+                    .parse()?;
+            }
             s if s.starts_with('-') => bail!("unknown flag '{s}' for inspect"),
             s if !dir_set => {
                 dir = PathBuf::from(s);
@@ -421,6 +428,18 @@ fn cmd_inspect(args: &[String]) -> Result<()> {
             s => bail!("unexpected argument '{s}'"),
         }
         i += 1;
+    }
+    let mut rem = wait_ms.min(30_000);
+    while rem > 0 {
+        let chunk = rem.min(4000);
+        let _ = client::ensure_session_and_send(
+            &dir,
+            true,
+            SessionCommand::Act {
+                action: json!({ "op": "wait_ms", "ms": chunk }),
+            },
+        )?;
+        rem -= chunk;
     }
     let (reply, _) =
         client::ensure_session_and_send(&dir, true, SessionCommand::Inspect { screenshot })?;
@@ -1018,7 +1037,7 @@ fn print_subcommand_help(sub: &str) {
         "check" => "USAGE: potto check [dir] [--json]\nValidate app.toml schema, permissions, and JS/JSX/TS/TSX syntax via embedded oxc.",
         "verify" => "USAGE: potto verify [dir] [--profile <migrated|standard|strict>] [--static-only] [--fresh-storage|--keep-storage] [--fuzz <n>] [--seed <u64>] [--screenshot <png>] [--baseline <png>] [--max-diff-pct <f64>] [--diff-out <png>] [--verdict <path>] [--json]\nRun contract-first static + hermetic headless runtime verification, perf probes, optional visual diff against a baseline PNG, and behavioral [[contract]] assertions; writes source-bound .potto/verdict.json.",
         "eval" => "USAGE: potto eval [dir] [--headless|--visible] [--json]\nSnapshot and hot-reload app in a persistent non-focus-stealing WebView session.",
-        "inspect" => "USAGE: potto inspect [dir] [--screenshot <png>] [--json]\nRun Shadow-piercing DOM/ARIA/layout audit and optional native GPU PNG screenshot.",
+        "inspect" => "USAGE: potto inspect [dir] [--screenshot <png>] [--wait-ms <ms>] [--json]\nRun Shadow-piercing DOM/ARIA/layout audit and optional native GPU PNG screenshot.",
         "act" => "USAGE:\n  potto act [--dir <dir>] click (<@ref|css> | --at <x,y>) [--pointer] [--json]\n  potto act [--dir <dir>] pointer-click (<@ref|css> | --at <x,y>) [--json]\n  potto act [--dir <dir>] drag <from-sel|x,y> <to-sel|x,y> [--steps <n>] [--json]\n  potto act [--dir <dir>] type|set <@ref|css> <text> [--json]\n  potto act [--dir <dir>] key <key|chord> [target] [--hold-ms <ms>] [--json]\n  potto act [--dir <dir>] scroll <dx> <dy> [target] [--json]\n  potto act [--dir <dir>] resize <w> <h> [--json]\n  potto act [--dir <dir>] mock-dialog (<path> | --cancel) [--json]\n  potto act [--dir <dir>] eval-js <expr-or-async-body> [--json]",
         "patch" => "USAGE: potto patch [dir] --file <rel> (--target <s> --replace <s> | --content <s> | --content-file <p>) [--atomic|--no-atomic] [--inspect] [--json]\nAtomically edit a file with optional hot-reload/inspect and automatic rollback on failure.",
         "rollback" => "USAGE: potto rollback [dir] [snapshot_id] [--json]\nRestore a snapshot, by default the one before the current state, and hot-reload. The current state is kept as a snapshot too: `backup` in the output is its id.",
@@ -1049,7 +1068,7 @@ USAGE:
   potto check    [dir] [--json]
   potto verify   [dir] [--profile <migrated|standard|strict>] [--static-only] [--fuzz <n>] [--json]
   potto eval     [dir] [--headless|--visible] [--json]
-  potto inspect  [dir] [--screenshot <png>] [--json]
+  potto inspect  [dir] [--screenshot <png>] [--wait-ms <ms>] [--json]
   potto act      [--dir <dir>] <click|type|key|scroll|resize|mock-dialog|eval-js> ... [--json]
   potto patch    [dir] --file <rel> (--target <s> --replace <s> | --content <s>) [--atomic] [--inspect] [--json]
   potto rollback [dir] [snapshot_id] [--json]

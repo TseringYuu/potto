@@ -235,6 +235,11 @@ fn tool_eval(args: &Value) -> Result<Value> {
 
 fn tool_inspect(args: &Value) -> Value {
     let dir = dir_arg(args);
+    let wait_ms = args
+        .get("wait_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(30_000);
     let include_img = args
         .get("include_image")
         .and_then(Value::as_bool)
@@ -255,6 +260,21 @@ fn tool_inspect(args: &Value) -> Value {
                 None
             }
         });
+
+    let mut rem = wait_ms;
+    while rem > 0 {
+        let chunk = rem.min(4000);
+        if let Err(e) = client::ensure_session_and_send(
+            &dir,
+            true,
+            SessionCommand::Act {
+                action: json!({ "op": "wait_ms", "ms": chunk }),
+            },
+        ) {
+            return text_result(&json!({ "ok": false, "error": e.to_string() }), true);
+        }
+        rem -= chunk;
+    }
 
     let res = client::ensure_session_and_send(
         &dir,
@@ -446,7 +466,7 @@ fn tool_definitions() -> Value {
         { "name": "potto_check", "description": "Validate app.toml schema, permissions, and JS/JSX/TS/TSX syntax.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" } } } },
         { "name": "potto_verify", "description": "Run contract-first static + hermetic headless runtime verification (profiles: migrated|standard|strict), perf probes, optional visual diff against a baseline PNG, behavioral [[contract]] assertions, and emit a source-bound .potto/verdict.json receipt.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "profile": { "type": "string", "enum": ["migrated", "standard", "strict"] }, "static_only": { "type": "boolean" }, "fresh_storage": { "type": "boolean" }, "wait_ms": { "type": "integer" }, "fuzz": { "type": "integer" }, "seed": { "type": "integer" }, "screenshot": { "type": "string" }, "initial_screenshot": { "type": "string" }, "baseline": { "type": "string" }, "max_diff_pct": { "type": "number" }, "diff_out": { "type": "string" }, "verdict": { "type": "string" } } } },
         { "name": "potto_eval", "description": "Snapshot and hot-reload app in a persistent non-focus-stealing native WebView session.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "headless": { "type": "boolean" } } } },
-        { "name": "potto_inspect", "description": "Run content-agnostic Shadow-piercing DOM/ARIA/geometry inspection and optional native GPU PNG screenshot.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "screenshot": { "type": "string" }, "include_image": { "type": "boolean" } } } },
+        { "name": "potto_inspect", "description": "Run content-agnostic Shadow-piercing DOM/ARIA/geometry inspection and optional native GPU PNG screenshot.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "screenshot": { "type": "string" }, "wait_ms": { "type": "integer" }, "include_image": { "type": "boolean" } } } },
         { "name": "potto_act", "description": "Drive UI interaction (click, pointer_click, drag, type, key, scroll, resize, mock_dialog, eval_js) using @e refs or CSS selectors.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "action": { "type": "object" } }, "required": ["action"] } },
         { "name": "potto_patch", "description": "Atomically edit an app file, hot-reload, optionally inspect, and auto-rollback on errors.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "file": { "type": "string" }, "target": { "type": "string" }, "replace": { "type": "string" }, "content": { "type": "string" }, "atomic": { "type": "boolean" }, "inspect": { "type": "boolean" } }, "required": ["file"] } },
         { "name": "potto_rollback", "description": "Restore an app snapshot, by default the one before the current state, and hot-reload. The current state is kept as a snapshot too: `backup` in the result is its id.", "inputSchema": { "type": "object", "properties": { "dir": { "type": "string" }, "snapshot_id": { "type": "string" } } } },

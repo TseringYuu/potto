@@ -16,7 +16,7 @@ use wry::{WebView, WebViewExtMacOS};
 thread_local! {
     static IS_WINDOW_NAVIGATION: Cell<bool> = const { Cell::new(true) };
     static QUIT_NEEDS_CONSENT: Cell<bool> = const { Cell::new(false) };
-    static QUIT_PROXY: RefCell<Option<EventLoopProxy<HostEvent>>> = const { RefCell::new(None) };
+    static HOST_PROXY: RefCell<Option<EventLoopProxy<HostEvent>>> = const { RefCell::new(None) };
 }
 
 type DecidePolicy = unsafe extern "C-unwind" fn(
@@ -26,8 +26,10 @@ type DecidePolicy = unsafe extern "C-unwind" fn(
     &WKNavigationAction,
     &Block<dyn Fn(WKNavigationActionPolicy)>,
 );
+type ContentTerminated = unsafe extern "C-unwind" fn(&AnyObject, Sel, &WKWebView);
 
 static WRY_DECIDE_POLICY: OnceLock<DecidePolicy> = OnceLock::new();
+static WRY_CONTENT_TERMINATED: OnceLock<Option<ContentTerminated>> = OnceLock::new();
 
 /// Whether the navigation that wry's handler is being asked about is one of the window. Frames
 /// inside the page and requests for new windows go through the same handler.
@@ -35,26 +37,68 @@ pub fn is_window_navigation() -> bool {
     IS_WINDOW_NAVIGATION.get()
 }
 
-/// Makes [`is_window_navigation`] work. One call covers all web views, which share a class.
-pub fn watch_navigations(webview: &WebView) {
-    if WRY_DECIDE_POLICY.get().is_some() {
-        return;
-    }
+/// Hooks `WKNavigationDelegate` for main-frame navigation detection AND `WebContent` renderer
+/// crash/Jetsam termination observability. One swizzle covers all web views sharing wry's delegate class.
+pub fn watch_navigations(webview: &WebView, proxy: &EventLoopProxy<HostEvent>) {
+    HOST_PROXY.set(Some(proxy.clone()));
     let Some(delegate) = (unsafe { webview.webview().navigationDelegate() }) else {
         return;
     };
     let delegate: &AnyObject = (*delegate).as_ref();
-    let Some(method) = delegate
-        .class()
-        .instance_method(sel!(webView:decidePolicyForNavigationAction:decisionHandler:))
-    else {
-        return;
-    };
-    // SAFETY: both functions have the signature that `WKNavigationDelegate` declares.
-    unsafe {
-        let _ = WRY_DECIDE_POLICY.set(transmute::<Imp, DecidePolicy>(method.implementation()));
-        method.set_implementation(transmute::<DecidePolicy, Imp>(decide_policy));
+    if WRY_DECIDE_POLICY.get().is_none() {
+        if let Some(method) = delegate
+            .class()
+            .instance_method(sel!(webView:decidePolicyForNavigationAction:decisionHandler:))
+        {
+            // SAFETY: both functions have the signature that `WKNavigationDelegate` declares.
+            unsafe {
+                let _ =
+                    WRY_DECIDE_POLICY.set(transmute::<Imp, DecidePolicy>(method.implementation()));
+                method.set_implementation(transmute::<DecidePolicy, Imp>(decide_policy));
+            }
+        }
     }
+    if WRY_CONTENT_TERMINATED.get().is_none() {
+        if let Some(method) = delegate
+            .class()
+            .instance_method(sel!(webViewWebContentProcessDidTerminate:))
+        {
+            unsafe {
+                let _ = WRY_CONTENT_TERMINATED.set(Some(transmute::<Imp, ContentTerminated>(
+                    method.implementation(),
+                )));
+                method.set_implementation(transmute::<ContentTerminated, Imp>(
+                    web_content_terminated,
+                ));
+            }
+        } else {
+            let class: *const AnyClass = delegate.class();
+            unsafe {
+                let _ = WRY_CONTENT_TERMINATED.set(None);
+                class_addMethod(
+                    class.cast_mut(),
+                    sel!(webViewWebContentProcessDidTerminate:),
+                    transmute::<ContentTerminated, Imp>(web_content_terminated),
+                    c"v@:@".as_ptr(),
+                );
+            }
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn web_content_terminated(
+    this: &AnyObject,
+    selector: Sel,
+    webview: &WKWebView,
+) {
+    if let Some(Some(original)) = WRY_CONTENT_TERMINATED.get() {
+        unsafe { original(this, selector, webview) };
+    }
+    HOST_PROXY.with_borrow(|proxy| {
+        if let Some(proxy) = proxy {
+            let _ = proxy.send_event(HostEvent::RendererProcessTerminated);
+        }
+    });
 }
 
 unsafe extern "C-unwind" fn decide_policy(
@@ -81,7 +125,7 @@ pub fn watch_quit(proxy: &EventLoopProxy<HostEvent>) {
     let Some(delegate) = NSApplication::sharedApplication(mtm).delegate() else {
         return;
     };
-    QUIT_PROXY.set(Some(proxy.clone()));
+    HOST_PROXY.set(Some(proxy.clone()));
     let delegate: &AnyObject = (*delegate).as_ref();
     let class: *const AnyClass = delegate.class();
     // SAFETY: the function has the signature that `NSApplicationDelegate` declares and the type
@@ -111,7 +155,7 @@ unsafe extern "C-unwind" fn should_terminate(
     if !QUIT_NEEDS_CONSENT.get() {
         return NSApplicationTerminateReply::TerminateNow;
     }
-    QUIT_PROXY.with_borrow(|proxy| {
+    HOST_PROXY.with_borrow(|proxy| {
         if let Some(proxy) = proxy {
             let _ = proxy.send_event(HostEvent::QuitRequested);
         }

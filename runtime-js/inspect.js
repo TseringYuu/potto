@@ -21,27 +21,53 @@
   const refMap = new Map();
 
   function roundRect(r) {
+    const w = r.width !== undefined ? r.width : (r.right - r.left);
+    const h = r.height !== undefined ? r.height : (r.bottom - r.top);
     return [
       Math.round(r.left),
       Math.round(r.top),
-      Math.round(r.width),
-      Math.round(r.height),
+      Math.round(w),
+      Math.round(h),
     ];
   }
 
-  function isClippedOrScrollableX(el, vw) {
-    let p = el.parentElement;
-    while (p) {
-      const ox = window.getComputedStyle(p).overflowX;
-      if (ox === "auto" || ox === "scroll") return true;
-      if (ox === "hidden" || ox === "clip") {
-        if (p === document.body || p === document.documentElement) return true;
-        if (p.getBoundingClientRect().right <= vw + 2) return true;
-      }
-      if (p === document.documentElement) break;
-      p = p.parentElement;
+  function hasSignificantTranslation(transform) {
+    if (!transform || transform === "none") return false;
+    const m2 = transform.match(/^matrix\(([^)]+)\)$/);
+    if (m2) {
+      const parts = m2[1].split(",").map((v) => parseFloat(v.trim()));
+      return parts.length === 6 && (Math.abs(parts[4]) >= 24 || Math.abs(parts[5]) >= 24);
+    }
+    const m3 = transform.match(/^matrix3d\(([^)]+)\)$/);
+    if (m3) {
+      const parts = m3[1].split(",").map((v) => parseFloat(v.trim()));
+      return parts.length === 16 && (Math.abs(parts[12]) >= 24 || Math.abs(parts[13]) >= 24);
+    }
+    return true;
+  }
+
+  function isOffscreenTranslated(el, rect, boundLeft, boundTop, boundRight, boundBottom, stopAt) {
+    const fullyOutside =
+      rect.right <= boundLeft + 1 ||
+      rect.left >= boundRight - 1 ||
+      rect.bottom <= boundTop + 1 ||
+      rect.top >= boundBottom - 1;
+    if (!fullyOutside) return false;
+    let cur = el;
+    while (cur && cur !== stopAt && cur !== document.documentElement) {
+      const st = window.getComputedStyle(cur);
+      if (hasSignificantTranslation(st.transform)) return true;
+      cur = cur.parentElement;
     }
     return false;
+  }
+
+  function isSelfDragHandle(el, style) {
+    if (el.hasAttribute?.("data-potto-drag-region") || el.hasAttribute?.("data-potto-drag")) {
+      return true;
+    }
+    const region = style.webkitAppRegion || style.getPropertyValue?.("-webkit-app-region")?.trim() || "";
+    return region === "drag";
   }
 
   function isVisibleStyle(style) {
@@ -383,6 +409,17 @@
 
     const vw = window.innerWidth;
     const vh = window.innerHeight;
+    const docEl = document.documentElement;
+    const bodyEl = document.body;
+    const docStyle = docEl ? window.getComputedStyle(docEl) : null;
+    const bodyStyle = bodyEl ? window.getComputedStyle(bodyEl) : null;
+    const rootLockedY = Boolean(
+      (docStyle && (docStyle.overflowY === "hidden" || docStyle.overflowY === "clip")) ||
+      (bodyStyle && (bodyStyle.overflowY === "hidden" || bodyStyle.overflowY === "clip"))
+    );
+    const isOverlayTitlebar =
+      window.__pottoTitlebar === "overlay" &&
+      vw >= (Number(window.__pottoMinDesktopWidth) || 0);
 
     function checkGeometry(el, tag, style, rect, ref, interactive) {
       const w = rect.width;
@@ -435,24 +472,201 @@
 
       if (w <= 0 || h <= 0) return;
 
-      // 2. Horizontal viewport overflow (skip elements clipped/scrolled by an ancestor)
-      if (rect.right > vw + 2 && style.position !== "fixed" && el !== document.body && !isClippedOrScrollableX(el, vw)) {
-        if (layoutIssues.length < 40) {
+      const txt = ownText(el);
+      const hiddenA11y =
+        isVisuallyHidden(el, style, rect) ||
+        el.getAttribute("aria-hidden") === "true" ||
+        el.hasAttribute("inert");
+
+      // 1b. Native overlay titlebar traffic-light collision (`titlebar = "overlay"`, top-left 76x34 zone)
+      if (
+        isOverlayTitlebar &&
+        interactive &&
+        !hiddenA11y &&
+        style.pointerEvents !== "none" &&
+        !el.hasAttribute("data-potto-ignore-titlebar") &&
+        !isSelfDragHandle(el, style) &&
+        !(w >= vw * 0.5 && h >= 80)
+      ) {
+        const vis = clippedRect(el, rect);
+        if (
+          vis.right - vis.left > 1 &&
+          vis.bottom - vis.top > 1 &&
+          vis.left < 74 &&
+          vis.top < 32 &&
+          vis.right > 4 &&
+          vis.bottom > 4 &&
+          layoutIssues.length < 40
+        ) {
           layoutIssues.push({
-            severity: "warn",
-            code: "VIEWPORT_OVERFLOW",
+            severity: "error",
+            code: "TITLEBAR_OCCLUSION",
             ref: ref || null,
             tag,
             id: el.id || null,
             selector: selectorHint(el),
-            overflow_px: Math.round(rect.right - vw),
-            rect: roundRect(rect),
+            rect: roundRect(vis),
           });
         }
       }
 
+      // 2. Desktop horizontal + fixed-shell vertical + non-scrolling overflow:hidden clipping
+      const skipOverflowSubtree =
+        el === document.body ||
+        el === document.documentElement ||
+        hiddenA11y ||
+        el.hasAttribute("data-potto-overflow-ok") ||
+        Boolean(
+          el.closest?.(
+            "[aria-hidden='true'], [inert], [data-potto-overflow-ok], .monaco-editor, .cm-editor, .xterm"
+          )
+        );
+      if (!skipOverflowSubtree) {
+        const mustStayVisible =
+          (interactive && style.pointerEvents !== "none") ||
+          tag === "canvas" ||
+          (txt.length > 0 && style.pointerEvents !== "none");
+        let scrollableX = false;
+        let scrollableY = false;
+        let collapsedClip = false;
+        let containedByHiddenX = false;
+        let nonRootHiddenX = null;
+        let nonRootHiddenY = null;
+
+        let p = el.parentElement;
+        while (p && p !== document.documentElement) {
+          const ps = window.getComputedStyle(p);
+          const pox = ps.overflowX;
+          const poy = ps.overflowY;
+          if (p !== document.body) {
+            if (pox === "auto" || pox === "scroll") {
+              scrollableX = true;
+            } else if (!scrollableX && (pox === "hidden" || pox === "clip")) {
+              const pr = p.getBoundingClientRect();
+              if (pr.width <= 4 || pr.height <= 4) {
+                collapsedClip = true;
+              } else {
+                if (pr.right <= vw + 2 && pr.left >= -2) containedByHiddenX = true;
+                const ellipsisParent = ps.textOverflow === "ellipsis" && ps.whiteSpace === "nowrap";
+                if (
+                  !nonRootHiddenX &&
+                  !ellipsisParent &&
+                  (rect.right > pr.right + 4 || rect.left < pr.left - 4) &&
+                  !isOffscreenTranslated(el, rect, pr.left, pr.top, pr.right, pr.bottom, p)
+                ) {
+                  nonRootHiddenX = {
+                    el: p,
+                    px: Math.round(Math.max(rect.right - pr.right, pr.left - rect.left)),
+                  };
+                }
+              }
+            }
+          }
+          if (poy === "auto" || poy === "scroll") {
+            scrollableY = true;
+          } else if (p !== document.body && !scrollableY && (poy === "hidden" || poy === "clip")) {
+            const pr = p.getBoundingClientRect();
+            if (pr.width <= 4 || pr.height <= 4) {
+              collapsedClip = true;
+            } else if (
+              !nonRootHiddenY &&
+              (rect.bottom > pr.bottom + 4 || rect.top < pr.top - 4) &&
+              !isOffscreenTranslated(el, rect, pr.left, pr.top, pr.right, pr.bottom, p)
+            ) {
+              nonRootHiddenY = {
+                el: p,
+                height: pr.height,
+                px: Math.round(Math.max(rect.bottom - pr.bottom, pr.top - rect.top)),
+              };
+            }
+          }
+          p = p.parentElement;
+        }
+
+        if (!collapsedClip) {
+          if (!scrollableX) {
+            const outViewportX =
+              (rect.right > vw + 2 || rect.left < -2) &&
+              !isOffscreenTranslated(el, rect, 0, 0, vw, vh, document.body);
+            if (outViewportX && (mustStayVisible || (style.position !== "fixed" && !containedByHiddenX))) {
+              const ovX = Math.round(Math.max(rect.right - vw, -rect.left));
+              if (ovX > 2 && layoutIssues.length < 40) {
+                layoutIssues.push({
+                  severity: "warn",
+                  code: "VIEWPORT_OVERFLOW",
+                  axis: "x",
+                  ref: ref || null,
+                  tag,
+                  id: el.id || null,
+                  selector: selectorHint(el),
+                  overflow_px: ovX,
+                  rect: roundRect(rect),
+                });
+              }
+            } else if (
+              nonRootHiddenX &&
+              (interactive || tag === "canvas") &&
+              style.pointerEvents !== "none" &&
+              layoutIssues.length < 40
+            ) {
+              layoutIssues.push({
+                severity: "warn",
+                code: "VIEWPORT_OVERFLOW",
+                axis: "x",
+                clipped_by: selectorHint(nonRootHiddenX.el),
+                ref: ref || null,
+                tag,
+                id: el.id || null,
+                selector: selectorHint(el),
+                overflow_px: nonRootHiddenX.px,
+                rect: roundRect(rect),
+              });
+            }
+          }
+
+          if (!scrollableY && mustStayVisible) {
+            const outViewportY =
+              rootLockedY &&
+              (rect.bottom > vh + 2 || rect.top < -2) &&
+              !isOffscreenTranslated(el, rect, 0, 0, vw, vh, document.body);
+            if (outViewportY) {
+              const ovY = Math.round(Math.max(rect.bottom - vh, -rect.top));
+              if (ovY > 2 && layoutIssues.length < 40) {
+                layoutIssues.push({
+                  severity: "warn",
+                  code: "VIEWPORT_OVERFLOW",
+                  axis: "y",
+                  ref: ref || null,
+                  tag,
+                  id: el.id || null,
+                  selector: selectorHint(el),
+                  overflow_px: ovY,
+                  rect: roundRect(rect),
+                });
+              }
+            } else if (
+              nonRootHiddenY &&
+              (interactive || tag === "canvas" || nonRootHiddenY.height >= vh - 40) &&
+              layoutIssues.length < 40
+            ) {
+              layoutIssues.push({
+                severity: "warn",
+                code: "VIEWPORT_OVERFLOW",
+                axis: "y",
+                clipped_by: selectorHint(nonRootHiddenY.el),
+                ref: ref || null,
+                tag,
+                id: el.id || null,
+                selector: selectorHint(el),
+                overflow_px: nonRootHiddenY.px,
+                rect: roundRect(rect),
+              });
+            }
+          }
+        }
+      }
+
       // 3. Clipped/truncated text (only when overflow is hidden/clip, not sr-only, scroll/auto, or intentional ellipsis)
-      const txt = ownText(el);
       const ox = style.overflowX;
       const oy = style.overflowY;
       const intentionalEllipsis = style.textOverflow === "ellipsis" && style.whiteSpace === "nowrap";
@@ -850,7 +1064,14 @@
           const r = el.getBoundingClientRect();
           const cx = Math.round(r.left + r.width / 2);
           const cy = Math.round(r.top + r.height / 2);
-          if (op === "pointer_click" || action.pointer === true || typeof el.click !== "function") {
+          const elTag = el.tagName?.toLowerCase?.() || "";
+          if (
+            op === "pointer_click" ||
+            action.pointer === true ||
+            elTag === "canvas" ||
+            elTag === "svg" ||
+            typeof el.click !== "function"
+          ) {
             dispatchPointerClickAt(el, cx, cy);
             result.x = cx;
             result.y = cy;

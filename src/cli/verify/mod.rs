@@ -201,7 +201,9 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
 
             // Determine target viewports:
             // - CLI `--viewport` overrides `potto.verify.toml` `[verify] viewports`.
-            // - Default is ONLY the app's own declared [window] dimensions (zero surprise mobile overflow on desktop apps!).
+            // - Default tests the app's declared `[window]` size, PLUS `(min_width, min_height)` when
+            //   `resizable = true` and `min_width`/`min_height` are explicitly promised in `app.toml`
+            //   (except in `migrated` profile).
             let default_vp = (manifest.window.width, manifest.window.height);
             let raw_vps: &[String] = if !opts.viewports.is_empty() {
                 &opts.viewports
@@ -214,6 +216,15 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
             }
             if viewports.is_empty() {
                 viewports.push(default_vp);
+                if profile != VerifyProfile::Migrated
+                    && manifest.window.resizable
+                    && AppManifest::has_explicit_min_window_size(&app_dir)
+                {
+                    let min_vp = (manifest.window.min_width, manifest.window.min_height);
+                    if min_vp != default_vp {
+                        viewports.push(min_vp);
+                    }
+                }
             }
 
             let resized = viewports.len() > 1 || viewports[0] != default_vp;
@@ -226,6 +237,17 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                             action: json!({ "op": "resize", "width": vw, "height": vh }),
                         },
                     )?;
+                    // Let WebView ResizeObserver, CSS media queries, and rAF settle after window resize.
+                    let _ = client::ensure_session_and_send(
+                        &app_dir,
+                        true,
+                        SessionCommand::Act {
+                            action: json!({
+                                "op": "eval_js",
+                                "code": "await new Promise((r) => { const t = setTimeout(r, 90); requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); r(); })); }); return true;"
+                            }),
+                        },
+                    );
                 }
                 let initial_shot_arg = if vp_idx == 0 {
                     effective_initial_screenshot.clone().or_else(|| {
@@ -346,6 +368,16 @@ pub fn run_verify(opts: VerifyOptions) -> Result<Verdict> {
                             "op": "resize",
                             "width": default_vp.0,
                             "height": default_vp.1,
+                        }),
+                    },
+                );
+                let _ = client::ensure_session_and_send(
+                    &app_dir,
+                    true,
+                    SessionCommand::Act {
+                        action: json!({
+                            "op": "eval_js",
+                            "code": "await new Promise((r) => { const t = setTimeout(r, 90); requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); r(); })); }); return true;"
                         }),
                     },
                 );
@@ -771,6 +803,29 @@ fn collect_runtime_findings(
     profile: VerifyProfile,
     out: &mut Vec<Finding>,
 ) {
+    // 0. Native WebView renderer crash observability (`webViewWebContentProcessDidTerminate:`)
+    if let Some(crashes) = report.get("renderer_crashes").and_then(Value::as_array) {
+        for c in crashes {
+            if let Some(msg) = c.as_str() {
+                out.push(Finding {
+                    rule: "runtime.renderer_crashed".into(),
+                    severity: Severity::Blocker,
+                    layer: "runtime".into(),
+                    file: None,
+                    line: None,
+                    col: None,
+                    selector: None,
+                    viewport: Some(viewport.into()),
+                    message: msg.to_string(),
+                    hint: Some(
+                        "Reduce WebGL/2D canvas texture allocations, Retina backing-store sizes, or unbounded memory growth."
+                            .into(),
+                    ),
+                });
+            }
+        }
+    }
+
     // 1. Runtime / Resource / Console Errors
     if let Some(errs) = report.get("errors").and_then(Value::as_array) {
         for err in errs {
@@ -801,6 +856,15 @@ fn collect_runtime_findings(
 
             match stage {
                 "runtime" => {
+                    let lower = msg.to_ascii_lowercase();
+                    let hint = if lower.contains("unsafe-eval")
+                        || lower.contains("evalerror")
+                        || lower.contains("refused to evaluate a string")
+                    {
+                        "Potto enforces strict zero-eval CSP (`script-src 'self'`). Use a CSP-safe module/polyfill (e.g. precompiled templates/AST evaluator instead of `new Function`/`eval`)."
+                    } else {
+                        "Fix the uncaught JS exception or unhandled promise rejection."
+                    };
                     out.push(Finding {
                         rule: "runtime.uncaught_error".into(),
                         severity: Severity::Blocker,
@@ -811,9 +875,7 @@ fn collect_runtime_findings(
                         selector: None,
                         viewport: Some(viewport.into()),
                         message: msg,
-                        hint: Some(
-                            "Fix the uncaught JS exception or unhandled promise rejection.".into(),
-                        ),
+                        hint: Some(hint.into()),
                     });
                 }
                 "resource"
@@ -1037,25 +1099,32 @@ fn collect_runtime_findings(
                         hint: Some("Adjust layout spacing, or mark intentional floating overlays with `position: fixed`/z-index or `[[allow]]` in potto.verify.toml.".into()),
                     });
                 }
-                "VIEWPORT_OVERFLOW" => {
-                    let px = issue
-                        .get("overflow_px")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
+                "TITLEBAR_OCCLUSION" => {
                     let tag = issue
                         .get("tag")
                         .and_then(Value::as_str)
-                        .unwrap_or("element");
-                    let id = issue.get("id").and_then(Value::as_str);
-                    let sel = id
-                        .map(|i| format!("#{i}"))
+                        .unwrap_or("control");
+                    let sel = issue
+                        .get("selector")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                        .or_else(|| {
+                            issue
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(|i| format!("#{i}"))
+                        })
                         .unwrap_or_else(|| tag.to_string());
+                    let rect = issue
+                        .get("rect")
+                        .map(|r| r.to_string())
+                        .unwrap_or_else(|| "[0,0,0,0]".into());
                     let severity = match profile {
-                        VerifyProfile::Strict => Severity::Blocker,
-                        VerifyProfile::Migrated | VerifyProfile::Standard => Severity::Advisory,
+                        VerifyProfile::Migrated => Severity::Advisory,
+                        VerifyProfile::Standard | VerifyProfile::Strict => Severity::Blocker,
                     };
                     out.push(Finding {
-                        rule: "ui.no_overflow".into(),
+                        rule: "ui.titlebar_occlusion".into(),
                         severity,
                         layer: "runtime".into(),
                         file: None,
@@ -1064,12 +1133,69 @@ fn collect_runtime_findings(
                         selector: Some(sel.clone()),
                         viewport: Some(viewport.into()),
                         message: format!(
-                            "Element `{sel}` overflows viewport horizontally by {px}px"
+                            "Interactive control `{sel}` at {rect} collides with overlay titlebar traffic-light zone (0..76 × 0..34)"
                         ),
                         hint: Some(
-                            "Wrap in an overflow-x scroll container or fit within viewport width."
+                            "Pad top controls by `var(--potto-titlebar-safe-left, 78px)` (or `var(--potto-titlebar-safe-top, 38px)`), or set `titlebar = \"native\"` in app.toml."
                                 .into(),
                         ),
+                    });
+                }
+                "VIEWPORT_OVERFLOW" => {
+                    let px = issue
+                        .get("overflow_px")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let axis = issue.get("axis").and_then(Value::as_str).unwrap_or("x");
+                    let clipped_by = issue.get("clipped_by").and_then(Value::as_str);
+                    let tag = issue
+                        .get("tag")
+                        .and_then(Value::as_str)
+                        .unwrap_or("element");
+                    let sel = issue
+                        .get("selector")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                        .or_else(|| {
+                            issue
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(|i| format!("#{i}"))
+                        })
+                        .unwrap_or_else(|| tag.to_string());
+                    let severity = match profile {
+                        VerifyProfile::Migrated => Severity::Advisory,
+                        VerifyProfile::Standard | VerifyProfile::Strict => Severity::Blocker,
+                    };
+                    let (message, hint) = match (axis, clipped_by) {
+                        ("y", Some(parent)) => (
+                            format!("Element `{sel}` overflows container `{parent}` vertically by {px}px (clipped by overflow: hidden)"),
+                            "Allow vertical scrolling (`overflow-y: auto`), set `min-height: 0` on flex/grid children, or fit content inside container height.",
+                        ),
+                        ("y", None) => (
+                            format!("Element `{sel}` overflows fixed desktop viewport vertically by {px}px"),
+                            "Allow vertical scrolling (`overflow-y: auto`), constrain `<canvas>`/flex children with `min-height: 0`, or increase window height.",
+                        ),
+                        (_, Some(parent)) => (
+                            format!("Element `{sel}` overflows container `{parent}` horizontally by {px}px (clipped by overflow: hidden)"),
+                            "Allow horizontal scrolling (`overflow-x: auto`), wrap controls (`flex-wrap: wrap`), or reduce width.",
+                        ),
+                        _ => (
+                            format!("Element `{sel}` overflows viewport horizontally by {px}px"),
+                            "Wrap in an overflow-x scroll container or fit within viewport width.",
+                        ),
+                    };
+                    out.push(Finding {
+                        rule: "ui.no_overflow".into(),
+                        severity,
+                        layer: "runtime".into(),
+                        file: None,
+                        line: None,
+                        col: None,
+                        selector: Some(sel),
+                        viewport: Some(viewport.into()),
+                        message,
+                        hint: Some(hint.into()),
                     });
                 }
                 "TEXT_TRUNCATION" => {
@@ -1080,8 +1206,8 @@ fn collect_runtime_findings(
                         .unwrap_or("element");
                     let sel = issue.get("selector").and_then(Value::as_str).unwrap_or(tag);
                     let severity = match profile {
-                        VerifyProfile::Strict => Severity::Blocker,
-                        VerifyProfile::Migrated | VerifyProfile::Standard => Severity::Advisory,
+                        VerifyProfile::Migrated => Severity::Advisory,
+                        VerifyProfile::Standard | VerifyProfile::Strict => Severity::Blocker,
                     };
                     out.push(Finding {
                         rule: "ui.no_text_truncation".into(),
@@ -1247,8 +1373,8 @@ fn collect_runtime_findings(
         .unwrap_or(0);
     if vp_ov_x > 4 {
         let severity = match profile {
-            VerifyProfile::Strict => Severity::Blocker,
-            VerifyProfile::Migrated | VerifyProfile::Standard => Severity::Advisory,
+            VerifyProfile::Migrated => Severity::Advisory,
+            VerifyProfile::Standard | VerifyProfile::Strict => Severity::Blocker,
         };
         out.push(Finding {
             rule: "ui.viewport_overflow_x".into(),
@@ -1442,6 +1568,8 @@ mod tests {
             "layout_issues": [
                 { "code": "ELEMENT_OVERLAP", "selectors": ["#a", "#b"], "intentional_overlay": false, "overlap_area_px": 200 },
                 { "code": "ELEMENT_OVERLAP", "selectors": ["#modal", "#bg"], "intentional_overlay": true, "overlap_area_px": 5000 },
+                { "code": "TITLEBAR_OCCLUSION", "tag": "button", "selector": "#btn-prev", "rect": [18, 12, 30, 32] },
+                { "code": "VIEWPORT_OVERFLOW", "axis": "y", "clipped_by": "div.gallery-wrap", "tag": "button", "selector": "#skip-btn", "overflow_px": 36 },
                 { "code": "BROKEN_IMAGE", "selector": "#hero-img", "src": "./broken.png" },
                 { "code": "STYLESHEET_FAILED", "selector": "link", "href": "potto://app/bad.css" },
                 { "code": "FONT_LOAD_FAILED", "family": "Inter" },
@@ -1465,11 +1593,15 @@ mod tests {
                 .count(),
             2
         );
-        // Blockers in Standard: uncaught_error, missing_local_resource(x2), real overlap, broken_image, stylesheet_failed, placeholder_leak
+        // Blockers in Standard: uncaught_error, missing_local_resource(x2), real overlap, titlebar_occlusion, no_overflow, viewport_overflow_x, no_text_truncation, broken_image, stylesheet_failed, placeholder_leak
         for rule in [
             "runtime.uncaught_error",
             "runtime.missing_local_resource",
             "ui.no_overlap",
+            "ui.titlebar_occlusion",
+            "ui.no_overflow",
+            "ui.viewport_overflow_x",
+            "ui.no_text_truncation",
             "ui.broken_image",
             "runtime.stylesheet_failed",
             "ui.placeholder_leak",
@@ -1481,7 +1613,7 @@ mod tests {
                 "expected Blocker for {rule} in Standard, got: {std_out:?}"
             );
         }
-        // Advisories in Standard: external_resource_failed, console_error, font_load_failed, text_truncation, zero_size_visible, viewport_overflow_x, blank_canvas (only #chart-dead, not #tiny-spacer!)
+        // Advisories in Standard: external_resource_failed, console_error, font_load_failed, zero_size_visible, blank_canvas (only #chart-dead, not #tiny-spacer!)
         assert_eq!(
             std_out
                 .iter()
@@ -1503,9 +1635,7 @@ mod tests {
             "runtime.blocked_by_app_csp",
             "runtime.console_error",
             "ui.font_load_failed",
-            "ui.no_text_truncation",
             "ui.zero_size_visible",
-            "ui.viewport_overflow_x",
             "ui.blank_canvas",
         ] {
             assert!(
@@ -1521,10 +1651,18 @@ mod tests {
         collect_runtime_findings(&report, "390x844", VerifyProfile::Strict, &mut strict_out);
         assert!(strict_out.iter().all(|f| f.severity == Severity::Blocker));
 
-        // Migrated softens overlap, broken_image, placeholder_leak to Advisory, while keeping uncaught/stylesheet/missing_local Blocker
+        // Migrated softens layout/media rules to Advisory, while keeping uncaught/stylesheet/missing_local Blocker
         let mut mig_out = Vec::new();
         collect_runtime_findings(&report, "390x844", VerifyProfile::Migrated, &mut mig_out);
-        for rule in ["ui.no_overlap", "ui.broken_image", "ui.placeholder_leak"] {
+        for rule in [
+            "ui.no_overlap",
+            "ui.titlebar_occlusion",
+            "ui.no_overflow",
+            "ui.viewport_overflow_x",
+            "ui.no_text_truncation",
+            "ui.broken_image",
+            "ui.placeholder_leak",
+        ] {
             assert!(mig_out
                 .iter()
                 .any(|f| f.rule == rule && f.severity == Severity::Advisory));

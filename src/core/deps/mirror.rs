@@ -88,6 +88,7 @@ fn collect_externals(manifest: &AppManifest) -> Vec<String> {
         "jotai",
         "three",
         "@react-three/fiber",
+        "pixi.js",
     ] {
         if manifest.deps.contains_key(core) {
             externals.push(core.to_string());
@@ -113,6 +114,7 @@ fn collect_peer_pins(manifest: &AppManifest) -> Vec<(String, String)> {
         "i18next",
         "three",
         "@react-three/fiber",
+        "pixi.js",
         "zustand",
         "redux",
         "react-redux",
@@ -209,6 +211,7 @@ fn peer_pins_for_spec(
                 "three" | "@react-three/fiber" => {
                     spec_pkg.starts_with("@react-three/") || spec_pkg.starts_with("three-")
                 }
+                "pixi.js" => spec_pkg.starts_with("@pixi/") || spec_pkg.starts_with("pixi-"),
                 "pinia" | "vue-router" => spec_pkg.contains("vue") || spec_pkg.contains("pinia"),
                 "markdown-it" => spec_pkg.starts_with("markdown-it-"),
                 "codemirror" => {
@@ -282,6 +285,7 @@ fn externals_for_spec(spec: &str, all_externals: &[String]) -> Vec<String> {
                 "three" | "@react-three/fiber" => {
                     spec_pkg.starts_with("@react-three/") || spec_pkg.starts_with("three-")
                 }
+                "pixi.js" => spec_pkg.starts_with("@pixi/") || spec_pkg.starts_with("pixi-"),
                 _ => false,
             }
         })
@@ -315,6 +319,14 @@ fn is_shared_family_core(dep_key: &str, deps: &BTreeMap<String, String>) -> bool
             | "zustand"
             | "three"
             | "@react-three/fiber"
+            | "pixi.js"
+            | "phaser"
+            | "matter-js"
+            | "gsap"
+            | "kaplay"
+            | "konva"
+            | "babylonjs"
+            | "@babylonjs/core"
     ) {
         return true;
     }
@@ -412,6 +424,11 @@ pub(super) fn build_on_demand_roots(
                 push_root("preact/compat".into(), ver, None, false, true);
             }
             push_root("preact".into(), ver, None, false, false);
+        } else if dep_key == "pixi.js" {
+            // Auto-mirror `pixi.js/unsafe-eval` (v8+) so strict zero-eval CSP works out-of-the-box;
+            // `is_fallback_root = true` gracefully ignores 404 on older PixiJS majors.
+            push_root("pixi.js/unsafe-eval".into(), ver, None, false, true);
+            push_root("pixi.js".into(), ver, None, false, false);
         }
     }
 
@@ -834,6 +851,30 @@ pub(super) async fn mirror_all(
         }
     }
     let _cjs_bridged = patch_missing_cjs_named_exports(&mut rewritten_js, &user_demanded);
+
+    // Auto-inject `pixi.js/unsafe-eval` ahead of `pixi.js` entry evaluation so standard
+    // `import { Application } from "pixi.js"` works seamlessly under Potto's strict `script-src 'self'` CSP.
+    let pixi_root_local = root_urls
+        .iter()
+        .find(|(s, _)| s == "pixi.js")
+        .and_then(|(_, u)| url_to_local.get(u))
+        .cloned();
+    let pixi_unsafe_eval_local = root_urls
+        .iter()
+        .find(|(s, _)| s == "pixi.js/unsafe-eval")
+        .and_then(|(_, u)| url_to_local.get(u))
+        .cloned();
+    if let (Some(pixi_file), Some(ue_file)) = (pixi_root_local, pixi_unsafe_eval_local) {
+        if pixi_file != ue_file {
+            let preload = format!("import \"/__pkg__/{ue_file}\";\n");
+            if let Some(body) = rewritten_js.get_mut(&pixi_file) {
+                if !body.contains(&ue_file) {
+                    body.insert_str(0, &preload);
+                }
+            }
+        }
+    }
+
     // Fixpoint content-hash deduplication across mirrored `.mjs` modules so identical bundles
     // fetched via distinct semver/query URLs share a single ES module singleton in the WebView.
     let deduped_names = dedup_identical_js_modules(&mut rewritten_js, &mut url_to_local);
@@ -1026,6 +1067,13 @@ fn build_raw_asset_url(registry: &str, spec: &str, ver: &str) -> String {
     format!("{registry}/{}", inject_version_into_spec(spec, ver))
 }
 
+/// Packages with internal dynamic `import("./...")` renderer chunks + side-effect singleton
+/// registries (`extensions.add(...)`) must use `bundle=false` on `esm.sh` so esbuild does not
+/// inline duplicate class definitions (like PixiJS 8's `BatcherPipe`) across split entrypoints.
+fn requires_unbundled_esm(spec: &str) -> bool {
+    matches!(package_name_of_spec(spec), "pixi.js")
+}
+
 fn build_esm_url(
     registry: &str,
     spec: &str,
@@ -1035,6 +1083,9 @@ fn build_esm_url(
 ) -> String {
     let pkg_with_ver = inject_version_into_spec(spec, ver);
     let mut url = format!("{registry}/{pkg_with_ver}?target=es2022");
+    if requires_unbundled_esm(spec) {
+        url.push_str("&bundle=false");
+    }
     if !externals.is_empty() {
         url.push_str("&external=");
         url.push_str(&externals.join(","));
@@ -1578,6 +1629,37 @@ import "katex/dist/katex.min.css";
         let shim = build_pkg_css_shim_js("abc123-inter.css");
         assert!(shim.contains("new URL(\"./abc123-inter.css\", import.meta.url).href"));
         assert!(shim.contains("export default __href;"));
+
+        // PixiJS v8 uses unbundled `.nobundle.mjs` singletons + automatic `pixi.js/unsafe-eval` fallback root
+        let pixi_manifest: AppManifest =
+            toml::from_str("id = \"dev.test.pixi\"\nname = \"Pixi\"\n[deps]\n\"pixi.js\" = \"8.8.1\"\n\"@pixi/sound\" = \"6.0.1\"\n")
+                .unwrap();
+        let mut pixi_scan = AppImportScan::default();
+        crate::core::import_scan::scan_script(
+            "import { Application } from \"pixi.js\"; import { sound } from \"@pixi/sound\";",
+            oxc_span::SourceType::ts(),
+            &mut pixi_scan,
+        );
+        let pixi_roots = build_on_demand_roots(&pixi_manifest, &pixi_scan);
+        let pixi_main = pixi_roots.iter().find(|r| r.spec == "pixi.js").unwrap();
+        assert!(
+            pixi_main.url.contains("bundle=false"),
+            "url={}",
+            pixi_main.url
+        );
+        assert!(pixi_main.wanted.is_none());
+        let pixi_ue = pixi_roots
+            .iter()
+            .find(|r| r.spec == "pixi.js/unsafe-eval")
+            .unwrap();
+        assert!(pixi_ue.is_fallback_root);
+        assert!(pixi_ue.url.contains("bundle=false"));
+        let pixi_sound = pixi_roots.iter().find(|r| r.spec == "@pixi/sound").unwrap();
+        assert!(
+            pixi_sound.url.contains("external=pixi.js"),
+            "url={}",
+            pixi_sound.url
+        );
     }
 
     #[test]

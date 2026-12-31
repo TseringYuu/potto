@@ -258,6 +258,8 @@ pub enum HostEvent {
     GlobalShortcut {
         accelerator: String,
     },
+    /// The native WebView renderer/content process crashed or was killed by OS memory pressure.
+    RendererProcessTerminated,
     #[cfg(feature = "dev-cli")]
     DevReload,
     /// Time to see whether the page has started.
@@ -286,4 +288,6 @@ pub struct SharedAppState {
     pub mock_dialogs: Arc<Mutex<VecDeque<Option<PathBuf>>>>,
     #[cfg(feature = "dev-cli")]
     pub failed_requests: Arc<Mutex<Vec<(u16, String)>>>,
+    #[cfg(feature = "dev-cli")]
+    pub renderer_crashes: Arc<Mutex<Vec<String>>>,
 }

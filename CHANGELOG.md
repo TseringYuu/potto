@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.11.0] - 2026-12-31
+
+Hardened `potto verify` desktop geometry & native chrome auditing, out-of-the-box 2D WebGL/Canvas game & physics engine compatibility (`pixi.js` v8, `phaser`, `matter-js`, `gsap`, `kaplay`, `canvas-confetti` — **22/22** live matrix), and macOS WebView `WebContent` crash observability — keeping `potto-runtime` at **1.54 MiB** on macOS arm64.
+
+### Hardened — `potto verify` Desktop Geometry, Native Chrome & Fuzz Invariants
+- **Fixed-shell vertical & non-scrolling `overflow: hidden` clipping (`runtime-js/inspect.js`, `cli/verify/mod.rs`)**: `ui.no_overflow` now catches vertical overflow in fixed (`100%` / `overflow: hidden`) desktop shells, horizontal overflow previously masked by `body { overflow: hidden }`, and interactive controls or `<canvas>` elements clipped by non-scrolling containers — promoted to `Blocker` in `standard` and `strict` (`Advisory` in `migrated`), while exempting CSS-translated offscreen carousels and collapsed `0px` accordions.
+- **`titlebar = "overlay"` traffic-light collision guard & safe-area CSS variables (`host/window.rs`, `runtime-js/inspect.js`, `cli/verify/mod.rs`)**: injects `:root { --potto-titlebar-safe-left: 78px; --potto-titlebar-safe-top: 38px }` on macOS overlay windows and flags top-left interactive controls colliding with the `0..76 × 0..34` traffic-light zone as `ui.titlebar_occlusion` (`Blocker` in `standard`/`strict`, skipped automatically on simulated mobile Web viewports narrower than `min_width`).
+- **Automatic `(min_width, min_height)` viewport sweep (`core/manifest.rs`, `cli/verify/mod.rs`)**: resizable apps declaring `min_width`/`min_height` in `app.toml` automatically verify both `(width, height)` and `(min_width, min_height)` (with `ResizeObserver`/rAF settling and un-clamped headless window resizing).
+- **Fuzz layout regression & contract ergonomics (`cli/verify/contracts.rs`, `runtime-js/inspect.js`)**: `--fuzz` now catches newly introduced `ELEMENT_OVERLAP`, `TITLEBAR_OCCLUSION`, and `VIEWPORT_OVERFLOW` regressions in `standard` and `strict`; `[[contract]]` predicates accept natural `not <predicate>` syntax (`not visible(...)`, `not clickable(...)`, etc.); `click` on `<canvas>`/`<svg>` dispatches center-coordinate `pointerdown`→`mouseup`→`click` events.
+
+### Fixed — Game Engine Bundling, WebView Crash Observability & CLI Polish
+- **PixiJS v8 singleton & zero-`unsafe-eval` CSP compatibility (`core/deps/mirror.rs`)**: mirrors `pixi.js` with `bundle=false` (eliminating duplicate `BatcherPipe` registrations across dynamic WebGL/WebGPU chunks), externalizes `pixi.js` across `@pixi/*` packages, and auto-injects `pixi.js/unsafe-eval` so standard `import { Application } from "pixi.js"` works out of the box under strict `script-src 'self'` CSP.
+- **WebView renderer crash observability (`host/macos_hooks.rs`, `host/window.rs`, `cli/verify/mod.rs`)**: hooks `WKNavigationDelegate` `webViewWebContentProcessDidTerminate:` so `WebContent` crashes / WebGL OOMs never hang headless `eval`/`inspect`/`act`/`verify`, reporting `runtime.renderer_crashed` and auto-reloading visible windows.
+- **CLI & cross-pack ergonomics (`cli/mod.rs`, `cli/mcp.rs`, `pack/windows.rs`)**: added `potto inspect --wait-ms <ms>` (`wait_ms` in `potto_inspect` MCP) and clear actionable diagnostics when `--download-runtime` hits an unpublished release version.
+
+---
+
 ## [0.10.0] - 2026-12-29
 
 Fixes from a review of the whole repository: who may call `potto:sys`, failures that were reported as `ok: true`, and code that only packaged apps run and no test covered. `potto-runtime` is **1.54 MiB** on macOS arm64.

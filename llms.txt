@@ -4,7 +4,7 @@ Official site: https://potto.aiware.store/
 Canonical llms.txt: https://potto.aiware.store/llms.txt
 Repository: https://github.com/TseringYuu/potto
 License: MIT
-Current version: 0.10.0
+Current version: 0.11.0
 Not in that version yet: what `CHANGELOG.md` lists under `Unreleased`, which this file already describes
 Targets: macOS (`.app`, `.dmg`), Windows (`.exe`, portable `.zip`, NSIS installer), Static Web (CSR/SPA)
 
@@ -46,8 +46,8 @@ irm https://raw.githubusercontent.com/TseringYuu/potto/main/install.ps1 | iex
 ```
 
 Installer options:
-- macOS/Unix `install.sh`: `--version v0.10.0`, `--dir <bin_dir>`, `--from-source`, `--skills-only`, `--no-skills`.
-- Windows `install.ps1`: `-Version v0.10.0`, `-InstallDir <bin_dir>`, `-FromSource`, `-SkillsOnly`, `-NoSkills`.
+- macOS/Unix `install.sh`: `--version v0.11.0`, `--dir <bin_dir>`, `--from-source`, `--skills-only`, `--no-skills`.
+- Windows `install.ps1`: `-Version v0.11.0`, `-InstallDir <bin_dir>`, `-FromSource`, `-SkillsOnly`, `-NoSkills`.
 - Both installers verify `SHA256SUMS.txt` from GitHub Releases.
 - On macOS, `install.sh` also caches the Windows runtime stub at `~/Library/Caches/potto/runtimes/potto-runtime-v<version>-windows-x64.exe` to enable 5 ms macOS -> Windows `.exe` cross-packing.
 
@@ -152,7 +152,7 @@ Always prefer `--json` for structured machine-readable output.
 5. Granular headless launch, inspect, and interaction (when debugging or driving custom flows):
    ```bash
    potto eval my-app --headless --json
-   potto inspect my-app --screenshot screenshots/verify.png --json
+   potto inspect my-app --screenshot screenshots/verify.png --wait-ms 200 --json
    potto act --dir my-app click "#submit-btn" --json
    potto act --dir my-app click "#canvas" --pointer --json
    potto act --dir my-app drag "#node-a" "#canvas" --steps 10 --json
@@ -190,14 +190,14 @@ Always prefer `--json` for structured machine-readable output.
 
 `potto verify` runs 4 deterministic layers (all isolated in `dev-cli`; zero bytes added to `potto-runtime`):
 1. **Layer 0–1 Static proofs (`oxc` + spec validation)**: `syntax.oxc`, `spec.invalid_contract` (validates viewports, ignore_rects, duplicate contracts, predicates, and action ops even in `--static-only`), `static.missing_local_import`, `static.missing_html_asset`, `csp.no_dynamic_eval` (third-party `.potto/pkg/` is always Advisory), `permissions.undeclared_api` (including static literal `exec`/`net` policy checks), and `deps.unlocked_import`.
-2. **Layer 2 Full-DOM & media runtime invariants**: audits up to 4,000 nodes / depth 32 (decoupled from the compact 160-node DOM tree) checking uncaught runtime exceptions & rejections, protocol-level 4xx/5xx requests (`runtime.missing_local_resource`), `runtime.stylesheet_failed`, `ui.font_load_failed`, `ui.broken_image` (`naturalWidth == 0`, opt-out `data-potto-ignore-image`), `ui.placeholder_leak` (`NaN` / `[object Object]` / `undefined` outside code/editors, opt-out `data-potto-ignore-text`), `ui.empty_root`, automatic solid-color `ui.blank_screenshot` guard, `ui.blank_canvas`, `ui.viewport_overflow_x`, `ui.no_text_truncation`, and overlay-aware `ui.no_overlap` (ignoring intentional overlays, `pointer-events: none`, and `aria-hidden="true"`). `runtime.blocked_by_app_csp` (a blocker in `strict`) names what a `<meta http-equiv="Content-Security-Policy">` of the app itself has blocked: potto applies such a policy on top of its own.
-3. **Layer 3 Declarative behavioral contracts (`[[contract]]`) + DPR-agnostic visual diff + seeded `--fuzz N`**: evaluates `requires → actions → ensures` with automatic async settle-polling (`requires` up to `wait_for_ms`, default `2500ms`; `ensures`/`assert` up to `ensure_timeout_ms`, default `500ms`), DPR-agnostic `mask_selectors` / `ignore_rects` visual diffing, and seeded fuzz exploration catching both crashes (`fuzz.runtime_exception`) and hidden 404s (`fuzz.missing_resource`).
+2. **Layer 2 Full-DOM & media runtime invariants**: audits up to 4,000 nodes / depth 32 (decoupled from the compact 160-node DOM tree) checking WebView renderer crashes (`runtime.renderer_crashed`), uncaught runtime exceptions & rejections, protocol-level 4xx/5xx requests (`runtime.missing_local_resource`), `runtime.stylesheet_failed`, `ui.font_load_failed`, `ui.broken_image` (`naturalWidth == 0`, opt-out `data-potto-ignore-image`), `ui.placeholder_leak` (`NaN` / `[object Object]` / `undefined` outside code/editors, opt-out `data-potto-ignore-text`), `ui.empty_root`, automatic solid-color `ui.blank_screenshot` guard, `ui.blank_canvas`, `ui.titlebar_occlusion` (catches interactive controls colliding with macOS `titlebar = "overlay"` traffic lights `0..76 × 0..34`; opt-out `data-potto-ignore-titlebar`), `ui.no_overflow` (horizontal + fixed-shell vertical + non-scrolling `overflow: hidden` container clipping; opt-out `data-potto-overflow-ok`), `ui.viewport_overflow_x`, `ui.no_text_truncation`, and overlay-aware `ui.no_overlap` (ignoring intentional overlays, `pointer-events: none`, and `aria-hidden="true"`). When `resizable = true` and `app.toml` declares `min_width`/`min_height`, `potto verify` automatically audits both `(width, height)` and `(min_width, min_height)` unless custom viewports are set. `runtime.blocked_by_app_csp` (a blocker in `strict`) names what a `<meta http-equiv="Content-Security-Policy">` of the app itself has blocked: potto applies such a policy on top of its own.
+3. **Layer 3 Declarative behavioral contracts (`[[contract]]`) + DPR-agnostic visual diff + seeded `--fuzz N`**: evaluates `requires → actions → ensures` with automatic async settle-polling (`requires` up to `wait_for_ms`, default `2500ms`; `ensures`/`assert` up to `ensure_timeout_ms`, default `500ms`), DPR-agnostic `mask_selectors` / `ignore_rects` visual diffing, and seeded fuzz exploration catching crashes (`fuzz.runtime_exception`), hidden 404s (`fuzz.missing_resource`), and newly introduced layout collisions/overflow (`fuzz.layout_overlap`, `fuzz.layout_regression`).
 4. **Layer 4 Source-bound verdict (`.potto/verdict.json`)**: binds `source_sha256` (auto-refreshed after in-app screenshots/diffs) so optional `potto pack --verified` rejects stale or failing builds.
 
 Profiles (never break working or migrated apps):
 - `migrated` (auto-set by `potto migrate`): blocks only on syntax errors, fatal uncaught exceptions (plus blank-screen TypeErrors), missing local assets/stylesheets, empty root, and explicit `[[contract]]` failures; legacy `console.error`, dynamic eval, and layout warnings stay non-blocking Advisories.
-- `standard` (default for new apps): adds blockers for user-code dynamic eval, undeclared `potto:sys` calls, missing local imports/HTML assets, broken images, placeholder leaks, blank screenshots, unlocked bare imports, and non-overlay interactive overlap.
-- `strict`: elevates `console.error`, viewport horizontal overflow, blank canvas, text truncation, failed fonts, and zero-size elements to blockers unless explicitly exempted via `[[allow]]`.
+- `standard` (default for new apps): adds blockers for user-code dynamic eval, undeclared `potto:sys` calls, missing local imports/HTML assets, broken images, placeholder leaks, blank screenshots, unlocked bare imports, non-overlay interactive overlap, `titlebar = "overlay"` traffic-light occlusion, horizontal/fixed-vertical/clipped overflow, and un-ellipsized text truncation.
+- `strict`: elevates `console.error`, app-CSP blocks, blank canvas, failed fonts, and zero-size elements to blockers unless explicitly exempted via `[[allow]]`.
 
 Optional `potto.verify.toml` example (never bundled into `.app`/`.exe`/Web):
 
@@ -237,7 +237,7 @@ ensures = [
 ]
 ```
 
-Supported contract predicates: `exists('<sel>')`, `!exists('<sel>')`, `visible('<sel>')` / `!visible('<sel>')` (ancestor-aware), `clickable('<sel>')` (occlusion-aware), `has_class('<sel>', '<cls>')` / `!has_class(...)`, `img_loaded('<sel>')`, `moved('<sel>')`, `text('<sel>') contains|==|!= '<str>'|prev_text(...)`, `value('<sel>') ==|!= '<str>'`, `attr('<sel>', '<name>') ==|!=|contains ...|prev_attr(...)`, `style('<sel>', '<prop>') ==|!=|contains ...|prev_style(...)`, `number('<sel>') <op> <n>|prev_number(...) [+/- <delta>]`, `count('<sel>') <op> <n>|prev_count(...) [+/- <delta>]` (Shadow-DOM deep), `no_overlap('<selA>', '<selB>')`, `canvas_non_blank('<sel>')`, `runtime_errors == 0`, `no_console_errors`, `no_failed_requests`, `no_overflow`, `js(<expr>)`.
+Supported contract predicates: `exists('<sel>')`, `!exists('<sel>')` / `not exists('<sel>')`, `visible('<sel>')` / `!visible('<sel>')` / `not visible('<sel>')` (ancestor-aware), `clickable('<sel>')` / `not clickable('<sel>')` (occlusion-aware), `has_class('<sel>', '<cls>')` / `!has_class(...)` / `not has_class(...)`, `img_loaded('<sel>')`, `moved('<sel>')`, `text('<sel>') contains|==|!= '<str>'|prev_text(...)`, `value('<sel>') ==|!= '<str>'`, `attr('<sel>', '<name>') ==|!=|contains ...|prev_attr(...)`, `style('<sel>', '<prop>') ==|!=|contains ...|prev_style(...)`, `number('<sel>') <op> <n>|prev_number(...) [+/- <delta>]`, `count('<sel>') <op> <n>|prev_count(...) [+/- <delta>]` (Shadow-DOM deep), `no_overlap('<selA>', '<selB>')`, `canvas_non_blank('<sel>')`, `runtime_errors == 0`, `no_console_errors`, `no_failed_requests`, `no_overflow`, `js(<expr>)` (prefix any boolean predicate with `!` or `not ` to negate).
 
 For interactive human preview with automatic file-change hot-reload:
 
@@ -265,7 +265,7 @@ height = 800
 min_width = 640
 min_height = 480
 resizable = true
-titlebar = "native"               # "native" | "overlay"
+titlebar = "native"               # "native" | "overlay" (overlay injects --potto-titlebar-safe-left: 78px & --potto-titlebar-safe-top: 38px on macOS)
 background = "#0b0d12"            # optional: native first-frame backdrop (zero white flash on dark themes)
 
 [build]
@@ -337,7 +337,7 @@ Permission tokens:
 
 ## Zero-Node Open-Source Ecosystem (`[deps]`)
 
-- Use standard npm packages (`react`, `preact`, `vue`, `antd`, `echarts`, `recharts`, `three`, `katex`, `highlight.js`, `marked`, `lucide-react`, `zustand`, `zod`, `date-fns`, `@tanstack/react-table`, `d3`, `immer`, `clsx`, `xlsx`, `leaflet`, `mermaid`, `@codemirror/*`, etc.) by declaring them in `[deps]` or running `potto add`. See `docs/compatibility.md` for the live-measured 16/16 compatibility matrix.
+- Use standard npm packages (`react`, `preact`, `vue`, `antd`, `echarts`, `recharts`, `three`, `pixi.js` v8 — zero-eval CSP polyfill auto-wired, `phaser`, `matter-js`, `gsap`, `kaplay`, `konva`, `canvas-confetti`, `katex`, `highlight.js`, `marked`, `lucide-react`, `zustand`, `zod`, `date-fns`, `@tanstack/react-table`, `d3`, `immer`, `clsx`, `xlsx`, `leaflet`, `mermaid`, `@codemirror/*`, etc.) by declaring them in `[deps]` or running `potto add`. See `docs/compatibility.md` for the live-measured 22/22 compatibility matrix.
 - Downloaded ESM modules are cached globally across projects (`~/Library/Caches/potto/pkg` on macOS, `%LOCALAPPDATA%\potto\pkg` on Windows; override via `POTTO_CACHE_DIR`, disable via `POTTO_NO_CACHE=1`, customize registries via `POTTO_REGISTRY` / `POTTO_FALLBACK_REGISTRY`).
 - Embedded `oxc` parses JS/JSX/TS/TSX ASTs to mirror only actually imported subpaths and dynamic `import()` targets, prunes pure and star barrels locally, bridges dynamic CJS named exports, mirrors CSS `.woff2` fonts offline, and records SHA-256 hashes in `potto.lock`.
 - Commit `potto.lock`: every command that uses the dependencies checks `.potto/pkg/` against it and restores files that differ. A version range, in `[deps]` or within a package, keeps the version it was locked with, also when another package is added; `POTTO_NO_CACHE=1 potto sync --force` moves ranges to their latest version. If the registry has other code for unchanged dependencies, that is an error until `potto sync --force` accepts it.
@@ -388,7 +388,7 @@ Pages and windows:
 - Every HTML page of the app can use `potto:sys`, in windows and in same-origin frames, and so can the page of an HTTP sidecar that fills a window. In a frame from another origin, calls reject with `UNSUPPORTED_IN_FRAME`.
 - Links to other sites (`http`, `https`, `mailto`, `tel`) open in the default browser and leave the window as it is; in headless mode they only log a warning. `window.open` and `target="_blank"` open no windows of the app: use `win.open`.
 - When a page reloads, navigates or its window closes, the processes, terminals, watchers and streams it started end, and its close guard is off. Sidecars go on until `sidecar.stop` or the end of the app.
-- With `win.setCloseGuard(true)`, `win.onCloseRequested` also hears about quitting on macOS (Cmd+Q, Dock, logout).
+- With `win.setCloseGuard(true)`, `win.onCloseRequested` intercepts both `Cmd+W` window close and macOS `Cmd+Q` / Dock / logout quit — always enable it in WASD/keyboard games and unsaved-state editors so accidental `Cmd+W` never exits silently.
 
 ---
 
@@ -462,7 +462,7 @@ Every CLI subcommand supports `-h` / `--help` and `--json`.
 | `potto check [dir]` | `potto_check` | Validate `app.toml` schema, permissions, and JS/JSX/TS/TSX syntax |
 | `potto verify [dir] [--profile <p>] [--static-only] [--viewport <WxH>] [--fuzz <n>] [--seed <s>] [--initial-screenshot <png>] [--screenshot <png>] [--baseline <png>] [--max-diff-pct <f>] [--diff-out <png>] [--wait-ms <n>] [--fresh-storage\|--keep-storage]` | `potto_verify` | Contract-first static + headless runtime verification, media/blank-screen guards, perf probes, DPR-agnostic visual diff, `[[contract]]`, and `.potto/verdict.json` |
 | `potto eval [dir] [--headless\|--visible]` | `potto_eval` | Snapshot + launch or hot-reload persistent WebView session |
-| `potto inspect [dir] [--screenshot <png>]` | `potto_inspect` | Shadow-piercing DOM/ARIA/geometry audit + native GPU PNG screenshot |
+| `potto inspect [dir] [--screenshot <png>] [--wait-ms <n>]` | `potto_inspect` | Shadow-piercing DOM/ARIA/geometry audit + optional settle wait + native GPU PNG screenshot |
 | `potto act [--dir <d>] <op> ...` | `potto_act` | `click [--pointer]`, `drag`, `type`, `set`, `key [--hold-ms]`, `scroll`, `resize`, `mock-dialog`, `eval-js` |
 | `potto patch [dir] --file <rel> --target <t> --replace <r> [--atomic] [--inspect]` | `potto_patch` | Atomic file edit with eval/inspect and auto-rollback on any failure (exit code 1) |
 | `potto rollback [dir] [snapshot_id]` | `potto_rollback` | Restore a snapshot, by default the one before the current state, and hot-reload; `backup` is the snapshot of the current state |
@@ -480,7 +480,7 @@ Every CLI subcommand supports `-h` / `--help` and `--json`.
 ## Repository Files & Further Reading
 
 - `README.md` / `README.zh-CN.md`: Project overview, Quickstart, and everyday usage.
-- `docs/compatibility.md`: Live-measured 16/16 open-source npm compatibility matrix (`scripts/run-compat-matrix.py`).
+- `docs/compatibility.md`: Live-measured 22/22 open-source npm compatibility matrix (`scripts/run-compat-matrix.py`).
 - `docs/architecture.md`: Layered architecture, dual-binary split, and headless loop sequence diagram.
 - `docs/plugins.md`: External plugin protocol (`--plugin-manifest` / `--plugin-run`) and ordering guide.
 - `skills/potto/SKILL.md`: Primary Agent Skill for building, verifying, and packaging `potto` apps.
