@@ -8,10 +8,10 @@ class Potto < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/TseringYuu/potto/releases/download/v#{version}/potto-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "e5ec2c7ec62bf79f992e216eb58b40ba18d64495fb7a75d1aeaa261e9c491d58"
+      sha256 "f2c1e409981e9a791877da5e55948562b02499957ef8359032fbc9623a3565b7"
     else
       url "https://github.com/TseringYuu/potto/releases/download/v#{version}/potto-v#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "20c5da607c9ee7e34019ee83a1bc5b3d59cc562330cee91da57c0266d9bd1798"
+      sha256 "cccd79de94996bc12dfcf86a7a8868aa8d95cd7b09db9f3039fed34fba5105f2"
     end
   end
 
