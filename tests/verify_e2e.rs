@@ -1633,7 +1633,7 @@ pty = true
 <main>
   <h1>PTY Test</h1>
   <div id="status">booting</div>
-  <pre id="out"></pre>
+  <pre id="out" style="white-space:pre-wrap;word-break:break-all;max-width:100%;"></pre>
 </main>
 <script type="module">
   import {{ pty }} from "potto:sys";

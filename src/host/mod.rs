@@ -259,6 +259,7 @@ pub enum HostEvent {
         accelerator: String,
     },
     /// The native WebView renderer/content process crashed or was killed by OS memory pressure.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     RendererProcessTerminated,
     #[cfg(feature = "dev-cli")]
     DevReload,
