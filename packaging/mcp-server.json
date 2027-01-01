@@ -1,6 +1,6 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
-  "name": "io.github.tseringyuu/potto",
+  "name": "io.github.TseringYuu/potto",
   "description": "Zero-Node cross-platform app builder, headless WebView verifier, Vite migrator, and packager (macOS .app, Windows .exe, Static Web).",
   "repository": {
     "url": "https://github.com/TseringYuu/potto",

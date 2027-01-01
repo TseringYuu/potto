@@ -1,6 +1,6 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.tseringyuu/potto",
+  "name": "io.github.TseringYuu/potto",
   "title": "potto",
   "description": "Zero-Node app builder, headless WebView verifier, and packager for macOS, Windows, and Static Web.",
   "version": "0.11.0",
