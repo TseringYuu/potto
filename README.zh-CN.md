@@ -55,7 +55,7 @@
 Agent 会在后台自动跑完整个闭环（Apple Silicon macOS 实测）：  
 `check` **7 ms** → 无头 `eval` **386 ms**（热重载 **43 ms**）→ `verify` **~850 ms**（Win11 **~1.8 s**）→ `pack` **30–60 ms**（约 **1.6 MB** `.app` · 约 **2.7 MB** `.exe` · **18 KB** 静态 Web）。
 
-> 需要手动安装（`brew` / `install.sh` / `install.ps1`）或直接调用 CLI / MCP 命令？请查看完整命令、`app.toml` 与 `potto:sys` 参考手册：**[`llms.txt`](llms.txt)**（[在线版](https://potto.aiware.store/llms.txt)）。
+> 需要手动安装（`brew` / `install.sh` / `install.ps1`）、挂载 Agent Skills（`npx skills add TseringYuu/potto`）或直接调用 CLI / MCP 命令？请查看完整命令、`app.toml` 与 `potto:sys` 参考手册：**[`llms.txt`](llms.txt)**（[在线版](https://potto.aiware.store/llms.txt)）。
 
 ## 日常使用
 

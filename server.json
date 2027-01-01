@@ -1,0 +1,48 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.tseringyuu/potto",
+  "title": "potto",
+  "description": "Zero-Node app builder, headless WebView verifier, and packager for macOS, Windows, and Static Web.",
+  "version": "0.11.0",
+  "websiteUrl": "https://potto.aiware.store",
+  "repository": {
+    "url": "https://github.com/TseringYuu/potto",
+    "source": "github",
+    "id": "1501654478"
+  },
+  "icons": [
+    {
+      "src": "https://potto.aiware.store/favicon.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": [
+        "any"
+      ]
+    }
+  ],
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/TseringYuu/potto/releases/download/v0.11.0/potto-mcp-v0.11.0-aarch64-apple-darwin.mcpb",
+      "fileSha256": "72ab5f76e04475ba2565d73ca270a01915e6b703ff2f46d1586af334506fb8ec",
+      "transport": {
+        "type": "stdio"
+      }
+    },
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/TseringYuu/potto/releases/download/v0.11.0/potto-mcp-v0.11.0-x86_64-apple-darwin.mcpb",
+      "fileSha256": "62fee66f6035d0d1f2ca7b00c1a9988b926637f019c131c62bfceb8611269999",
+      "transport": {
+        "type": "stdio"
+      }
+    },
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/TseringYuu/potto/releases/download/v0.11.0/potto-mcp-v0.11.0-x86_64-pc-windows-msvc.mcpb",
+      "fileSha256": "1ed69f0edf71f85841219edb6e9eb12acbd5a980c4a61dd2f3a8006a57891b43",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

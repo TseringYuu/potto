@@ -55,7 +55,7 @@ Build a Hello World app using potto (https://potto.aiware.store)
 Behind the scenes, your agent runs the full loop automatically (measured on Apple Silicon macOS):  
 `check` **7 ms** → headless `eval` **386 ms** (**43 ms** hot reload) → `verify` **~850 ms** (Win11 **~1.8 s**) → `pack` **30–60 ms** (**~1.6 MB** `.app` · **~2.7 MB** `.exe` · **18 KB** Web).
 
-> Prefer manual install (`brew` / `install.sh` / `install.ps1`) or running CLI / MCP commands yourself? See the complete command, `app.toml`, and `potto:sys` reference in **[`llms.txt`](llms.txt)** ([online mirror](https://potto.aiware.store/llms.txt)).
+> Prefer manual install (`brew` / `install.sh` / `install.ps1`), Agent Skills (`npx skills add TseringYuu/potto`), or running CLI / MCP commands yourself? See the complete command, `app.toml`, and `potto:sys` reference in **[`llms.txt`](llms.txt)** ([online mirror](https://potto.aiware.store/llms.txt)).
 
 ## Everyday Usage
 

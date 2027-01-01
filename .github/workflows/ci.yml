@@ -54,6 +54,7 @@ jobs:
               (".claude-plugin/plugin.json", json.loads(pathlib.Path(".claude-plugin/plugin.json").read_text())["version"]),
               (".claude-plugin/marketplace.json (meta)", json.loads(pathlib.Path(".claude-plugin/marketplace.json").read_text())["metadata"]["version"]),
               (".claude-plugin/marketplace.json (plugin)", json.loads(pathlib.Path(".claude-plugin/marketplace.json").read_text())["plugins"][0]["version"]),
+              ("server.json", json.loads(pathlib.Path("server.json").read_text())["version"]),
               ("packaging/mcp-server.json", json.loads(pathlib.Path("packaging/mcp-server.json").read_text())["version"]),
               ("packaging/homebrew/potto.rb", re.search(r'version\s+"([^"]+)"', pathlib.Path("packaging/homebrew/potto.rb").read_text()).group(1)),
               ("llms.txt", re.search(r'^Current version:\s*(\S+)', pathlib.Path("llms.txt").read_text(), re.M).group(1)),
